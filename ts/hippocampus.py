@@ -14,7 +14,8 @@ _ROOT = os.path.dirname(_HERE)
 DEFAULT_MEMORY_PATH = os.path.join(_ROOT, "config", "memory_v2.json")
 
 _FOREST_MERGE = 18.0
-_FOREST_CLEAR = 14.0
+# 清空半径要覆盖视野（26 格），否则砍空的林子还留着旧锚点，下次 goto_landmark 又跑空。
+_FOREST_CLEAR = 26.0
 _FOREST_CAP = 24
 _EVENT_CAP = 10
 # 急性变化（掉血/遇怪/撤离/换场景）只留最近 6 条，别把简报撑爆。
@@ -196,7 +197,7 @@ class Hippocampus(object):
         return explorer
 
     def record_forest(self, pos, trees_count, now=None):
-        """trees>=2 合并 18 格内的旧林或追加（最多 24）。trees==0 清除 14 格内砍空林。"""
+        """trees>=2 合并 18 格内的旧林或追加（最多 24）。trees==0 清除 26 格内砍空林。"""
         xz = _xz(pos)
         if xz is None:
             return None

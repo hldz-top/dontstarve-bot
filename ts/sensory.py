@@ -18,6 +18,11 @@ _SUMMARY_KEYS = (
     "hostiles", "nests",
 )
 _GATHER_KEYS = ("cutgrass", "twigs", "flint", "log")
+# 轻量视野读回退时从全量快照里挑出来的子集。不含背包/装备/时钟。
+_VIEW_KEYS = (
+    "nearby", "choppable_trees", "diggable_stumps", "hostiles", "hostile_nests",
+    "position", "hp", "hunger", "sanity", "in_world", "scene_kind", "zone_id",
+)
 _FOOD_MARKS = ("berries", "berrybush", "carrot")
 _TOOLS = ("axe", "goldenaxe", "torch", "shovel", "goldenshovel", "pickaxe")
 _DUR_KEYS = ("dur", "durability", "left", "useLeft", "uses")
@@ -46,6 +51,32 @@ class Sensory:
         for key in _FAST_DROP:
             snap.pop(key, None)
         return snap
+
+    def read_nearby(self):
+        """只扫单位的视野快照。有轻量读就直连，没有就退回全量读的视野子集。"""
+        perc = self.perception
+        fn = getattr(perc, "read_nearby", None) if perc is not None else None
+        if callable(fn):
+            try:
+                got = fn()
+            except Exception:
+                got = None
+            if isinstance(got, dict):
+                return got
+        snap = self._read_full(force=True, ttl=0)
+        return dict((key, snap.get(key)) for key in _VIEW_KEYS)
+
+    def read_inventory(self):
+        """只扫背包/装备的轻量快照。没有轻量读就不编一份，直接 None。"""
+        perc = self.perception
+        fn = getattr(perc, "read_inventory", None) if perc is not None else None
+        if not callable(fn):
+            return None
+        try:
+            got = fn()
+        except Exception:
+            return None
+        return got if isinstance(got, dict) else None
 
     def observe(self, force=False, ttl=8.0, check_clock=True):
         snap = self._read_full(force=force, ttl=ttl)

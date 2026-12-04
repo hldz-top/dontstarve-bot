@@ -5209,5 +5209,408 @@ class BagCloseXTests(unittest.TestCase):
             self.assertEqual(clock.has_close_x(arr), want, path)
 
 
+class _CountingSens(_Sens):
+    """记录 observe / check_clock_only 次数，用来证明没有双读、没有多余截屏。"""
+
+    def __init__(self, world):
+        _Sens.__init__(self, world)
+        self.observes = 0
+        self.clocks = 0
+
+    def observe(self, force=False, ttl=8.0, check_clock=True):
+        self.observes += 1
+        return self.world.observe(force=force)
+
+    def check_clock_only(self):
+        self.clocks += 1
+        return self.world.check_clock_only()
+
+
+class PerceptionSensoryLightReadTests(unittest.TestCase):
+    """感官侧包装：有轻量读就直连，没有就退回全量读的视野子集。"""
+
+    def test_sensory_delegates_light_reads(self):
+        class _Perc(object):
+            def __init__(self):
+                self.calls = []
+
+            def read_nearby(self):
+                self.calls.append("nearby")
+                return {"nearby": [], "choppable_trees": [], "scene_kind": "sandbox"}
+
+            def read_inventory(self):
+                self.calls.append("inventory")
+                return {"inventory": {"log": 1}, "equipped": None}
+
+        perc = _Perc()
+        sens = sensory.Sensory(perc)
+        self.assertEqual(sens.read_nearby()["scene_kind"], "sandbox")
+        self.assertEqual(sens.read_inventory(), {"inventory": {"log": 1}, "equipped": None})
+        self.assertEqual(perc.calls, ["nearby", "inventory"])
+
+    def test_sensory_falls_back_for_old_perception(self):
+        class _Old(object):
+            def __init__(self):
+                self.full_args = []
+
+            def read_full(self, force=False, ttl=12.0):
+                self.full_args.append((force, ttl))
+                return {
+                    "nearby": [{"prefab": "log"}],
+                    "choppable_trees": [],
+                    "diggable_stumps": [],
+                    "hostiles": [],
+                    "hostile_nests": [],
+                    "hp": 120,
+                    "position": [1.0, 0.0, 2.0],
+                    "scene_kind": "sandbox",
+                    "inventory": {"log": 3},
+                    "equipped": {"prefab": "axe", "dur": 40},
+                }
+
+        old = _Old()
+        sens = sensory.Sensory(old)
+        view = sens.read_nearby()
+        # 老感知没有轻量读：退回一次强刷全量，只交出视野子集。
+        self.assertEqual(old.full_args, [(True, 0)])
+        self.assertEqual([u["prefab"] for u in view["nearby"]], ["log"])
+        self.assertEqual(view["hp"], 120)
+        self.assertNotIn("inventory", view)
+        self.assertNotIn("equipped", view)
+        # 没有轻量背包读就不编一份，直接 None。
+        self.assertIsNone(sens.read_inventory())
+
+    def test_sensory_light_read_failure_falls_back_to_full(self):
+        class _Broken(object):
+            def read_nearby(self):
+                raise RuntimeError("memory gone")
+
+            def read_inventory(self):
+                return None
+
+            def read_full(self, force=False, ttl=12.0):
+                return {"nearby": [], "choppable_trees": [], "scene_kind": "sandbox"}
+
+        sens = sensory.Sensory(_Broken())
+        self.assertEqual(sens.read_nearby()["scene_kind"], "sandbox")
+        self.assertIsNone(sens.read_inventory())
+
+
+class HarvestBatchCerebellumTests(unittest.TestCase):
+    """小脑批砍：去掉循环头二次全量读，判空后本地批挖 + 自己开图找新林。"""
+
+    class _BatchWood(_FnSkill):
+        def __init__(self, fn, dug=2, gain=3):
+            _FnSkill.__init__(self, fn, "woodcut")
+            self.digs = []
+            self.dug = dug
+            self.gain = gain
+
+        def dig_nearby_stumps(self, snap=None, reflex_check_fn=None, stop_check_fn=None):
+            self.digs.append({
+                "snap": snap, "reflex": reflex_check_fn, "stop": stop_check_fn,
+            })
+            snap["diggable_stumps"] = []
+            inv = snap.setdefault("inventory", {})
+            inv["log"] = int(inv.get("log") or 0) + self.gain
+            return _res(reason="挖桩", delta={
+                "stumps_dug": self.dug, "log": self.gain, "reflex": None,
+            })
+
+    def _rig(self, snap, skills, move=None, explorer=None, hip=None):
+        world = _World(snap)
+        sens = _CountingSens(world)
+        hip = hip if hip is not None else hippocampus.Hippocampus(path=False)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hip, _Reg(**skills),
+            move_skill=move, explorer=explorer, now_fn=lambda: 1000.0,
+            night_poll_s=0.0, rest_poll_s=0.0, sweep_settle_s=0.0,
+        )
+        return cb, world, sens, hip
+
+    def test_harvest_reads_observation_once_per_tree(self):
+        snap = _sandbox(choppable_trees=[_tree(1, 2, 0)])
+        dig_args = []
+
+        def chop(snap=None, **kwargs):
+            dig_args.append(kwargs.get("dig_stump"))
+            trees = snap.get("choppable_trees") or []
+            if trees:
+                trees.pop(0)
+            inv = snap.setdefault("inventory", {})
+            inv["log"] = int(inv.get("log") or 0) + 2
+            return _res(reason="砍倒", delta={"log": 2, "stumps_dug": 1})
+
+        wood = _FnSkill(chop, "woodcut")
+        cb, _world, sens, hip = self._rig(snap, {"woodcut": wood})
+        got = cb.harvest_forest(target_logs=40, max_trees=3)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.stop_reason, "NO_TARGET")
+        # 进门 1 次 + 砍完刷 1 次。循环头不再重复 force 读一遍全量。
+        self.assertEqual(sens.observes, 2)
+        self.assertEqual(dig_args, [False])
+        self.assertEqual(got.delta["log"], 2)
+        self.assertEqual(got.delta["stumps_dug"], 1)
+        self.assertEqual(hip.stats["trees_chopped"], 1)
+        self.assertEqual(hip.stats["stumps_dug"], 1)
+
+    def test_empty_forest_digs_stumps_then_explores_and_chops(self):
+        snap = _sandbox(
+            choppable_trees=[],
+            inventory={
+                "axe": 1, "shovel": 1, "log": 0,
+                "twigs": 20, "flint": 20, "cutgrass": 20,
+            },
+            diggable_stumps=[{
+                "prefab": "evergreen_stump", "actions": [11],
+                "x": 4.0, "z": 0.0, "dist": 4.0,
+            }],
+        )
+        world = _World(snap)
+        move = _Move(world, mode="wall")
+
+        def chop(snap=None, **kwargs):
+            trees = snap.get("choppable_trees") or []
+            if trees:
+                trees.pop(0)
+            inv = snap.setdefault("inventory", {})
+            inv["log"] = int(inv.get("log") or 0) + 2
+            return _res(reason="砍倒", delta={"log": 2})
+
+        wood = self._BatchWood(chop)
+        ex = SP.MapExplorer()
+        ex.forests = [(4.0, 0.0)]
+        hip = hippocampus.Hippocampus(path=False)
+        hip.forests = [{"x": 4.0, "z": 0.0, "trees": 4, "ts": 1.0}]
+        cb, _world, _sens, _hip = self._rig(
+            snap, {"woodcut": wood}, move=move, explorer=ex, hip=hip,
+        )
+        got = cb.harvest_forest(target_logs=40, max_trees=3, auto_explore_steps=2)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.stop_reason, "DONE")
+        # 判空后先一次换铲批挖，再清掉这片 26 格内的旧林锚点。
+        self.assertEqual(len(wood.digs), 1)
+        self.assertTrue(callable(wood.digs[0]["reflex"]))
+        self.assertTrue(callable(wood.digs[0]["stop"]))
+        self.assertNotIn((4.0, 0.0), ex.forests)
+        self.assertFalse([row for row in hip.forests if abs(row["x"] - 4.0) < 1e-6])
+        self.assertEqual(got.delta["stumps_dug"], 2)
+        self.assertEqual(hip.stats["stumps_dug"], 2)
+        self.assertEqual(got.delta["log"], 9)
+        # 本地开图后看见活树就直接接着砍，没退回大模型。
+        self.assertGreaterEqual(len(wood.calls), 1)
+        self.assertTrue(all(
+            kwargs.get("dig_stump") is False for _name, kwargs in wood.calls
+        ))
+        self.assertTrue(move.calls)
+
+    def test_batch_dig_reflex_is_returned_immediately(self):
+        snap = _sandbox(
+            choppable_trees=[],
+            inventory={"axe": 1, "shovel": 1, "log": 0},
+            diggable_stumps=[{
+                "prefab": "stump", "actions": [11], "x": 4.0, "z": 0.0, "dist": 4.0,
+            }],
+        )
+
+        class _ReflexWood(_FnSkill):
+            def dig_nearby_stumps(self, snap=None, reflex_check_fn=None, stop_check_fn=None):
+                return _res(ok=False, code="REFLEX", reason="猎犬贴脸", delta={
+                    "stumps_dug": 1, "log": 0,
+                    "reflex": {"rule_id": "R0", "action": "escape_home", "reason": "猎犬"},
+                })
+
+        wood = _ReflexWood(None, "woodcut")
+        cb, _world, _sens, hip = self._rig(snap, {"woodcut": wood})
+        got = cb.harvest_forest(target_logs=40, max_trees=3)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.stop_reason, "REFLEX")
+        self.assertEqual(got.reflex["action"], "escape_home")
+        self.assertEqual(got.reflex["rule_id"], "R0")
+        self.assertEqual(got.delta["stumps_dug"], 1)
+        self.assertEqual(hip.stats["stumps_dug"], 1)
+
+    def test_batch_dig_skipped_without_shovel_or_stumps(self):
+        # 没铲子：不批挖，也不把 diggable_stumps 当成还有树。
+        snap = _sandbox(
+            choppable_trees=[],
+            inventory={"axe": 1, "log": 0},
+            diggable_stumps=[{
+                "prefab": "stump", "actions": [11], "x": 4.0, "z": 0.0, "dist": 4.0,
+            }],
+        )
+        wood = self._BatchWood(lambda snap=None, **k: _res(reason="不该砍"))
+        cb, _world, _sens, hip = self._rig(snap, {"woodcut": wood})
+        got = cb.harvest_forest(target_logs=40, max_trees=2)
+        self.assertEqual(got.stop_reason, "NO_TARGET")
+        self.assertEqual(wood.digs, [])
+        self.assertEqual(wood.calls, [])
+        self.assertEqual(hip.stats["stumps_dug"], 0)
+
+
+class UrgentEscapeTests(unittest.TestCase):
+    """猎犬/低血/突发掉血秒点回家；中远距蜘蛛仍先反向脱战。"""
+
+    def _rig(self, snap):
+        events = []
+
+        class _OrderMove(object):
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                events.append(("move", list(target)))
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        class _OrderEscape(object):
+            def escape_home(self, snap=None, **kwargs):
+                events.append(("escape_home", None))
+                return _res(reason="回家")
+
+        world = _World(snap)
+        cb = muscle_memory.Cerebellum(
+            _CountingSens(world), reflex_shield.ReflexShield(),
+            hippocampus.Hippocampus(path=False), _Reg(escape_home=_OrderEscape()),
+            move_skill=_OrderMove(), now_fn=lambda: 5000.0,
+        )
+        return cb, events
+
+    @staticmethod
+    def _spider(dist=7.0):
+        return {"prefab": "spider", "cls": "UnitCreature", "actions": [6],
+                "dist": dist, "x": dist, "z": 0.0}
+
+    @staticmethod
+    def _hound(dist=4.0):
+        return {"prefab": "hound", "cls": "UnitCreature", "actions": [6],
+                "dist": dist, "x": dist, "z": 0.0}
+
+    def test_hound_low_hp_and_bleed_skip_the_slow_flee(self):
+        # 5 格内猎犬跑不过：直接读条回家。
+        for snap in (
+            _sandbox(hp=140, nearby=[self._hound(4.0)]),
+            _sandbox(hp=55, nearby=[self._spider(7.0)]),
+        ):
+            cb, events = self._rig(snap)
+            cb._escape(snap)
+            self.assertEqual([row[0] for row in events], ["escape_home"], snap["hp"])
+
+        # 突发掉血（hp_drop）同样秒撤。
+        snap = _sandbox(hp=140, nearby=[self._spider(7.0)])
+        cb, events = self._rig(snap)
+        cb._escape(snap, act={
+            "rule_id": "R0", "action": "escape_home", "reason": "突发掉血 15",
+            "params": {"flee": True, "hp_drop": 15},
+        })
+        self.assertEqual([row[0] for row in events], ["escape_home"])
+
+    def test_mid_range_spider_still_flees_before_going_home(self):
+        snap = _sandbox(hp=140, nearby=[self._spider(7.0)])
+        cb, events = self._rig(snap)
+        cb._escape(snap)
+        # 血还够、威胁是普通蜘蛛：先反向拉 15 格再回城，旧逃生行为不变。
+        self.assertEqual([row[0] for row in events], ["move", "escape_home"])
+        # 蜘蛛在东边 (+7)，脱战落点必须往西跑出去。
+        self.assertLess(events[0][1][0], 0.0)
+
+    def test_walk_abort_only_runs_r0_without_clock_screenshot(self):
+        snap = _sandbox(hp=140, nearby=[self._hound(4.0)])
+
+        class _AbortMove(object):
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                return {
+                    "ok": False, "aborted": True, "abort_reason": "hound@4",
+                    "arrived": False, "position": [0.0, 0.0, 0.0], "steps": [],
+                }
+
+        calls = []
+
+        class _Escape(object):
+            def escape_home(self, snap=None, **kwargs):
+                calls.append("escape_home")
+                return _res(reason="回家")
+
+        world = _World(snap)
+        sens = _CountingSens(world)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hippocampus.Hippocampus(path=False),
+            _Reg(escape_home=_Escape()), move_skill=_AbortMove(),
+            now_fn=lambda: 5000.0,
+        )
+        cb._walk(snap, [12.0, 0.0, 0.0])
+        abort = cb._pop_walk_abort()
+        self.assertIsNotNone(abort)
+        self.assertEqual(abort["reflex"].action, "escape_home")
+        # 走路中断本来就只由 R0 触发：不再多截一次轮盘（约 1 秒）。
+        self.assertEqual(sens.clocks, 0)
+        self.assertEqual(calls, ["escape_home"])
+
+
+class WaitHomeDeathTests(unittest.TestCase):
+    """回家读条途中死了就立刻停，不傻等 45 秒。"""
+
+    def test_wait_home_bails_out_immediately_when_hp_zero(self):
+        sleeps = []
+        orig_sleep, orig_time = SP.time.sleep, SP.time.time
+        clock = {"t": 1000.0}
+        SP.time.sleep = lambda sec: sleeps.append(sec)
+        SP.time.time = lambda: clock["t"]
+        try:
+            skill = SP.RecoverSkill(
+                tap_fn=lambda *a: None, settle_s=1.0,
+                read_fast_fn=lambda: {"hp": 0, "position": [5.0, 0.0, 5.0]},
+            )
+            got = skill._wait_home([0.0, 0.0, 0.0], clock["t"])
+        finally:
+            SP.time.sleep = orig_sleep
+            SP.time.time = orig_time
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "STUCK")
+        self.assertIn("死亡", got.reason)
+        self.assertEqual(sleeps, [])
+
+    def test_wait_home_still_confirms_arrival(self):
+        orig_sleep, orig_time = SP.time.sleep, SP.time.time
+        clock = {"t": 2000.0}
+        SP.time.sleep = lambda sec: None
+        SP.time.time = lambda: clock["t"]
+        try:
+            skill = SP.RecoverSkill(
+                read_fast_fn=lambda: {
+                    "hp": 140, "in_world": True, "scene_kind": "home",
+                    "position": [9.0, 0.0, 9.0],
+                },
+            )
+            got = skill._wait_home([0.0, 0.0, 0.0], clock["t"])
+        finally:
+            SP.time.sleep = orig_sleep
+            SP.time.time = orig_time
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+
+
+class ForestAnchorClearTests(unittest.TestCase):
+    """砍空的林子要清够 26 格，下次 goto_landmark 才不会再跑空。"""
+
+    def test_clearcut_clears_26_radius_anchors(self):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.record_forest([20.0, 0.0, 0.0], 3, now=1)
+        hip.record_forest([40.0, 0.0, 0.0], 4, now=2)
+        self.assertEqual(len(hip.forests), 2)
+        # 20 格外的旧锚点旧版本（14 格）会漏掉，现在一并清。
+        hip.record_forest([0.0, 0.0, 0.0], 0, now=3)
+        self.assertEqual([round(row["x"]) for row in hip.forests], [40])
+
+    def test_sync_from_explorer_does_not_resurrect_cleared_forest(self):
+        hip = hippocampus.Hippocampus(path=False)
+        ex = SP.MapExplorer()
+        ex.forests = [(4.0, 0.0)]
+        hip.sync_from_explorer(ex)
+        self.assertEqual(len(hip.forests), 1)
+        hip.record_forest([0.0, 0.0, 0.0], 0, now=2)
+        self.assertEqual(hip.forests, [])
+        # 探图器也已清空 → 再同步也不会把空林锚点带回来。
+        self.assertEqual(ex.clear_forests_near([0.0, 0.0, 0.0], radius=26.0), 1)
+        hip.sync_from_explorer(ex)
+        self.assertEqual(hip.forests, [])
+
+
 if __name__ == "__main__":
     unittest.main()

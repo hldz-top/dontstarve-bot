@@ -1198,14 +1198,18 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
         tap_fn=tap_fn,
         read_fast_fn=perc.read_fast,
         read_full_fn=lambda: perc.read_full(force=True),
+        # 轻量读：换装核验只要背包（~0.55s），找树/找桩只要单位（~1.9s）。
+        read_inv_fn=perc.read_inventory,
+        read_nearby_fn=perc.read_nearby,
         move_skill=move,
         craft_skill=craft,
         craft_fn=craft_fn,
         coords=coords,
         run_fn=run,
         settle_s=1.2,
+        equip_settle_s=0.7,
         enter_settle_s=1.2,
-        escape_settle_s=1.2,
+        escape_settle_s=0.6,
         has_close_x_fn=lambda: clock.has_close_x(hud_locator._screencap()),
     )
     # 真机没标定开背包吃食物。家园 ≤5 级回城约 5 秒免费回满，关掉进食避免空点卡死。

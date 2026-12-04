@@ -54,6 +54,12 @@ _THREAT_NEAR_RADIUS = 14.0
 _FLEE_JUMP = 15.0
 # 赶路撞进禁区时的绕行角度：先缓后急、先右后左。
 _DETOUR_ANGLES = (60.0, -60.0, 90.0, -90.0)
+# 极速脱战红线：血 ≤60、突发掉血、或 5 格内有比人跑得快的猎犬，直接读条回家。
+# 先反向拉 15 格只会被猎犬边追边啃，读条那几秒更跑不掉。
+_URGENT_HP = 60
+_URGENT_FAST_RADIUS = 5.0
+# 本地开图时顺手采最多 3 件，别让探路变成搬家。
+_EXPLORE_SWEEP_PICKS = 3
 
 
 @dataclass
@@ -227,6 +233,62 @@ def _has_axe(obs):
         if waterline.carried_count(obs, name) > 0:
             return True
     return False
+
+
+def _has_shovel(obs):
+    if not isinstance(obs, dict):
+        return False
+    for name in ("shovel", "goldenshovel"):
+        if waterline.carried_count(obs, name) > 0:
+            return True
+    eq = obs.get("equipped")
+    pref = eq.get("prefab") if isinstance(eq, dict) else eq
+    return pref in ("shovel", "goldenshovel")
+
+
+def _fast_hostile_near(obs, limit=5.0):
+    """视野里 limit 格内有没有高速追击怪（hound 系列）。猎犬比人快，慢跑等于送。"""
+    try:
+        limit = float(limit)
+    except (TypeError, ValueError):
+        limit = _URGENT_FAST_RADIUS
+    import domain_kb as D
+    if not isinstance(obs, dict):
+        return False
+    for source in ("hostiles", "nearby"):
+        rows = obs.get(source)
+        if not isinstance(rows, (list, tuple)):
+            continue
+        for unit in rows:
+            if not isinstance(unit, dict):
+                continue
+            if D.is_hostile_nest_unit(unit):
+                continue
+            stem = D.engine_prefab(unit.get("prefab") or unit.get("name"))
+            if not stem or stem not in D.FAST_HOSTILE_PREFABS:
+                continue
+            dist = _unit_dist(obs, unit)
+            if dist is None or dist <= limit + 1e-6:
+                return True
+    return False
+
+
+def _call_chop(skill, snap, **opts):
+    """批砍调用。旧 mock 的 execute 不认 dig_stump 时自动退回只传 snap。"""
+    if skill is None:
+        return None
+    fn = getattr(skill, "execute", None)
+    if not callable(fn):
+        return None
+    try:
+        return fn(snap=snap, **opts)
+    except TypeError:
+        try:
+            return fn(snap=snap)
+        except Exception:
+            return None
+    except Exception:
+        return None
 
 
 def _unit_dist(obs, unit):
@@ -589,7 +651,8 @@ class Cerebellum(object):
             "aborted": aborted, "abort_reason": abort_reason,
         }
 
-    def harvest_forest(self, target_logs=None, dig_stumps=True, sweep=True, max_trees=10):
+    def harvest_forest(self, target_logs=None, dig_stumps=True, sweep=True,
+                       max_trees=10, auto_explore_steps=2):
         obs = self._observe(force=True)
         if obs.get("scene_kind") != "sandbox":
             return self._finish("harvest_forest", False, "WRONG_SCENE", "砍树只在沙盒", steps=0)
@@ -597,13 +660,18 @@ class Cerebellum(object):
             loops = max(0, int(max_trees))
         except (TypeError, ValueError):
             loops = 10
+        try:
+            explore_budget = max(0, int(auto_explore_steps))
+        except (TypeError, ValueError):
+            explore_budget = 2
         chopped = 0
         fails = 0
         log_gain = 0
         stumps = 0
         last_fail = "NO_TARGET"
         for _i in range(loops):
-            obs = self._observe(force=True) or obs
+            # 进门那份 obs 直接复用。原来循环头又 force 读一次，等于每棵树读两遍全量；
+            # 砍完一棵已经在上一轮末尾刷过 obs，这里再刷就是纯浪费。
             if obs.get("scene_kind") not in (None, "sandbox"):
                 return self._harvest_stop(
                     False, "WRONG_SCENE", "已离开沙盒", chopped, log_gain, stumps, obs,
@@ -659,14 +727,102 @@ class Cerebellum(object):
                     )
             trees = obs.get("choppable_trees") or []
             if not isinstance(trees, list) or not trees:
-                if self.hippocampus is not None:
-                    self.hippocampus.record_forest(obs.get("position"), 0, now=self._now())
-                return self._harvest_stop(
-                    chopped > 0, "NO_TARGET", "附近没有可砍的活树",
-                    chopped, log_gain, stumps, obs,
-                )
+                # 0-token 判空：先把这片安全树桩（新旧都算）一次换铲清光，再清掉
+                # 26 格内的旧林锚点，然后自己开图找新林，不把空林子交回大模型。
+                dug, gain, reflex = self._batch_dig_stumps(obs, target_logs, dig_stumps)
+                stumps += dug
+                log_gain += gain
+                if reflex is not None:
+                    return self._harvest_stop(
+                        False, _reflex_stop(reflex), _reflex_text(reflex),
+                        chopped, log_gain, stumps, obs, reflex=reflex,
+                    )
+                if dug:
+                    obs = self._observe(force=True) or obs
+                    free = _free_slots(obs)
+                    if free is not None and free <= 2:
+                        return self._harvest_stop(
+                            True, "BAG_FULL", "批挖树桩后背包空格≤2",
+                            chopped, log_gain, stumps, obs,
+                        )
+                    carried = waterline.carried_count(obs, "log")
+                    if target_logs is not None and carried >= _as_target(target_logs):
+                        return self._harvest_stop(
+                            True, "BATCH_REACHED", "批挖树桩后随身圆木达到本批",
+                            chopped, log_gain, stumps, obs,
+                        )
+                self._clear_empty_forest(obs.get("position"))
+                while explore_budget > 0 and self._can_auto_explore(obs, target_logs):
+                    explore_budget -= 1
+                    moved = self._step_frontier(obs)
+                    abort = self._pop_walk_abort()
+                    if abort is not None:
+                        # 走一半被脊髓截断：反射已经跑过，立刻交回上层。
+                        self._sync_explorer()
+                        return self._finish_walk_abort(
+                            "harvest_forest", abort, steps=chopped,
+                            delta={"log": log_gain, "trees": chopped,
+                                   "stumps_dug": stumps},
+                        )
+                    self._sync_explorer()
+                    obs = self._observe(force=True) or obs
+                    reflex = self._check_reflex(obs, clock_only=True)
+                    if reflex is not None:
+                        return self._harvest_stop(
+                            False, "REFLEX", _reflex_text(reflex),
+                            chopped, log_gain, stumps, obs, reflex=reflex,
+                        )
+                    trees = obs.get("choppable_trees") or []
+                    n_trees = len(trees) if isinstance(trees, list) else 0
+                    if self.hippocampus is not None and n_trees:
+                        self.hippocampus.record_forest(
+                            obs.get("position"), n_trees, now=self._now(),
+                        )
+                    if self.explorer is not None:
+                        self.explorer.mark_pos(obs.get("position"), n_trees)
+                    self._sync_explorer()
+                    free = _free_slots(obs)
+                    if free is not None and free <= 2:
+                        return self._harvest_stop(
+                            True, "BAG_FULL", "探图时背包空格≤2",
+                            chopped, log_gain, stumps, obs,
+                        )
+                    carried = waterline.carried_count(obs, "log")
+                    if target_logs is not None and carried >= _as_target(target_logs):
+                        return self._harvest_stop(
+                            True, "BATCH_REACHED", "探图时随身圆木达到本批",
+                            chopped, log_gain, stumps, obs,
+                        )
+                    if sweep:
+                        got = self.sweep_nearby(
+                            obs, radius=8.0, max_picks=_EXPLORE_SWEEP_PICKS,
+                        )
+                        stop = _got_stop(got)
+                        if stop is not None:
+                            return self._harvest_stop(
+                                False, stop, _got_summary(got),
+                                chopped, log_gain, stumps, got.get("obs") or obs,
+                                reflex=got.get("reflex"),
+                            )
+                        obs = got.get("obs") or obs
+                        trees = obs.get("choppable_trees") or []
+                        if isinstance(trees, list) and trees:
+                            # 顺手采完视野里已经有活树：直接接着砍，不退回大模型。
+                            break
+                    if n_trees > 0:
+                        # 本地视野已经出现活树：直接接着砍，不退回大模型。
+                        break
+                    if not moved:
+                        break
+                trees = obs.get("choppable_trees") or []
+                if not isinstance(trees, list) or not trees:
+                    return self._harvest_stop(
+                        chopped > 0, "NO_TARGET", "附近没有可砍的活树",
+                        chopped, log_gain, stumps, obs,
+                    )
             wood = _skill(self.registry, "woodcut")
-            result = _call(wood, "execute", snap=obs)
+            # 批砍时斧头不离手：树桩留给一次换铲的批挖，不在每棵树中间切铲。
+            result = _call_chop(wood, obs, dig_stump=False)
             if _code(result) == "UNDER_ATTACK":
                 # 5×5 连砍期间被啃掉一截血：先把这次掉血同步进观测，再当场跑脊髓。
                 # 命中就撤回家园/停手，绝不再去试砍第二棵树。
@@ -705,12 +861,98 @@ class Cerebellum(object):
                     chopped, log_gain, stumps, obs,
                 )
         if chopped:
+            # 正常收尾前把这批砍倒的树桩一次换铲清光，别留一地树桩给下一轮。
+            if dig_stumps:
+                dug, gain, reflex = self._batch_dig_stumps(obs, target_logs, dig_stumps)
+                stumps += dug
+                log_gain += gain
+                if reflex is not None:
+                    return self._harvest_stop(
+                        False, _reflex_stop(reflex), _reflex_text(reflex),
+                        chopped, log_gain, stumps, obs, reflex=reflex,
+                    )
             return self._harvest_stop(
                 True, "DONE", "砍完本轮 %s 棵" % chopped, chopped, log_gain, stumps, obs,
             )
         return self._harvest_stop(
             False, last_fail, "没有砍到树", chopped, log_gain, stumps, obs,
         )
+
+    def _can_auto_explore(self, obs, target_logs):
+        """还有没有余力自己开图：有移动技能、还有斧、背包不挤、本批没达标。"""
+        if self.move_skill is None or not _has_axe(obs):
+            return False
+        free = _free_slots(obs)
+        if free is not None and free <= 2:
+            return False
+        if target_logs is not None and (
+            waterline.carried_count(obs, "log") >= _as_target(target_logs)
+        ):
+            return False
+        return True
+
+    def _clear_empty_forest(self, pos):
+        """砍空的林子不留锚点：海马体与探图器一起清，防 sync_from_explorer 复活。"""
+        if self.hippocampus is not None:
+            self.hippocampus.record_forest(pos, 0, now=self._now())
+        explorer = getattr(self, "explorer", None)
+        fn = getattr(explorer, "clear_forests_near", None) if explorer is not None else None
+        if callable(fn):
+            try:
+                fn(pos, radius=26.0)
+            except Exception:
+                pass
+
+    def _batch_dig_stumps(self, obs, target_logs, dig_stumps):
+        """一次换铲清光视野里的安全新旧树桩。返回 (挖了几个, 圆木增量, 反射)。"""
+        if not dig_stumps or not isinstance(obs, dict):
+            return 0, 0, None
+        wood = _skill(self.registry, "woodcut")
+        fn = getattr(wood, "dig_nearby_stumps", None) if wood is not None else None
+        if not callable(fn):
+            return 0, 0, None
+        if not _has_shovel(obs):
+            return 0, 0, None
+        stumps = obs.get("diggable_stumps")
+        if not (isinstance(stumps, list) and stumps):
+            return 0, 0, None
+
+        def stop_fn():
+            free = _free_slots(obs)
+            if free is not None and free <= 2:
+                return "BAG_FULL"
+            if target_logs is not None and (
+                waterline.carried_count(obs, "log") >= _as_target(target_logs)
+            ):
+                return "BATCH_REACHED"
+            return None
+
+        try:
+            got = fn(
+                snap=obs,
+                reflex_check_fn=lambda: self._check_reflex(obs, clock_only=True),
+                stop_check_fn=stop_fn,
+            )
+        except TypeError:
+            try:
+                got = fn(obs)
+            except Exception:
+                got = None
+        except Exception:
+            got = None
+        delta = _delta(got)
+        try:
+            dug = max(0, int(delta.get("stumps_dug") or 0))
+        except (TypeError, ValueError):
+            dug = 0
+        try:
+            gain = max(0, int(delta.get("log") or 0))
+        except (TypeError, ValueError):
+            gain = 0
+        act = delta.get("reflex")
+        if dug and self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
+            self.hippocampus.add_stat("stumps_dug", dug)
+        return dug, gain, act
 
     def explore_and_replenish(self, mode="forest", focus=None, max_steps=8, sweep_radius=8.0):
         obs = self._observe(force=True)
@@ -1278,9 +1520,12 @@ class Cerebellum(object):
         贴脸被咬时直接读条回家，读条那几秒还在蜘蛛网里挨咬。先朝威胁合斥力
         反方向拉开约 15 格，脱离蛛网与仇恨，再走 escape_home。
         act=None 的旧调用方行为不变，只在视野里真有近敌时才多跑一段。
+
+        例外：低血 / 突发掉血 / 5 格内高速猎犬 —— 跑不过就别跑，直接读条回家。
         """
         params = _reflex_params(act)
-        if params.get("flee") or _danger_near(obs, _FLEE_NEAR_RADIUS):
+        urgent = self._urgent_escape_now(obs, act)
+        if not urgent and (params.get("flee") or _danger_near(obs, _FLEE_NEAR_RADIUS)):
             self._flee_from_danger(obs, act)
         skill = _skill(self.registry, "escape_home")
         if skill is not None and hasattr(skill, "escape_home"):
@@ -1290,6 +1535,27 @@ class Cerebellum(object):
         if self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
             self.hippocampus.add_stat("escapes", 1)
         self._invalidate()
+
+    def _urgent_escape_now(self, obs, act=None):
+        """跑不过就别跑：低血、突发掉血、贴脸猎犬，直接读条回家。
+
+        猎犬比人跑得快，先反向拉 15 格只会被边追边啃；读条那几秒更跑不掉。
+        中远距的普通危险（5~10 格蜘蛛、血量 > 60）仍先脱离再回城。
+        """
+        obs = obs if isinstance(obs, dict) else {}
+        hp = _num(obs.get("hp", obs.get("health")))
+        if hp is not None and hp <= _URGENT_HP:
+            return True
+        params = _reflex_params(act)
+        drop = _num(obs.get("hp_drop"))
+        if drop is None or drop <= 0:
+            drop = _num(params.get("hp_drop"))
+        if drop is not None and drop > 0:
+            return True
+        text = "%s %s" % (_reflex_text(act), params.get("reason") or params.get("why") or "")
+        if "突发掉血" in text:
+            return True
+        return _fast_hostile_near(obs, _URGENT_FAST_RADIUS)
 
     def _flee_from_danger(self, obs, act=None):
         """朝威胁合斥力反方向拉开 ~15 格。绝不传 abort_fn，别被同一条 R0 自我打断。"""
@@ -1635,11 +1901,13 @@ class Cerebellum(object):
         return _reflex_text(act) or action
 
     def _walk_abort_reflex(self, obs):
+        """走路中断本来就只由 R0 触发，这里只补 R0。
+
+        以前走这里会带 clock_only 再读一次轮盘（约 1 秒截屏），被猎犬追时
+        这一秒正好白送。摇杆已经停了，直接按 R0 收尾。
+        """
         try:
-            if getattr(self, "_night_roam_active", False):
-                # 夜探中断只补 R0。血/痛觉一次性标记清掉后不能再评估成 R1 守夜。
-                return self._check_r0_only(obs)
-            return self._check_reflex(obs, clock_only=True)
+            return self._check_r0_only(obs)
         except Exception:
             return None
 

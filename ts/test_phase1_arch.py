@@ -4120,5 +4120,484 @@ class GatherRoamSandboxHoldTests(unittest.TestCase):
         self.assertEqual(planner.state.stats["torches_crafted"], 1)
 
 
+class PerceptionLightReadTests(unittest.TestCase):
+    """只读单位 / 只读背包：批砍批挖不再每次为另一侧付 1.7 秒。"""
+
+    class _GS(object):
+        def __init__(self):
+            self.calls = []
+            self.nearby = [
+                {"prefab": "evergreen", "actions": [5], "x": 5, "z": 5, "dist": 2.8},
+                {"prefab": "evergreen_stump", "actions": [11], "x": 4, "z": 4, "dist": 1.0},
+                {"prefab": "hound", "cls": "UnitCreature", "actions": [6],
+                 "x": 9, "z": 9, "dist": 7.0},
+                {"prefab": "spider_cocoon", "cls": "UnitCampItem", "actions": [6],
+                 "x": 9, "z": 6, "dist": 6.0},
+            ]
+
+        def read_states(self, allow_discover=False, units=False, inventory=False):
+            self.calls.append((units, inventory))
+            out = {
+                "health": 130, "hunger": 150, "sanity": 140,
+                "position": [3.0, 0.0, 4.0], "in_world": True, "zone_id": 42,
+            }
+            if units:
+                out["nearby"] = [dict(u) for u in self.nearby]
+                out["zone_name"] = "沙盒"
+            if inventory:
+                out["inventory"] = {"log": 3, "axe": 1}
+                out["inventory_items"] = [{"prefab": "axe", "slot": 1, "dur": 70}]
+                out["equipped"] = {"prefab": "axe", "dur": 70}
+                out["equipped_items"] = [{"prefab": "torch", "dur": 90}]
+                out["hotbar_items"] = [{"slot": 0, "prefab": "torch", "dur": 90}]
+                out["warehouse"] = {"log": 11}
+                out["bag_unlock_size"] = 20
+            return out
+
+    def test_read_nearby_scans_units_only(self):
+        gs = self._GS()
+        perc = PERC.Perception(gs_mod=gs, clock_fn=lambda: None)
+        snap = perc.read_nearby()
+        # 只发一次 units=True / inventory=False 的读，不扫背包。
+        self.assertEqual(gs.calls, [(True, False)])
+        self.assertEqual(snap["hp"], 130)
+        self.assertEqual(snap["hunger"], 150)
+        self.assertEqual(snap["sanity"], 140)
+        self.assertEqual(snap["position"], [3.0, 0.0, 4.0])
+        self.assertIs(snap["in_world"], True)
+        self.assertEqual(snap["scene_kind"], "sandbox")
+        self.assertEqual(snap["zone_id"], 42)
+        self.assertEqual([u["prefab"] for u in snap["choppable_trees"]], ["evergreen"])
+        self.assertEqual([u["prefab"] for u in snap["diggable_stumps"]], ["evergreen_stump"])
+        self.assertEqual([u["prefab"] for u in snap["hostiles"]], ["hound"])
+        self.assertEqual([u["prefab"] for u in snap["hostile_nests"]], ["spider_cocoon"])
+        self.assertEqual(len(snap["nearby"]), 4)
+        # 轻量视野读不编造背包字段。
+        self.assertNotIn("inventory", snap)
+        self.assertNotIn("equipped", snap)
+
+    def test_read_inventory_scans_bag_only(self):
+        gs = self._GS()
+        perc = PERC.Perception(gs_mod=gs, clock_fn=lambda: None)
+        snap = perc.read_inventory()
+        self.assertEqual(gs.calls, [(False, True)])
+        self.assertEqual(snap["inventory"], {"log": 3, "axe": 1})
+        self.assertEqual(snap["equipped"], {"prefab": "axe", "dur": 70})
+        self.assertEqual(snap["equipped_items"], [{"prefab": "torch", "dur": 90}])
+        self.assertEqual(snap["hotbar_items"], [{"slot": 0, "prefab": "torch", "dur": 90}])
+        self.assertEqual(snap["warehouse"], {"log": 11})
+        self.assertEqual(snap["bag_unlock_size"], 20)
+        self.assertEqual(snap["bag_free_slots"], 19)
+        self.assertEqual(snap["hp"], 130)
+        self.assertEqual(snap["position"], [3.0, 0.0, 4.0])
+        # 轻量背包读不编造视野字段。
+        self.assertNotIn("nearby", snap)
+        self.assertNotIn("choppable_trees", snap)
+
+    def test_light_reads_refresh_cached_full_in_place(self):
+        gs = self._GS()
+        perc = PERC.Perception(gs_mod=gs, clock_fn=lambda: None)
+        perc.read_full(force=True)
+        self.assertIsInstance(perc._full, dict)
+        gs.calls[:] = []
+        near = perc.read_nearby()
+        self.assertEqual(gs.calls, [(True, False)])
+        self.assertEqual(perc._full["choppable_trees"], near["choppable_trees"])
+        self.assertEqual(perc._full["diggable_stumps"], near["diggable_stumps"])
+        gs.calls[:] = []
+        inv = perc.read_inventory()
+        self.assertEqual(gs.calls, [(False, True)])
+        self.assertEqual(perc._full["inventory"], inv["inventory"])
+        self.assertEqual(perc._full["equipped"], inv["equipped"])
+        self.assertEqual(perc._full["bag_free_slots"], inv["bag_free_slots"])
+        # 合并没有把视野字段清掉，也没把背包字段编进 read_nearby。
+        self.assertIsInstance(perc._full["nearby"], list)
+
+    def test_light_reads_survive_dead_memory(self):
+        class _Dead(object):
+            def read_states(self, allow_discover=False, units=False, inventory=False):
+                return None
+
+        perc = PERC.Perception(gs_mod=_Dead(), clock_fn=lambda: None)
+        self.assertEqual(perc.read_nearby()["scene_kind"], "unknown")
+        self.assertIsNone(perc.read_nearby()["choppable_trees"])
+        self.assertIsNone(perc.read_inventory()["inventory"])
+        self.assertIsNone(perc.read_inventory()["equipped"])
+
+
+class BatchHarvestSkillTests(unittest.TestCase):
+    """批砍 + 批挖：5 刀先读背包、树倒复用快照、一次换铲挖多桩。"""
+
+    def _stump_snap(self):
+        return {
+            "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+            "inventory": {"axe": 1, "goldenshovel": 1, "log": 3},
+            "equipped": {"prefab": "axe", "dur": 50},
+            "nearby": [
+                {"prefab": "evergreen_stump", "actions": [11], "unit_id": 21,
+                 "x": 4.0, "z": 0.0, "dist": 4.0},
+                {"prefab": "stump", "actions": [11], "unit_id": 22,
+                 "x": 0.0, "z": 6.0, "dist": 6.0},
+                # 蜘蛛巢 10 格禁区里的旧树桩：绝不走过去挖。
+                {"prefab": "evergreen_stump", "actions": [11], "unit_id": 23,
+                 "x": -22.0, "z": 0.0, "dist": 22.0},
+                {"prefab": "stump", "actions": [11], "unit_id": 24,
+                 "x": 6.0, "z": 0.0, "dist": 6.0},
+                {"prefab": "stump", "actions": [11], "unit_id": 25,
+                 "x": 12.0, "z": 0.0, "dist": 12.0},
+                {"prefab": "spider_cocoon", "cls": "UnitCampItem", "actions": [6],
+                 "x": -20.0, "z": 0.0, "dist": 20.0},
+            ],
+            "diggable_stumps": [
+                {"prefab": "evergreen_stump", "actions": [11], "unit_id": 21,
+                 "x": 4.0, "z": 0.0, "dist": 4.0},
+                {"prefab": "stump", "actions": [11], "unit_id": 22,
+                 "x": 0.0, "z": 6.0, "dist": 6.0},
+                {"prefab": "evergreen_stump", "actions": [11], "unit_id": 23,
+                 "x": -22.0, "z": 0.0, "dist": 22.0},
+                {"prefab": "stump", "actions": [11], "unit_id": 24,
+                 "x": 6.0, "z": 0.0, "dist": 6.0},
+                {"prefab": "stump", "actions": [11], "unit_id": 25,
+                 "x": 12.0, "z": 0.0, "dist": 12.0},
+            ],
+        }
+
+    def _dig_rig(self, snap, read_inv=None):
+        taps = []
+        walks = []
+        equips = []
+
+        def tap(x, y=None):
+            taps.append((x, y))
+
+        class Move(object):
+            def walk_to(self, pos_fn, target, arrive_dist=0.9, max_steps=8):
+                walks.append((list(target), arrive_dist))
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        class Equip(object):
+            def execute(self, prefab, snap=None, **kwargs):
+                equips.append(prefab)
+                return SB.SkillResult(True, "OK", {"equipped": prefab, "dur": 100}, 0.0, "ok", False)
+
+        walls = SP.BlockedSectorMemory()
+        walls.record((0.0, 0.0), (12.0, 0.0), 1000.0)
+        skill = SP.WoodcutSkill(
+            tap_fn=tap, move_skill=Move(), equip_skill=Equip(), swing_sleep=0,
+            now_fn=lambda: 1000.0, walls=walls,
+            read_inv_fn=read_inv or (lambda: {"inventory": {"log": 5, "goldenshovel": 1}}),
+            btn_fn=lambda name: (1980, 845),
+        )
+        skill.blacklist[24] = 1000.0 + 60.0
+        return skill, taps, walks, equips
+
+    def test_dig_nearby_stumps_swaps_shovel_once_and_avoids_danger(self):
+        snap = self._stump_snap()
+        skill, taps, walks, equips = self._dig_rig(snap)
+        result = skill.dig_nearby_stumps(snap)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        # 只换一次铲，优先金铲。
+        self.assertEqual(equips, ["goldenshovel"])
+        # 只走两个安全树桩：禁区里（23）、黑名单（24）、空气墙后（25）都跳过。
+        self.assertEqual([w[0] for w in walks], [[4.0, 0.0, 0.0], [0.0, 0.0, 6.0]])
+        self.assertTrue(all(w[1] == 1.2 for w in walks))
+        self.assertEqual(result.delta["stumps_dug"], 2)
+        self.assertIsNone(result.delta["reflex"])
+        # 每个桩点两下：挖根 + 顺手捡刚弹出的原木。
+        self.assertEqual(taps, [(1980, 845)] * 4)
+        # 挖前 3 根、挖后 5 根。
+        self.assertEqual(result.delta["log"], 2)
+
+    def test_dig_nearby_stumps_stops_on_reflex_or_stop_check(self):
+        snap = self._stump_snap()
+        skill, taps, walks, equips = self._dig_rig(snap)
+        seen = {"n": 0}
+
+        def reflex():
+            seen["n"] += 1
+            if seen["n"] >= 2:
+                return {"rule_id": "R0", "action": "escape_home", "reason": "猎犬"}
+            return None
+
+        result = skill.dig_nearby_stumps(snap, reflex_check_fn=reflex)
+        self.assertEqual(result.delta["stumps_dug"], 1)
+        self.assertEqual(result.delta["reflex"]["action"], "escape_home")
+        self.assertEqual(len(walks), 1)
+        self.assertEqual(taps, [(1980, 845)] * 2)
+
+        snap2 = self._stump_snap()
+        skill2, taps2, walks2, equips2 = self._dig_rig(snap2)
+        result2 = skill2.dig_nearby_stumps(snap2, stop_check_fn=lambda: "BAG_FULL")
+        self.assertEqual(result2.delta["stumps_dug"], 0)
+        self.assertEqual(walks2, [])
+        self.assertEqual(taps2, [])
+
+    def test_dig_nearby_stumps_without_candidate_or_shovel_does_not_swap(self):
+        empty = {
+            "position": [0.0, 0.0, 0.0],
+            "inventory": {"shovel": 1, "log": 0},
+            "nearby": [],
+            "diggable_stumps": [],
+        }
+        skill, taps, walks, equips = self._dig_rig(empty)
+        result = skill.dig_nearby_stumps(empty)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.reason, "附近无安全树桩")
+        self.assertEqual(result.delta, {"stumps_dug": 0, "log": 0})
+        self.assertEqual(equips, [])
+        self.assertEqual(taps, [])
+        self.assertEqual(walks, [])
+
+        bare = dict(empty, inventory={"axe": 1, "log": 0}, diggable_stumps=[
+            {"prefab": "stump", "actions": [11], "x": 4.0, "z": 0.0, "dist": 4.0},
+        ])
+        skill2, taps2, walks2, equips2 = self._dig_rig(bare)
+        result2 = skill2.dig_nearby_stumps(bare)
+        self.assertTrue(result2.ok, result2)
+        self.assertEqual(result2.reason, "附近无安全树桩")
+        self.assertEqual(result2.delta, {"stumps_dug": 0, "log": 0})
+        self.assertEqual(equips2, [])
+        self.assertEqual(taps2, [])
+
+        # 换铲失败就当没这回事，不挖、不捡。
+        snap = self._stump_snap()
+        skill3, taps3, walks3, _e3 = self._dig_rig(snap)
+
+        class BadEquip(object):
+            def execute(self, prefab, snap=None, **kwargs):
+                return SB.SkillResult(False, "NO_TOOL", {}, 0.0, "换不上", True)
+
+        skill3.equip_skill = BadEquip()
+        result3 = skill3.dig_nearby_stumps(snap)
+        self.assertFalse(result3.ok)
+        self.assertEqual(result3.code, "NO_TOOL")
+        self.assertEqual(result3.delta["stumps_dug"], 0)
+        self.assertEqual(taps3, [])
+
+    def _wood_rig(self, inv, nearby_after, read_inv=None, read_nearby=None):
+        state = {"phase": "chop", "axe_dur": 100, "swings": 0, "log": 0}
+        taps, equips, walks = [], [], []
+
+        def tap(x, y=None):
+            taps.append((x, y))
+            if (x, y) == (1904, 660):
+                state["swings"] += 1
+                state["axe_dur"] -= 1
+                if state["swings"] >= 5:
+                    state["phase"] = "down"
+            elif (x, y) == (1980, 845):
+                state["log"] += 1
+
+        def read_fast():
+            return {
+                "axe_dur": state["axe_dur"],
+                "tree_present": state["phase"] != "down",
+                "equipped": "axe",
+                "log": state["log"],
+            }
+
+        def read_full():
+            rows = nearby_after if state["phase"] == "down" else []
+            return {
+                "inventory": dict(inv, log=state["log"]),
+                "nearby": rows,
+                "equipped": "axe",
+                "position": [5.0, 0.0, 6.0],
+            }
+
+        class Move(object):
+            def walk_to(self, pos_fn, target, arrive_dist=0.9, max_steps=8):
+                walks.append((list(target), arrive_dist))
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        class Equip(object):
+            def execute(self, prefab, snap=None, **kwargs):
+                equips.append(prefab)
+                return SB.SkillResult(True, "OK", {"equipped": prefab, "dur": 100}, 0.0, "ok", False)
+
+        skill = SP.WoodcutSkill(
+            tap_fn=tap, read_fast_fn=read_fast, read_full_fn=read_full,
+            read_inv_fn=read_inv, read_nearby_fn=read_nearby,
+            move_skill=Move(), equip_skill=Equip(), swing_sleep=0,
+            btn_fn=lambda name: (1904, 660) if name == "chop" else (1980, 845),
+        )
+        snap = {
+            "equipped": {"prefab": "axe", "dur": 100},
+            "axe_dur": 100,
+            "position": [5.0, 0.0, 6.0],
+            "inventory": dict(inv),
+            "choppable_trees": [
+                {"unit_id": 4, "prefab": "evergreen", "actions": [5],
+                 "dist": 1.0, "x": 5, "z": 6},
+            ],
+        }
+        return skill, snap, state, taps, equips, walks
+
+    def test_dig_stump_false_keeps_axe_handy_and_skips_single_stump(self):
+        rows = [
+            {"prefab": "evergreen_stump", "actions": [11], "x": 5.1, "z": 6.0},
+            {"prefab": "log", "x": 5.2, "z": 6.1},
+        ]
+        inv = {"axe": 1, "shovel": 1, "log": 0}
+
+        skill, snap, state, taps, equips, walks = self._wood_rig(inv, rows)
+        batched = skill.execute(dict(snap), dig_stump=False)
+        self.assertTrue(batched.ok, batched)
+        self.assertEqual(batched.delta["log"], 1)
+        self.assertEqual(batched.delta["swings"], 5)
+        # 斧头不离手：一次铲子都没换，树桩留给一次换铲的批挖。
+        self.assertNotIn("stumps_dug", batched.delta)
+        self.assertEqual(equips, [])
+        self.assertEqual([t for t in taps if t == (1980, 845)], [(1980, 845)])
+        self.assertEqual(state["log"], 1)
+
+        # 默认 dig_stump=True 行为不变：砍倒后切铲挖根，再捡木。
+        single, single_snap, single_state, single_taps, single_equips, single_walks =             self._wood_rig(inv, rows)
+        dug = single.execute(dict(single_snap))
+        self.assertTrue(dug.ok, dug)
+        self.assertEqual(dug.delta.get("stumps_dug"), 1)
+        self.assertEqual(single_equips, ["shovel"])
+        # 挖根那一下也把树桩里的原木带出来了，捡木再 +1。
+        self.assertEqual(dug.delta["log"], 2)
+        self.assertEqual(len([t for t in single_taps if t == (1980, 845)]), 2)
+        self.assertTrue(any(
+            abs(w[0][0] - 5.1) < 0.01 and w[1] == 1.2 for w in single_walks
+        ))
+
+    def test_woodcut_prefers_inventory_read_and_reuses_nearby_snapshot(self):
+        state = {"swings": 0, "log": 0}
+        counts = {"full": 0, "nearby": 0, "inv": 0}
+
+        def tap(x, y=None):
+            if (x, y) == (1904, 660):
+                state["swings"] += 1
+            elif (x, y) == (1980, 845):
+                state["log"] += 1
+
+        def read_fast():
+            # 真机快门快照：没有 equipped / axe_dur / nearby。
+            return {"scene_kind": "sandbox", "hp": 140,
+                    "position": [1.0, 0.0, 1.0], "equipped": None}
+
+        def read_full():
+            counts["full"] += 1
+            raise AssertionError("批砍路径不该再调全量读")
+
+        def read_inv():
+            counts["inv"] += 1
+            # 树倒之后斧头耐久不再下降，和 dur_now 相等。
+            return {"inventory": {"axe": 1, "log": state["log"]},
+                    "equipped": {"prefab": "axe", "dur": 100 - min(state["swings"], 5)}}
+
+        def read_nearby():
+            counts["nearby"] += 1
+            fallen = state["swings"] >= 5
+            return {
+                "scene_kind": "sandbox", "position": [1.0, 0.0, 1.0],
+                "nearby": ([{"prefab": "log", "x": 1.5, "z": 1.5, "dist": 0.6}]
+                           if fallen else []),
+                "choppable_trees": [] if fallen else [
+                    {"unit_id": 5, "prefab": "evergreen", "actions": [5],
+                     "dist": 1.2, "x": 1.5, "z": 1.5},
+                ],
+            }
+
+        class Move(object):
+            def walk_to(self, pos_fn, target, arrive_dist=0.9, max_steps=8):
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        skill = SP.WoodcutSkill(
+            tap_fn=tap, read_fast_fn=read_fast, read_full_fn=read_full,
+            read_inv_fn=read_inv, read_nearby_fn=read_nearby,
+            move_skill=Move(), swing_sleep=0,
+            btn_fn=lambda name: (1904, 660) if name == "chop" else (1980, 845),
+        )
+        snap = {
+            "scene_kind": "sandbox", "position": [1.0, 0.0, 1.0],
+            "equipped": {"prefab": "axe", "dur": 100},
+            "inventory": {"axe": 1, "log": 0},
+            "choppable_trees": [
+                {"unit_id": 5, "prefab": "evergreen", "actions": [5],
+                 "dist": 1.2, "x": 1.5, "z": 1.5},
+            ],
+        }
+        result = skill.execute(dict(snap), dig_stump=False)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        self.assertEqual(result.delta["swings"], 10)
+        self.assertEqual(result.delta["log"], 1)
+        # 一次全量读都没有：第 2 批先读背包发现耐久掉了 → 接着砍；
+        # 第 3 批耐久不再掉 → 读一次视野确认树倒，这份快照直接拿去捡原木。
+        self.assertEqual(counts["full"], 0)
+        self.assertEqual(counts["nearby"], 1)
+        self.assertGreaterEqual(counts["inv"], 2)
+        self.assertEqual(state["log"], 1)
+
+    def test_equip_verifies_via_light_inventory_read(self):
+        taps = []
+        full_calls = []
+        skill = SP.EquipSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_fast_fn=lambda: {"equipped": None},
+            read_inv_fn=lambda: {"equipped": {"prefab": "axe", "dur": 66}},
+            read_full_fn=lambda: full_calls.append("full") or {},
+            bag_xy=(2112, 347), menu_xy=(2005, 61), close_xy=(2205, 55),
+            settle_s=0,
+        )
+        snap = {
+            "equipped": {"prefab": "torch", "dur": 100},
+            "inventory": {"axe": 1},
+            "inventory_items": [{"prefab": "axe", "slot": 8, "num": 1}],
+        }
+        result = skill.execute("axe", snap=snap)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.delta["via"], "bag")
+        # 新装备对象和耐久一起带回，调用方不用再扫一次全量。
+        self.assertEqual(result.delta["equipped_obj"], {"prefab": "axe", "dur": 66})
+        self.assertEqual(result.delta["dur"], 66.0)
+        self.assertEqual(full_calls, [])
+
+        # 轻量背包读给不出 equipped 时才回退全量读。
+        fallback_calls = []
+        skill2 = SP.EquipSkill(
+            tap_fn=lambda x, y=None: None,
+            read_fast_fn=lambda: {"equipped": None},
+            read_inv_fn=lambda: {"equipped": None},
+            read_full_fn=lambda: fallback_calls.append("full") or {
+                "equipped": {"prefab": "axe", "dur": 88},
+            },
+            bag_xy=(2112, 347), menu_xy=(2005, 61), close_xy=(2205, 55),
+            settle_s=0,
+        )
+        result2 = skill2.execute("axe", snap=dict(snap))
+        self.assertTrue(result2.ok, result2)
+        self.assertEqual(result2.delta["dur"], 88.0)
+        self.assertEqual(fallback_calls, ["full"])
+
+    def test_already_equipped_delta_carries_durability(self):
+        skill = SP.EquipSkill(settle_s=0)
+        snap = {"equipped": {"prefab": "axe", "dur": 73}, "inventory": {"axe": 1}}
+        result = skill.execute("axe", snap=snap)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.delta["via"], "hand")
+        self.assertEqual(result.delta["equipped_obj"], {"prefab": "axe", "dur": 73})
+        self.assertEqual(result.delta["dur"], 73.0)
+
+    def test_map_explorer_clears_empty_forest_anchors(self):
+        ex = SP.MapExplorer()
+        ex.forests = [(4.0, 0.0), (0.0, 20.0), (40.0, 0.0)]
+        # 26 格内全清（旧值 14 会漏掉 20 格那条）。
+        removed = ex.clear_forests_near([0.0, 0.0, 0.0], radius=26.0)
+        self.assertEqual(removed, 2)
+        self.assertEqual(ex.forests, [(40.0, 0.0)])
+        # 读不到坐标不动手。
+        self.assertEqual(ex.clear_forests_near(None), 0)
+        self.assertEqual(ex.forests, [(40.0, 0.0)])
+        self.assertEqual(ex.clear_forests_near({"x": 40.0, "z": 0.0}, radius=26.0), 1)
+        self.assertEqual(ex.forests, [])
+
+
 if __name__ == "__main__":
     unittest.main()

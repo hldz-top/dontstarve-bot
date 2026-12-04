@@ -584,6 +584,27 @@ def _target_still_up(snap, target):
     return None
 
 
+def _delta_of(result):
+    """技能返回的 delta。SkillResult 和旧 dict mock 都认。"""
+    raw = result.get("delta") if isinstance(result, dict) else getattr(result, "delta", None)
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _ok_of(result):
+    if isinstance(result, dict):
+        return bool(result.get("ok"))
+    return bool(getattr(result, "ok", False))
+
+
+def _equip_delta(got, prefab, via):
+    """换装成功的 delta。带上新装备对象和耐久，调用方不用再扫一次全量堆。"""
+    out = {"equipped": prefab, "via": via}
+    if isinstance(got, dict):
+        out["equipped_obj"] = got
+    out["dur"] = _dur(got)
+    return out
+
+
 def _is_junk(prefab):
     p = str(prefab or "")
     if not p or p in PROTECTED_PREFABS:
@@ -600,7 +621,7 @@ class EquipSkill:
                  step_x=134, step_y=131, origin_x=1591, origin_y=216, cols=5,
                  coords=None, bag_xy=None, menu_xy=None, close_xy=None,
                  grab_fn=None, settle_s=0.0, hotbar_settle_s=0.0,
-                 has_close_x_fn=None):
+                 has_close_x_fn=None, read_inv_fn=None):
         # 格子原点/步长：2026-12 真机量槽内亮块中心。
         # 列中心 1591/1725/1860/1994/2128（步长 134），行中心 216/346/478/609（步长 131）。
         # 旧值 145×135 会点偏一格。不是 124。
@@ -608,6 +629,8 @@ class EquipSkill:
         self.tap_fn = tap_fn
         self.read_fast_fn = read_fast_fn
         self.read_full_fn = read_full_fn
+        # 轻量背包读（~0.55s）。真机 read_fast 不扫背包，核验装备不必每次全量 3.6s。
+        self.read_inv_fn = read_inv_fn
         self.step_x = step_x
         self.step_y = step_y
         self.origin_x = origin_x
@@ -638,7 +661,8 @@ class EquipSkill:
         # 手上已经是火把时，残血或守夜强制换装不能早退，要去背包拿最高耐久。
         swap_fresh_torch = self._swap_fresh_torch(prefab, eq, snap, force_swap)
         if _prefab(eq) == prefab and not swap_fresh_torch:
-            return _res(True, "OK", "已装备 %s" % prefab, False, t0=t0)
+            return _res(True, "OK", "已装备 %s" % prefab, False,
+                        delta=_equip_delta(eq, prefab, "hand"), t0=t0)
         if not swap_fresh_torch:
             hot = self._try_hotbar(prefab, snap, t0, prefer_fast_hotbar=prefer_fast)
             if hot is not None:
@@ -675,16 +699,22 @@ class EquipSkill:
         self._pause()
         self._tap_close(opened, close_xy)
         fast = self._fast() or {}
-        # 真机 read_fast 不扫背包，equipped 固定 None。有全量读就回退核验。
-        # 快读根本没给 equipped 键、又没有 read_full_fn 时，仍报 EQUIP_UNVERIFIED。
-        if fast.get("equipped") is None and self.read_full_fn:
-            full = self._full() or {}
-            if (
-                isinstance(full, dict)
-                and "equipped" in full
-                and full.get("equipped") is not None
-            ):
-                fast = full
+        # 真机 read_fast 不扫背包，equipped 固定 None。先问轻量背包读（~0.55s），
+        # 读不到或没注入再回退全量读（~3.6s）。快读根本没给 equipped 键、
+        # 又没有可回退的读时，仍报 EQUIP_UNVERIFIED。
+        if fast.get("equipped") is None:
+            if self.read_inv_fn is not None:
+                inv = self._inv() or {}
+                if isinstance(inv, dict) and inv.get("equipped") is not None:
+                    fast = inv
+            if fast.get("equipped") is None and self.read_full_fn:
+                full = self._full() or {}
+                if (
+                    isinstance(full, dict)
+                    and "equipped" in full
+                    and full.get("equipped") is not None
+                ):
+                    fast = full
         # 二次核验只看内存。内存没给 equipped 字段就不能假装成功。
         if "equipped" not in fast:
             return _res(
@@ -695,7 +725,7 @@ class EquipSkill:
         got = fast.get("equipped", None)
         if _prefab(got) == prefab:
             return _res(True, "OK", "已核验装备 %s" % prefab, False,
-                        delta={"equipped": prefab, "via": "bag"}, t0=t0)
+                        delta=_equip_delta(got, prefab, "bag"), t0=t0)
         return _res(
             False, "EQUIP_UNVERIFIED",
             "点了背包但内存 equipped=%s，未核验为 %s" % (got, prefab),
@@ -756,7 +786,7 @@ class EquipSkill:
         if "equipped" not in fast or _prefab(fast.get("equipped")) != prefab:
             return None
         return _res(True, "OK", "快捷栏已核验装备 %s" % prefab, False,
-                    delta={"equipped": prefab, "via": "hotbar"}, t0=t0)
+                    delta=_equip_delta(fast.get("equipped"), prefab, "hotbar"), t0=t0)
 
     def _pick_hotbar(self, items, prefab):
         cands = []
@@ -914,6 +944,14 @@ class EquipSkill:
                 chosen_d = d
         return chosen
 
+    def _inv(self):
+        if not self.read_inv_fn:
+            return None
+        try:
+            return self.read_inv_fn()
+        except Exception:
+            return None
+
     def _full(self):
         if not self.read_full_fn:
             return None
@@ -1069,6 +1107,32 @@ class MapExplorer:
         if cell is not None:
             self.blocked.add(cell)
 
+    def clear_forests_near(self, pos, radius=26.0):
+        """砍空的林子不留锚点。删掉 pos 附近 radius 格内的林区记录。"""
+        if isinstance(pos, dict):
+            pos = [pos.get("x"), 0.0, pos.get("z", pos.get("y"))]
+        xz = _xyz_pos(pos)
+        if xz is None:
+            return 0
+        try:
+            limit = float(radius)
+        except (TypeError, ValueError):
+            limit = 26.0
+        kept = []
+        removed = 0
+        for pt in self.forests:
+            row = pt
+            if isinstance(row, dict):
+                row = [row.get("x"), 0.0, row.get("z", row.get("y"))]
+            pxz = _xyz_pos(row)
+            dist = _xz_dist(xz, pxz) if pxz is not None else None
+            if dist is not None and dist <= limit:
+                removed += 1
+                continue
+            kept.append(pt)
+        self.forests = kept
+        return removed
+
     def next_frontier(self, cur_pos, walls=None, now=None, max_ring=4,
                       danger_zones=None):
         """最近未探索格。danger_zones 非空时跳过落点/直线穿过禁区的格。"""
@@ -1177,10 +1241,13 @@ class WoodcutSkill:
                  move_skill=None, craft_skill=None, btn_fn=None, equip_skill=None,
                  swing_sleep=0.65, batch_swings=5, blacklist=None, now_fn=None,
                  grab_fn=None, max_batches=5, coords=None,
-                 explorer=None, walls=None):
+                 explorer=None, walls=None, read_inv_fn=None, read_nearby_fn=None):
         self.tap_fn = tap_fn
         self.read_fast_fn = read_fast_fn
         self.read_full_fn = read_full_fn
+        # 轻量读：背包 0.55s、单位 1.9s。全量读 3.6s，能少一次是一次。
+        self.read_inv_fn = read_inv_fn
+        self.read_nearby_fn = read_nearby_fn
         self.move_skill = move_skill
         self.craft_skill = craft_skill
         self.btn_fn = btn_fn
@@ -1201,7 +1268,7 @@ class WoodcutSkill:
         # 本次 execute 因敌怪/巢穴跳过几棵树。全跳光就不再漫游，直接 NO_TARGET。
         self._danger_skipped = 0
 
-    def execute(self, snap=None, **kwargs):
+    def execute(self, snap=None, dig_stump=True, **kwargs):
         t0 = time.time()
         if snap is None and self.read_full_fn:
             try:
@@ -1232,6 +1299,8 @@ class WoodcutSkill:
         trees.sort(key=lambda u: float(u.get("dist", 1e9)))
         eq = snap.get("equipped")
         dur_after_equip = None
+        # 5 刀复查时顺手留下的含 nearby 快照。树倒后找原木直接复用。
+        post_chop_snap = None
         if eq is not None and not _is_axe(eq):
             equip = self.equip_skill or EquipSkill(
                 tap_fn=self.tap_fn, read_fast_fn=self.read_fast_fn,
@@ -1241,14 +1310,33 @@ class WoodcutSkill:
             if not getattr(got, "ok", False):
                 return got
             # 造完铲子会自动把铲子举到手上，再切回斧头时旧 snap 的 axe_dur 可能是
-            # 包里另一把斧头的。能全量读就刷一次，让 dur_start 跟着手里这根真斧头走。
-            fresh = self._full()
-            if isinstance(fresh, dict):
-                dur_after_equip = _axe_dur(fresh)
+            # 包里另一把斧头的。换装 delta 已经带新装备和耐久，直接拿来用；
+            # 缺失才轻量读背包（0.55s），最后才回退全量（3.6s）。
+            env = _delta_of(got)
+            dur_after_equip = _num_val(env.get("dur"))
+            equipped_obj = env.get("equipped_obj")
+            if isinstance(equipped_obj, dict):
+                snap["equipped"] = equipped_obj
+            elif env.get("equipped"):
+                snap["equipped"] = env.get("equipped")
+            if dur_after_equip is not None:
+                snap["axe_dur"] = dur_after_equip
+                snap["equipped_dur"] = dur_after_equip
+            if dur_after_equip is None:
+                inv = self._inv() or {}
+                dur_after_equip = _axe_dur(inv)
                 if dur_after_equip is not None:
                     for key in ("equipped", "equipped_dur", "axe_dur"):
-                        if key in fresh:
-                            snap[key] = fresh[key]
+                        if key in inv:
+                            snap[key] = inv[key]
+            if dur_after_equip is None:
+                fresh = self._full()
+                if isinstance(fresh, dict):
+                    dur_after_equip = _axe_dur(fresh)
+                    if dur_after_equip is not None:
+                        for key in ("equipped", "equipped_dur", "axe_dur"):
+                            if key in fresh:
+                                snap[key] = fresh[key]
         pos = snap.get("position")
         pos_fn = _live_pos(self.read_fast_fn, pos)
         cur_xz = _as_xz(pos)
@@ -1319,16 +1407,30 @@ class WoodcutSkill:
             tree_up = _tree_up(fast, target)
             unchanged = dur_after == dur_now
             # 实机快读默认没有 nearby，也没有 equipped / inventory_items。
-            # 耐久“没掉”可能只是读不到，不能当成没砍中：全量读一次确认树倒没倒、
-            # 斧头耐久是不是真降了。否则连砍 5 刀的大树会被误拉黑 60 秒。
+            # 耐久“没掉”可能只是读不到，不能当成没砍中。先只读背包核验（0.55s）：
+            # 真降了就是这 5 刀砍中了，直接再砍一批，不扫单位也不全量读。
             if unchanged and tree_up and not _fast_has_presence(fast):
-                full_chk = self._full() or {}
+                dur_known = None
+                if self.read_inv_fn is not None and _axe_dur(fast) is None:
+                    inv_chk = self._inv() or {}
+                    dur_known = _axe_dur(inv_chk)
+                    if dur_known is not None and dur_known != dur_now:
+                        dur_now = dur_known
+                        continue
+                # 耐久没降（树大概率已倒或没砍中）：再看一眼单位。这份带 nearby
+                # 的快照直接留给后面找原木，绝不再为同一件事全量读第二遍。
+                view = self._nearby() or {}
+                if not isinstance(view, dict):
+                    view = {}
+                post_chop_snap = view
                 if _axe_dur(fast) is None:
-                    real_dur = _axe_dur(full_chk)
+                    real_dur = _axe_dur(view)
+                    if real_dur is None:
+                        real_dur = dur_known
                     if real_dur is not None:
                         dur_after = real_dur
                         unchanged = dur_after == dur_now
-                judged = _target_still_up(full_chk, target)
+                judged = _target_still_up(view, target)
                 if judged is False:
                     tree_up = False
                 elif judged is None and unchanged:
@@ -1356,13 +1458,24 @@ class WoodcutSkill:
                     return _res(False, "TIMEOUT", "砍到上限树还在", True,
                                 delta={"swings": swings}, t0=t0)
                 timed_out = True
-        full = full_timeout if isinstance(full_timeout, dict) else (self._full() or {})
+        # 树倒那一刻已经有一份带 nearby 的快照（砍到上限的全量 / 5 刀复查），
+        # 直接复用，别再为找原木全量读一遍。都没有才补一次视野读。
+        full = None
+        for cand in (full_timeout, post_chop_snap):
+            if isinstance(cand, dict) and isinstance(cand.get("nearby"), list):
+                full = cand
+                break
+        if full is None:
+            full = self._nearby() or {}
+            if not isinstance(full, dict):
+                full = {}
         before = _log_of(full)
         if before is None:
             before = _log_of(snap) or 0
         stumps_dug = 0
         # 砍到上限还没倒的树不挖根，先把已经倒下的原木捡了。
-        if not timed_out:
+        # dig_stump=False 是批砍模式：斧头不离手，树桩留给一次换铲的批挖。
+        if not timed_out and dig_stump:
             stumps_dug = self._dig_fresh_stump(snap, full, xyz, pos, pos_fn)
             if stumps_dug:
                 full = self._full() or full
@@ -1375,7 +1488,9 @@ class WoodcutSkill:
             if self.swing_sleep:
                 time.sleep(0.35)
         after = None
-        if self.read_full_fn:
+        if self.read_inv_fn is not None:
+            after = _log_of(self._inv() or {})
+        if after is None and self.read_full_fn:
             after = _log_of(self._full() or {})
         if after is None:
             after = _log_of(self._fast() or {})
@@ -1410,6 +1525,146 @@ class WoodcutSkill:
             delta=delta,
             t0=t0,
         )
+
+    def dig_nearby_stumps(self, snap, radius=18.0, max_stumps=12,
+                          reflex_check_fn=None, stop_check_fn=None):
+        """一次换铲，把视野里所有安全树桩（含旧树桩）一口气挖掉。
+
+        批砍中途不换铲：斧头不离手，砍完一片再统一挖根。只换一次装，
+        没有候选或随身没铲子立刻返回，不动背包。
+        """
+        t0 = time.time()
+        snap = snap if isinstance(snap, dict) else {}
+        idle = {"stumps_dug": 0, "log": 0}
+        if not _owns_any(snap, SHOVEL_NAMES):
+            return _res(True, "OK", "附近无安全树桩", False, delta=dict(idle), t0=t0)
+        cands = self._stump_candidates(snap, radius, max_stumps)
+        name = None
+        for cand in SHOVEL_PREFER:
+            if _owns_any(snap, (cand,)):
+                name = cand
+                break
+        if not cands or not name:
+            return _res(True, "OK", "附近无安全树桩", False, delta=dict(idle), t0=t0)
+        equip = self.equip_skill or EquipSkill(
+            tap_fn=self.tap_fn, read_fast_fn=self.read_fast_fn,
+            read_full_fn=self.read_full_fn, coords=self.coords,
+            read_inv_fn=self.read_inv_fn,
+        )
+        try:
+            got = equip.execute(name, snap=snap)
+        except Exception:
+            got = None
+        if not _ok_of(got):
+            return _res(False, "NO_TOOL", "换铲失败，放弃批挖树桩", True,
+                        delta=dict(idle), t0=t0)
+        # 挖前圆木数。snap 里读不到背包才轻量读一次。
+        before_log = _log_of(snap)
+        if before_log is None:
+            before_log = _log_of(self._inv() or {})
+        if before_log is None:
+            before_log = _log_of(self._full() or {})
+        pos = snap.get("position")
+        pos_fn = _live_pos(self.read_fast_fn, pos)
+        interact_at = self._locate_once("interact", INTERACT_BTN)
+        dug = 0
+        hit_reflex = None
+        for unit, xyz in cands:
+            if callable(reflex_check_fn):
+                try:
+                    hit_reflex = reflex_check_fn()
+                except Exception:
+                    hit_reflex = None
+                if hit_reflex is not None:
+                    break
+            if callable(stop_check_fn):
+                try:
+                    stopped = stop_check_fn()
+                except Exception:
+                    stopped = None
+                if stopped:
+                    break
+            walked = _walk(self.move_skill, pos, xyz, arrive=1.2, pos_fn=pos_fn)
+            if _walk_too_far(walked, 2.5):
+                uid = _uid(unit)
+                if uid is not None:
+                    self.blacklist[uid] = self.now_fn() + BLACKLIST_S
+                continue
+            _tap(self.tap_fn, interact_at)
+            # swing_sleep==0 是离线单测，不睡。真机挖根 0.55s。
+            if self.swing_sleep:
+                time.sleep(0.55)
+            # 再补一刀，把刚弹出来的原木顺手捡进包。
+            _tap(self.tap_fn, interact_at)
+            if self.swing_sleep:
+                time.sleep(0.35)
+            dug += 1
+        delta = dict(idle)
+        delta["stumps_dug"] = dug
+        delta["reflex"] = hit_reflex
+        if dug > 0:
+            after = None
+            if self.read_inv_fn is not None:
+                after = _log_of(self._inv() or {})
+            if after is None:
+                after = _log_of(self._full() or {})
+            if after is None:
+                after = _log_of(self._fast() or {})
+            if after is not None and before_log is not None:
+                delta["log"] = max(0, int(after) - int(before_log))
+        return _res(True, "OK", "挖了 %s 个安全树桩" % dug, False, delta=delta, t0=t0)
+
+    def _stump_candidates(self, snap, radius, max_stumps):
+        """安全树桩 [(unit, xyz), ...]，按离人距离升序，最多 max_stumps 个。
+
+        跳过黑名单、空气墙/海崖扇区、敌怪 10 格禁区（落点在禁区或直线穿过禁区）。
+        """
+        import domain_kb as D
+        try:
+            limit = float(radius)
+        except (TypeError, ValueError):
+            limit = 18.0
+        try:
+            cap = max(0, int(max_stumps))
+        except (TypeError, ValueError):
+            cap = 12
+        if cap <= 0:
+            return []
+        rows = snap.get("diggable_stumps")
+        if not isinstance(rows, list):
+            rows = [u for u in (snap.get("nearby") or []) if isinstance(u, dict)]
+        pos_xz = _as_xz(snap.get("position"))
+        zones = collect_danger_zones(snap)
+        now = self.now_fn()
+        out = []
+        for unit in rows:
+            if not isinstance(unit, dict) or not D.is_diggable_stump(unit):
+                continue
+            uid = _uid(unit)
+            exp = self.blacklist.get(uid)
+            if exp is not None and now < exp:
+                continue
+            xyz = _xyz(unit)
+            if xyz is None:
+                continue
+            xz = _as_xz(xyz)
+            dist = None
+            if pos_xz is not None and xz is not None:
+                dist = _xz_dist(pos_xz, xz)
+            if dist is None:
+                dist = _num_val(unit.get("dist"))
+            if dist is None or dist > limit:
+                continue
+            if self.walls.is_blocked(pos_xz, xyz, now):
+                continue
+            if zones and (
+                point_in_danger(xz, zones)
+                or segment_hits_danger(pos_xz, xz, zones)
+            ):
+                continue
+            out.append((unit, xyz, dist))
+        out.sort(key=lambda row: row[2])
+        return [(unit, xyz) for unit, xyz, _dist in out[:cap]]
 
     def _roam_for_forest(self, snap, now, t0):
         """眼前没树：沙盒里朝最近未探索格推进。没移动技能、不在沙盒、无路可走则交给 NO_TARGET。
@@ -1666,6 +1921,25 @@ class WoodcutSkill:
             return self.read_fast_fn()
         except Exception:
             return None
+
+    def _inv(self):
+        if not self.read_inv_fn:
+            return None
+        try:
+            return self.read_inv_fn()
+        except Exception:
+            return None
+
+    def _nearby(self):
+        """视野读。轻量读拿不到 nearby（读失败）才回退全量。"""
+        if self.read_nearby_fn:
+            try:
+                got = self.read_nearby_fn()
+            except Exception:
+                got = None
+            if isinstance(got, dict) and isinstance(got.get("nearby"), list):
+                return got
+        return self._full()
 
     def _full(self):
         if not self.read_full_fn:
@@ -2225,6 +2499,9 @@ class RecoverSkill:
                     last = self.read_fast_fn() or {}
                 except Exception:
                     last = {}
+            # 回家读条途中死了：幽灵界面没有回家按钮，再等 45 秒纯属瞎耗。
+            if _hp_of(last) is not None and _hp_of(last) <= 0:
+                return _res(False, "STUCK", "回家途中玩家已死亡，停手等人工处理", True, t0=t0)
             pos = last.get("position")
             moved = _xz_dist(_xyz_pos(before), _xyz_pos(pos))
             arrived = last.get("in_world") is True and (
@@ -2941,17 +3218,24 @@ class IdleSkill:
 
 def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
                    move_skill=None, craft_skill=None, craft_fn=None,
-                   btn_fn=None, coords=None, run_fn=None, **kwargs):
-    """标准技能 + 规则层/战役层会点名的名字。无参调用仍然能注册全套，方便单测。"""
+                   btn_fn=None, coords=None, run_fn=None,
+                   read_inv_fn=None, read_nearby_fn=None, equip_settle_s=None,
+                   **kwargs):
+    """标准技能 + 规则层/战役层会点名的名字。无参调用仍然能注册全套，方便单测。
+
+    read_inv_fn / read_nearby_fn 是可选的轻量读（背包 0.55s / 单位 1.9s），
+    不传时全部退回全量读，旧调用行为不变。equip_settle_s 不传就跟随 settle_s。
+    """
     reg = SB.SkillRegistry()
     # 砍树和三种采集共用一份探图/空气墙，一方撞海崖另一方别再往同一格送。
     explorer = MapExplorer()
     walls = BlockedSectorMemory()
     # 真机要点开面板再点格子，离线无 tap_fn 时不睡，免得单测变慢。
     settle = kwargs.get("settle_s", 1.2 if tap_fn is not None else 0.0)
+    equip_settle = settle if equip_settle_s is None else equip_settle_s
     equip = EquipSkill(
         tap_fn=tap_fn, read_fast_fn=read_fast_fn, read_full_fn=read_full_fn,
-        coords=coords, settle_s=settle,
+        coords=coords, settle_s=equip_settle, read_inv_fn=read_inv_fn,
         hotbar_settle_s=kwargs.get("hotbar_settle_s", 0.2 if tap_fn is not None else 0.0),
         has_close_x_fn=kwargs.get("has_close_x_fn"),
     )
@@ -2960,6 +3244,7 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
         move_skill=move_skill, craft_skill=craft_skill, btn_fn=btn_fn,
         equip_skill=equip, swing_sleep=kwargs.get("swing_sleep", 0.65),
         coords=coords, explorer=explorer, walls=walls,
+        read_inv_fn=read_inv_fn, read_nearby_fn=read_nearby_fn,
     )
     night = NightHoldSkill(
         tap_fn=tap_fn, read_fast_fn=read_fast_fn, read_full_fn=read_full_fn,

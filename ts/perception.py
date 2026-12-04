@@ -63,6 +63,113 @@ class Perception:
         snap["location_label"] = self._fast_location_label(scene)
         return snap
 
+    def read_nearby(self):
+        """轻量视野读：扫单位，不扫背包。真机 ~1.9s 而不是 3.6s。
+
+        真机 read_full 一次要 3.6s（units=True, inventory=True）。批砍/批挖只需要
+        「周围有什么、人站哪」，不该每次都为背包和装备付全价。
+        """
+        st = self._call_gs(units=True, inventory=False)
+        if not isinstance(st, dict):
+            return self._empty_view()
+        nearby = st["nearby"] if "nearby" in st else None
+        if not isinstance(nearby, list):
+            nearby = None
+        choppable, hostiles, nests = self._split_nearby(nearby)
+        scene = self._scene_kind(st)
+        snap = {
+            "nearby": nearby,
+            "choppable_trees": choppable,
+            "diggable_stumps": self._diggable_stumps(nearby),
+            "hostiles": hostiles,
+            "hostile_nests": nests,
+            "position": st.get("position"),
+            "hp": st.get("health", st.get("hp")),
+            "hunger": st.get("hunger"),
+            "sanity": st.get("sanity"),
+            "in_world": st.get("in_world"),
+            "scene_kind": scene or "unknown",
+            "zone_id": st.get("zone_id"),
+        }
+        self._merge_full(snap)
+        return snap
+
+    def read_inventory(self):
+        """轻量背包读：扫背包/装备，不扫单位。真机 ~0.55s 而不是 3.6s。
+
+        只透传内存真给了的值。没给 equipped 也保留 None 键，方便调用方区分
+        「内存不支持」和「核验失败」。
+        """
+        st = self._call_gs(units=False, inventory=True)
+        if not isinstance(st, dict):
+            return self._empty_inv()
+        inv = st["inventory"] if "inventory" in st else None
+        items = st["inventory_items"] if "inventory_items" in st else None
+        snap = {
+            "inventory": inv if (inv is None or isinstance(inv, dict)) else None,
+            "inventory_items": items if (items is None or isinstance(items, list)) else None,
+            "equipped": st["equipped"] if "equipped" in st else None,
+            "equipped_items": st.get("equipped_items"),
+            "hotbar_items": st.get("hotbar_items"),
+            "warehouse": st.get("warehouse"),
+            "bag_unlock_size": st.get("bag_unlock_size"),
+            "bag_free_slots": self._free_slots(inv, items, st.get("bag_unlock_size")),
+            "hp": st.get("health", st.get("hp")),
+            "hunger": st.get("hunger"),
+            "sanity": st.get("sanity"),
+            "position": st.get("position"),
+        }
+        self._merge_full(snap)
+        return snap
+
+    def _merge_full(self, light):
+        """全量快照已存在时原地刷新对应字段，下一次 read_full 不会拿旧树林/旧背包。
+
+        轻读取不到（None）的字段不覆盖旧值：读失败和「真的空了」不是一回事。
+        """
+        if not isinstance(self._full, dict) or not isinstance(light, dict):
+            return False
+        for key, val in light.items():
+            if val is None and self._full.get(key) is not None:
+                continue
+            if key == "scene_kind" and val in (None, "", "unknown"):
+                if self._full.get(key) not in (None, "", "unknown"):
+                    continue
+            self._full[key] = val
+        return True
+
+    def _empty_view(self):
+        return {
+            "nearby": None,
+            "choppable_trees": None,
+            "diggable_stumps": None,
+            "hostiles": None,
+            "hostile_nests": None,
+            "position": None,
+            "hp": None,
+            "hunger": None,
+            "sanity": None,
+            "in_world": None,
+            "scene_kind": "unknown",
+            "zone_id": None,
+        }
+
+    def _empty_inv(self):
+        return {
+            "inventory": None,
+            "inventory_items": None,
+            "equipped": None,
+            "equipped_items": None,
+            "hotbar_items": None,
+            "warehouse": None,
+            "bag_unlock_size": None,
+            "bag_free_slots": None,
+            "hp": None,
+            "hunger": None,
+            "sanity": None,
+            "position": None,
+        }
+
     def read_full(self, force=False, ttl=12.0):
         now = time.time()
         if (not force) and self._full is not None and (now - self._full_ts) < float(ttl or 0):
