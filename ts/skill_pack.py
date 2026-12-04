@@ -14,7 +14,8 @@ INTERACT_BTN = (1980, 845)
 AXE_NAMES = ("axe", "goldenaxe")
 SHOVEL_NAMES = ("shovel", "goldenshovel")
 SHOVEL_PREFER = ("goldenshovel", "shovel")
-TORCH_LOW = 25
+# 火把低耐久红线 35%：换装约 6 秒，火焰每秒掉约 1.3%，35% 还留 ~26 秒安全余量。
+TORCH_LOW = 35
 TORCH_BAG_GAP = 30
 # 守夜紧急：快捷栏火把高于这个值就 1-tap，别为了背包里的满耐久走 6 秒换装。
 FAST_HOTBAR_MIN = 10
@@ -639,7 +640,7 @@ class EquipSkill:
     def _torch_needs_fresh(self, snap, hot=None, prefer_fast_hotbar=False):
         """快捷栏火把太残、背包另有一把高出 ≥30，才放弃 1-tap 去背包。
 
-        默认阈值 25，给旧单测「快捷栏 20 vs 背包 100 必须走背包」。
+        默认阈值 TORCH_LOW(35)，快捷栏残血、背包另有高出 ≥30 的才走背包慢换装。
         守夜传入 prefer_fast_hotbar 时，耐久 > 10 就直接秒举，≤10 才慢速换装。
         """
         if hot is None:

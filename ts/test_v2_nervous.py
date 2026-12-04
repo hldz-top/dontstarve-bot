@@ -3711,5 +3711,472 @@ class PlanAEventFlowTests(unittest.TestCase):
         self.assertEqual(compact[0]["reason"], "hound@2")
 
 
+class TorchSheathNightRoamTests(unittest.TestCase):
+    """白天/黄昏造完火把立刻收回去 + 35% 续火 + 黑夜持火把开雾捡料。"""
+
+    def _equip_probe(self):
+        class _Equip(object):
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, prefab, snap=None, **kwargs):
+                self.calls.append(prefab)
+                if isinstance(snap, dict):
+                    snap["equipped"] = {"prefab": prefab, "dur": 100}
+                return _res(reason="换上 %s" % prefab)
+
+        return _Equip()
+
+    def _craft_torch_auto_equip(self):
+        def craft(snap=None, **kwargs):
+            inv = snap.setdefault("inventory", {})
+            inv["torch"] = int(inv.get("torch") or 0) + 1
+            snap.setdefault("inventory_items", []).append(
+                {"prefab": "torch", "dur": 100, "slot": 0},
+            )
+            # 手游制造完会自动把火把举到手上。
+            snap["equipped"] = {"prefab": "torch", "dur": 100}
+            return _res(reason="造火把", delta={"torch": 1})
+
+        return craft
+
+    def test_craft_gear_sheaths_auto_equipped_torch_by_day_and_dusk(self):
+        for phase, deg in (("day", 200.0), ("dusk", 60.0)):
+            world = _World(_sandbox(
+                inventory={
+                    "cutgrass": 8, "twigs": 8, "flint": 4, "log": 0, "torch": 0,
+                    "axe": 1, "goldenaxe": 1,
+                },
+                equipped={"prefab": "axe", "dur": 40},
+            ), phase=phase)
+            world.clock["deg_to_night"] = deg
+            equip = self._equip_probe()
+            cb, _hip = _cb(world, {
+                "craft_torch": _FnSkill(self._craft_torch_auto_equip(), "craft_torch"),
+                "equip": equip,
+            })
+            got = cb.craft_gear(["torch"])
+            self.assertTrue(got.ok, (phase, got.summary))
+            # 优先进阶斧，其次普通斧。
+            self.assertEqual(equip.calls, ["goldenaxe"], phase)
+            self.assertEqual(world.snap["equipped"]["prefab"], "goldenaxe", phase)
+            self.assertEqual(waterline.carried_count(world.snap, "torch"), 1, phase)
+
+        # 已经是 night 就绝不收：白烧耐久也比熄火挨查理强。
+        night_world = _World(_sandbox(
+            inventory={
+                "cutgrass": 8, "twigs": 8, "flint": 4, "log": 0, "torch": 0,
+                "axe": 1, "goldenaxe": 1,
+            },
+            equipped={"prefab": "axe", "dur": 40},
+        ), phase="night")
+        night_equip = self._equip_probe()
+        cb_night, _hip = _cb(night_world, {
+            "craft_torch": _FnSkill(self._craft_torch_auto_equip(), "craft_torch"),
+            "equip": night_equip,
+        })
+        # 只验收火把护栏，不在这里测守夜反射。
+        cb_night.reflex_shield = None
+        got_night = cb_night.craft_gear(["torch"])
+        self.assertTrue(got_night.ok, got_night.summary)
+        self.assertEqual(night_equip.calls, [])
+        self.assertEqual(night_world.snap["equipped"]["prefab"], "torch")
+
+        # 相位护栏本身：night / imminent_night 直接拒收，连 observe 都不该发。
+        guard = self._equip_probe()
+        cb_guard, _hip = _cb(_World(_sandbox()), {"equip": guard})
+        for phase in ("night", "imminent_night"):
+            obs = {
+                "scene_kind": "sandbox",
+                "clock": {"dial": True, "phase": phase, "deg_to_night": 0.0},
+                "equipped": {"prefab": "torch", "dur": 90},
+                "inventory": {"axe": 1, "torch": 1},
+            }
+            self.assertFalse(cb_guard._sheath_torch(obs, force_refresh=True), phase)
+        self.assertEqual(guard.calls, [])
+
+    def test_dusk_prep_torch_sheaths_torch_and_keeps_chopping(self):
+        def chop(snap=None, **kwargs):
+            trees = snap.get("choppable_trees") or []
+            if trees:
+                trees.pop(0)
+            inv = snap.setdefault("inventory", {})
+            inv["log"] = int(inv.get("log") or 0) + 1
+            return _res(reason="砍倒", delta={"log": 1})
+
+        world = _World(_sandbox(
+            choppable_trees=[_tree(1, 2, 0), _tree(2, 3, 0)],
+            inventory={
+                "cutgrass": 6, "twigs": 6, "flint": 4, "log": 0, "torch": 0,
+                "axe": 1, "goldenaxe": 1,
+            },
+            equipped={"prefab": "axe", "dur": 40},
+        ), phase="dusk")
+        world.clock["deg_to_night"] = 25.0
+        equip = self._equip_probe()
+        night = _FnSkill(name="night_hold")
+        wood = _FnSkill(chop, "woodcut")
+        cb, hip = _cb(world, {
+            "craft_torch": _FnSkill(self._craft_torch_auto_equip(), "craft_torch"),
+            "equip": equip, "woodcut": wood, "night_hold": night,
+        })
+        got = cb.harvest_forest(target_logs=20, max_trees=5)
+        self.assertNotEqual(got.stop_reason, "REFLEX", got.summary)
+        # 造完立刻切回斧头，继续砍下一棵；火把存包里等天黑。
+        self.assertEqual(equip.calls, ["goldenaxe"])
+        self.assertEqual(len(wood.calls), 2)
+        self.assertEqual(night.calls, [])
+        self.assertGreaterEqual(hip.stats.get("reflex_interrupts", 0), 1)
+        self.assertEqual(waterline.carried_count(world.snap, "torch"), 1)
+
+    def test_dawn_sheath_refreshes_equipped_when_fast_has_no_prefab(self):
+        class _DawnSens(object):
+            def __init__(self):
+                self.observes = 0
+
+            def read_fast(self):
+                # 真机 read_fast 的 equipped 恒为 None。
+                return {"scene_kind": "sandbox", "hp": 140, "equipped": None}
+
+            def observe(self, force=False, **kwargs):
+                self.observes += 1
+                return {
+                    "scene_kind": "sandbox", "hp": 140,
+                    "equipped": {"prefab": "torch", "dur": 100},
+                    "inventory": {"goldenaxe": 1, "axe": 1, "torch": 1},
+                }
+
+            def check_clock_only(self):
+                return {"dial": True, "phase": "day", "deg_to_night": 180.0}
+
+        sens = _DawnSens()
+        equip = self._equip_probe()
+        cb, _hip = _cb(_World(_sandbox()), {"equip": equip})
+        cb.sensory = sens
+        obs = {"scene_kind": "sandbox", "hp": 140, "inventory": {"goldenaxe": 1, "axe": 1}}
+        # 旧路径：read_fast 没 equipped、旧 obs 也没同步，会漏收。
+        self.assertFalse(cb._sheath_torch(obs, force_refresh=False))
+        self.assertEqual(equip.calls, [])
+        self.assertEqual(sens.observes, 0)
+        # 天亮收火把必须主动 observe(force=True) 拿到真实 equipped。
+        cb._sheath_torch_at_dawn(obs)
+        self.assertEqual(sens.observes, 1)
+        self.assertEqual(equip.calls, ["goldenaxe"])
+        self.assertEqual(obs["equipped"]["prefab"], "goldenaxe")
+
+    def test_torch_relight_threshold_is_35(self):
+        self.assertEqual(muscle_memory._TORCH_RELIGHT, 35)
+        self.assertEqual(SP.TORCH_LOW, 35)
+        # 34% 已经低于红线，36% 还算健康（旧 25% 会拖到更晚才动）。
+        self.assertTrue(muscle_memory._torch_fading(
+            {"equipped": {"prefab": "torch", "dur": 34}}))
+        self.assertFalse(muscle_memory._torch_fading(
+            {"equipped": {"prefab": "torch", "dur": 36}}))
+
+        crafted = []
+        equip = self._equip_probe()
+        night = SP.NightHoldSkill(
+            craft_fn=lambda name, snap=None: crafted.append(name) or {"ok": True},
+            equip_skill=equip, hold_s=0,
+        )
+        result = night.execute({
+            "equipped": {"prefab": "torch", "dur": 34},
+            "inventory": {"torch": 1, "cutgrass": 4, "twigs": 4},
+            "inventory_items": [{"prefab": "torch", "dur": 34, "slot": 0}],
+        })
+        self.assertTrue(result.ok, result)
+        self.assertEqual(crafted, ["torch"])
+        self.assertEqual(equip.calls, ["torch"])
+        self.assertEqual(result.delta.get("torch"), 1)
+
+        # 36% 不续不换，别在 35% 红线之上白造。
+        crafted_high = []
+        equip_high = self._equip_probe()
+        night_high = SP.NightHoldSkill(
+            craft_fn=lambda name, snap=None: crafted_high.append(name) or {"ok": True},
+            equip_skill=equip_high, hold_s=0,
+        )
+        high = night_high.execute({
+            "equipped": {"prefab": "torch", "dur": 36},
+            "inventory": {"torch": 1, "cutgrass": 4, "twigs": 4},
+            "inventory_items": [{"prefab": "torch", "dur": 36, "slot": 0}],
+        })
+        self.assertTrue(high.ok, high)
+        self.assertEqual(crafted_high, [])
+        self.assertEqual(equip_high.calls, [])
+
+    def test_night_roam_opens_fog_records_forest_and_sweeps(self):
+        snap = _sandbox(
+            hp=140, hunger=150, sanity=140, time_phase="night",
+            position=[0.0, 0.0, 0.0],
+            equipped={"prefab": "torch", "dur": 80},
+            inventory={
+                "cutgrass": 12, "twigs": 12, "flint": 4, "axe": 1, "torch": 1, "log": 0,
+            },
+            choppable_trees=[_tree(1, 6, 0), _tree(2, 7, 1)],
+            nearby=[
+                _unit(21, "grass", 2, 0, 2.0),
+                _unit(22, "sapling", 3, 0, 2.2),
+                _unit(23, "flint", 4, 0, 2.4),
+            ],
+            bag_free_slots=8,
+        )
+        world = _World(snap, phase="night")
+        move = _Move(world)
+        night = _FnSkill(name="night_hold")
+        wood = _FnSkill(name="woodcut")
+        cb, hip = _cb(world, {"night_hold": night, "woodcut": wood}, move=move, now=3000.0)
+        cb.max_night_polls = 1
+        cb._night_hold(snap)
+        # 持火把推进了前沿。
+        self.assertTrue(move.calls)
+        self.assertNotEqual(snap["position"], [0.0, 0.0, 0.0])
+        # 树林登记进海马体与探图网格。
+        self.assertTrue(hip.forests)
+        self.assertGreaterEqual(int(hip.forests[0].get("trees") or 0), 2)
+        # 顺手捡了草/枝，燧石被 max_picks=2 截在门外。
+        swept = (hip.stats.get("swept") or {})
+        self.assertEqual(swept.get("cutgrass"), 1)
+        self.assertEqual(swept.get("twigs"), 1)
+        self.assertEqual(waterline.carried_count(snap, "cutgrass"), 13)
+        self.assertEqual(waterline.carried_count(snap, "twigs"), 13)
+        self.assertIn("flint", waterline.sweep_targets(snap))
+        # 黑夜绝不砍树，也没有 R1 night_hold 递归。
+        self.assertEqual(wood.calls, [])
+        self.assertEqual(len(night.calls), 1)
+        self.assertEqual(hip.stats.get("reflex_interrupts", 0), 0)
+
+    def test_night_roam_aborts_on_hound_and_escapes(self):
+        import move_skill as MS
+
+        class _HoundNight(object):
+            def __init__(self):
+                self.snap = _sandbox(
+                    hp=140, hunger=150, sanity=140, time_phase="night",
+                    position=[0.0, 0.0, 0.0],
+                    equipped={"prefab": "torch", "dur": 80},
+                    inventory={
+                        "cutgrass": 12, "twigs": 12, "flint": 4,
+                        "axe": 1, "torch": 1, "log": 0,
+                    },
+                    nearby=[], hostiles=[], choppable_trees=[],
+                    bag_free_slots=8,
+                )
+                self.polls = 0
+
+            def read_fast(self):
+                return {
+                    "scene_kind": "sandbox", "hp": 140,
+                    "equipped": None, "in_world": True,
+                    "position": [0.0, 0.0, 0.0],
+                }
+
+            def read_nearby(self):
+                self.polls += 1
+                return [{
+                    "prefab": "hound", "cls": "UnitCreature",
+                    "dist": 10.0, "x": 11.0, "z": 0.0,
+                }]
+
+            def observe(self, force=False, **kwargs):
+                self.snap["clock"] = {"dial": True, "phase": "night", "deg_to_night": 0.0}
+                self.snap["time_phase"] = "night"
+                return self.snap
+
+            def check_clock_only(self):
+                return {"dial": True, "phase": "night", "deg_to_night": 0.0}
+
+            def invalidate(self):
+                pass
+
+        world = _HoundNight()
+        swipes = []
+        move = MS.MoveSkill(_Joy(), swipe_fn=lambda *a: swipes.append(a))
+        escape = _FnSkill(name="escape_home")
+        night = _FnSkill(name="night_hold")
+        cb, hip = _cb(
+            world, {"night_hold": night, "escape_home": escape},
+            move=move, now=3000.0,
+        )
+        cb.sensory = world
+        cb.max_night_polls = 3
+        cb._night_hold(world.snap)
+        # 走中猎犬进入 12 格 → R0 立刻中断摇杆并回家。
+        self.assertEqual(world.polls, 1)
+        self.assertEqual(len(swipes), 1)
+        self.assertEqual(len(escape.calls), 1)
+        self.assertGreaterEqual(hip.stats["escapes"], 1)
+        events = cb.drain_live_events()
+        self.assertEqual([row.get("type") for row in events], ["hostile_near"])
+        # 中断走的是 R0，不递归回守夜。
+        self.assertEqual(len(night.calls), 1)
+
+    def test_night_sweep_ignores_r1_night_hold_and_still_picks(self):
+        snap = _sandbox(
+            hp=140, hunger=150, sanity=140, time_phase="night",
+            position=[0.0, 0.0, 0.0],
+            equipped={"prefab": "torch", "dur": 80},
+            inventory={
+                "cutgrass": 5, "twigs": 5, "flint": 5, "axe": 1, "torch": 1, "log": 0,
+            },
+            nearby=[_unit(31, "grass", 1, 0, 1.0)],
+            bag_free_slots=6,
+        )
+        world = _World(snap, phase="night")
+        night = _FnSkill(name="night_hold")
+        cb, hip = _cb(world, {"night_hold": night}, move=_Move(world), now=6000.0)
+        got = cb.sweep_nearby(snap, radius=8.0, max_picks=1, allow_night=True)
+        # 夜里的 R1 night_hold 被忽略：捡得到，且不会递归回守夜。
+        self.assertEqual(got["picks"], 1)
+        self.assertIsNone(got["reflex"])
+        self.assertEqual(night.calls, [])
+        self.assertEqual(waterline.carried_count(snap, "cutgrass"), 6)
+        self.assertEqual((hip.stats.get("swept") or {}).get("cutgrass"), 1)
+
+    def test_night_roam_relights_at_34_and_escapes_without_material(self):
+        def _fade_world(mats):
+            class _Fade(object):
+                def __init__(self):
+                    self.snap = _sandbox(
+                        hp=140, hunger=150, sanity=140, time_phase="night",
+                        position=[0.0, 0.0, 0.0],
+                        equipped={"prefab": "torch", "dur": 80},
+                        inventory={
+                            "cutgrass": 4 if mats else 0,
+                            "twigs": 4 if mats else 0,
+                            "flint": 4, "axe": 1, "torch": 1, "log": 0,
+                        },
+                        nearby=[], choppable_trees=[], bag_free_slots=8,
+                    )
+
+                def read_fast(self):
+                    return {
+                        "scene_kind": "sandbox", "hp": 140,
+                        "equipped": None, "in_world": True,
+                        "position": [0.0, 0.0, 0.0],
+                    }
+
+                def observe(self, force=False, **kwargs):
+                    self.snap["clock"] = {
+                        "dial": True, "phase": "night", "deg_to_night": 0.0,
+                    }
+                    self.snap["time_phase"] = "night"
+                    return self.snap
+
+                def check_clock_only(self):
+                    return {"dial": True, "phase": "night", "deg_to_night": 0.0}
+
+                def invalidate(self):
+                    pass
+
+            return _Fade()
+
+        class _FadeMove(object):
+            """走一段火焰烧到 34%，模拟夜探途中掉耐久。"""
+
+            def __init__(self, world):
+                self.world = world
+                self.calls = []
+
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                z = target[2] if len(target) > 2 else target[1]
+                self.calls.append([float(target[0]), float(z)])
+                self.world.snap["position"] = [float(target[0]), 0.0, float(z)]
+                self.world.snap["equipped"] = {"prefab": "torch", "dur": 34}
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        def night_craft(snap=None, **kwargs):
+            snap["equipped"] = {"prefab": "torch", "dur": 100}
+            return _res(reason="续上火把", delta={"torch": 1})
+
+        # 有料：立刻续把，继续守夜不回家。
+        rich = _fade_world(mats=True)
+        rich_move = _FadeMove(rich)
+        rich_night = _FnSkill(night_craft, "night_hold")
+        rich_escape = _FnSkill(name="escape_home")
+        cb, _hip = _cb(
+            rich, {"night_hold": rich_night, "escape_home": rich_escape},
+            move=rich_move, now=4000.0,
+        )
+        cb.sensory = rich
+        cb.max_night_polls = 1
+        cb._night_hold(rich.snap)
+        self.assertTrue(rich_move.calls)
+        self.assertEqual(len(rich_night.calls), 2)
+        self.assertEqual(rich_escape.calls, [])
+        self.assertEqual(rich.snap["equipped"]["dur"], 100)
+
+        # 无料：不硬撑，直接回家。
+        dry = _fade_world(mats=False)
+        dry_move = _FadeMove(dry)
+        dry_night = _FnSkill(name="night_hold")
+
+        def dry_night_fn(snap=None, **kwargs):
+            # 入口那次举火把成功；夜探掉到 34% 再续就没料了。
+            if len(dry_night.calls) <= 1:
+                return _res(reason="举火把")
+            return _res(ok=False, code="NO_TORCH_MATERIAL", reason="没料续不上")
+
+        dry_night.fn = dry_night_fn
+        dry_escape = _FnSkill(name="escape_home")
+        cb_dry, hip_dry = _cb(
+            dry, {"night_hold": dry_night, "escape_home": dry_escape},
+            move=dry_move, now=4000.0,
+        )
+        cb_dry.sensory = dry
+        cb_dry.max_night_polls = 1
+        cb_dry._night_hold(dry.snap)
+        self.assertTrue(dry_move.calls)
+        self.assertEqual(len(dry_night.calls), 2)
+        self.assertEqual(len(dry_escape.calls), 1)
+        self.assertGreaterEqual(hip_dry.stats["escapes"], 1)
+
+    def test_night_roam_refuses_when_torch_unconfirmed_or_hp_low(self):
+        def _stay_world(**over):
+            snap = _sandbox(
+                hp=140, hunger=150, sanity=140, time_phase="night",
+                position=[0.0, 0.0, 0.0],
+                equipped={"prefab": "axe", "dur": 40},
+                inventory={
+                    "cutgrass": 12, "twigs": 12, "flint": 4,
+                    "axe": 1, "torch": 1, "log": 0,
+                },
+                nearby=[], choppable_trees=[], bag_free_slots=8,
+            )
+            snap.update(over)
+            return snap
+
+        cases = (
+            # 没确认手里真举着火把，绝不摸黑乱走。
+            ("axe", _stay_world()),
+            # 残血：原地保命。
+            ("low_hp", _stay_world(
+                hp=70, equipped={"prefab": "torch", "dur": 80})),
+            # 火把见底且没料续：不出门。
+            ("dry_torch", _stay_world(
+                equipped={"prefab": "torch", "dur": 34},
+                inventory={
+                    "cutgrass": 0, "twigs": 0, "flint": 4,
+                    "axe": 1, "torch": 1, "log": 0,
+                },
+            )),
+        )
+        for label, snap in cases:
+            world = _World(snap, phase="night")
+            move = _Move(world)
+            night = _FnSkill(name="night_hold")
+            escape = _FnSkill(name="escape_home")
+            cb, _hip = _cb(
+                world, {"night_hold": night, "escape_home": escape},
+                move=move, now=5000.0,
+            )
+            cb.max_night_polls = 2
+            cb._night_hold(snap)
+            self.assertFalse(cb._can_night_roam(snap), label)
+            self.assertEqual(move.calls, [], label)
+            self.assertEqual(escape.calls, [], label)
+            self.assertEqual(len(night.calls), 1, label)
+
+
 if __name__ == "__main__":
     unittest.main()
