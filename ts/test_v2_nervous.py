@@ -3260,7 +3260,7 @@ class PlanAFastHostileReflexTests(unittest.TestCase):
         self.shield = reflex_shield.ReflexShield()
 
     def test_fast_hostiles_flee_at_twelve_units(self):
-        self.assertEqual(reflex_shield.FLEE_DIST, 4.5)
+        self.assertEqual(reflex_shield.FLEE_DIST, 8.0)
         self.assertEqual(reflex_shield.FAST_HOSTILE_FLEE_DIST, 12.0)
         self.assertEqual(reflex_shield.ACUTE_HP_DROP, 10)
         for prefab in ("hound", "firehound", "crawlinghorror"):
@@ -3484,7 +3484,8 @@ class PlanALiveSyncTests(unittest.TestCase):
         cb.sensory = world
         got = cb.goto_landmark({"x": 60.0, "z": 0.0}, sweep=False, max_steps=1)
         self.assertEqual(got.stop_reason, "REFLEX")
-        self.assertEqual(len(swipes), 1)
+        # 第 1 次 swipe 是被 R0 打断的那一步；之后是选项 A 的先反向拉距离脱战步。
+        self.assertGreaterEqual(len(swipes), 1)
         self.assertEqual(world.polls, 1)
         self.assertEqual(world.snap["nearby"][0]["prefab"], "hound")
         self.assertEqual(len(escape.calls), 1)
@@ -4013,9 +4014,9 @@ class TorchSheathNightRoamTests(unittest.TestCase):
         cb.sensory = world
         cb.max_night_polls = 3
         cb._night_hold(world.snap)
-        # 走中猎犬进入 12 格 → R0 立刻中断摇杆并回家。
+        # 走中猎犬进入 12 格 → R0 立刻中断摇杆，先反向拉距离再回家。
         self.assertEqual(world.polls, 1)
-        self.assertEqual(len(swipes), 1)
+        self.assertGreaterEqual(len(swipes), 1)
         self.assertEqual(len(escape.calls), 1)
         self.assertGreaterEqual(hip.stats["escapes"], 1)
         events = cb.drain_live_events()
@@ -4797,6 +4798,282 @@ class PlanBSpiderWoodcutTests(unittest.TestCase):
         self.assertEqual(wl["flint"]["status"], "SWEEP")
         self.assertEqual(wl["twigs"]["status"], "SWEEP")
         self.assertEqual(wl["cutgrass"]["status"], "FULL")
+
+
+class ProactiveHostileAvoidanceTests(unittest.TestCase):
+    """三层主动避险：引擎级识别 / 10 格全局禁区 / 8 格预警先跑开再回家。
+
+    第 1 层不再给每种怪补一个名字：UnitCreature + action 6 就是会咬人的活怪，
+    UnitCampItem + action 6 就是会刷怪的巢穴。第 2 层所有走位统一绕开 10 格禁区。
+    第 3 层遇到贴脸先朝威胁合斥力反方向拉 15 格脱战，再走 escape_home。
+    """
+
+    def _known(self, prefab, dist, cls="UnitCreature", actions=(6, 12), x=None):
+        unit = {
+            "cls": cls, "prefab": prefab, "actions": list(actions),
+            "dist": dist, "x": float(dist if x is None else x), "z": 0.0,
+        }
+        return unit
+
+    def _snap_from(self, nearby, hp=140, position=None):
+        import perception
+        rows = [dict(u) for u in nearby]
+
+        class GS:
+            def read_states(self, allow_discover=False, units=False, inventory=False):
+                return {
+                    "health": hp, "hunger": 160, "sanity": 140,
+                    "position": list(position or [0.0, 0.0, 0.0]),
+                    "in_world": True, "scene_kind": "sandbox",
+                    "nearby": rows if units else None,
+                    "inventory": {} if inventory else None,
+                }
+
+        perc = perception.Perception(gs_mod=GS(), clock_fn=lambda: None)
+        return perc.read_full(force=True)
+
+    def test_engine_level_unknown_creature_is_hostile(self):
+        unit = self._known("new_season_monster_build", 7.5)
+        # 已知表里没有这个 prefab，纯靠引擎类名 + 攻击动作码认出来。
+        self.assertFalse(domain_kb.is_hostile("new_season_monster_build"))
+        self.assertTrue(domain_kb.is_hostile_unit(unit))
+        self.assertFalse(domain_kb.is_hostile_nest_unit(unit))
+
+        snap = self._snap_from([unit])
+        self.assertEqual(snap["scene_kind"], "sandbox")
+        self.assertEqual([u["prefab"] for u in snap["hostiles"]],
+                         ["new_season_monster_build"])
+        self.assertEqual(snap["hostile_nests"], [])
+
+        act = reflex_shield.ReflexShield().evaluate(snap)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+        self.assertTrue(act.params.get("flee"))
+        self.assertEqual(act.params.get("threat_pos"), [7.5, 0.0, 0.0])
+
+    def test_engine_level_unknown_nest_is_not_a_monster(self):
+        nest = self._known(
+            "unknown_den_build", 3.5, cls="UnitCampItem", actions=(6, 22),
+        )
+        self.assertTrue(domain_kb.is_hostile_nest_unit(nest))
+        self.assertFalse(domain_kb.is_hostile_unit(nest))
+
+        snap = self._snap_from([nest])
+        self.assertEqual(snap["hostiles"], [])
+        self.assertEqual([u["prefab"] for u in snap["hostile_nests"]],
+                         ["unknown_den_build"])
+        # 静态巢穴只影响走位，绝不触发逃回家。
+        self.assertIsNone(reflex_shield.ReflexShield().evaluate(snap))
+
+    def test_passive_creatures_and_friendly_camps_are_never_hostile(self):
+        # 带 action 6 也不行：兔子/蜜蜂/牛/猪人不主动咬人。
+        for prefab in ("rabbit_build", "beefalo_build", "bee_build", "pigman_build"):
+            unit = self._known(prefab, 2.0)
+            self.assertFalse(domain_kb.is_hostile_unit(unit), prefab)
+        # 乌鸦连攻击动作都没有，别按引擎类名误判。
+        crow = {"cls": "UnitCreature", "prefab": "crow_build", "actions": [],
+                "dist": 2.0, "x": 2.0, "z": 0.0}
+        self.assertFalse(domain_kb.is_hostile_unit(crow))
+
+        for prefab in ("pighouse", "home_stock", "campfire"):
+            unit = self._known(prefab, 4.0, cls="UnitCampItem", actions=(6,))
+            self.assertFalse(domain_kb.is_hostile_nest_unit(unit), prefab)
+        # 反过来，真巢穴仍要认出来。
+        self.assertTrue(domain_kb.is_hostile_nest_unit(
+            self._known("spider_cocoon", 4.0, cls="UnitCampItem", actions=(6,))))
+
+        snap = self._snap_from([
+            self._known("rabbit_build", 1.5),
+            self._known("bee_build", 2.5),
+            self._known("pighouse", 3.0, cls="UnitCampItem", actions=(6,)),
+        ])
+        self.assertEqual(snap["hostiles"], [])
+        self.assertEqual(snap["hostile_nests"], [])
+        summary = sensory.nearby_summary(snap)
+        self.assertEqual(summary["hostiles"]["count"], 0)
+        self.assertEqual(summary["nests"]["count"], 0)
+
+    def test_collect_danger_zones_radii_and_geometry(self):
+        snap = {
+            "nearby": [
+                self._known("spider_build", 12.0),
+                self._known("spider_cocoon", 20.0, cls="UnitCampItem", actions=(6,)),
+            ],
+            "hostiles": [self._known("hound_build", 30.0)],
+            "hostile_nests": [],
+        }
+        zones = SP.collect_danger_zones(snap)
+        radii = sorted((round(x), round(z), round(r)) for x, z, r in zones)
+        self.assertEqual(radii, [
+            (12, 0, 10.0), (20, 0, 10.0), (30, 0, 14.0),
+        ])
+        one = [(12.0, 0.0, 10.0)]
+        self.assertTrue(SP.point_in_danger((12.0, 9.9), one))
+        self.assertFalse(SP.point_in_danger((-40.0, 0.0), one))
+        # 起点已在圆内、终点更远：这是逃跑方向，不许判成撞危险。
+        self.assertFalse(SP.segment_hits_danger((12.0, 0.0), (40.0, 0.0), one))
+        # 从圆外横穿圆心：必须拦。
+        self.assertTrue(SP.segment_hits_danger((-10.0, 0.0), (40.0, 0.0), one))
+        # 多圆叠加时同样成立：贴着边绕开的短段不拦，横穿就拦。
+        self.assertTrue(SP.segment_hits_danger((-10.0, 0.0), (40.0, 0.0), zones))
+        self.assertFalse(SP.segment_hits_danger((-10.0, 40.0), (40.0, 40.0), zones))
+
+    def test_sweep_nearby_skips_loot_inside_nest_zone(self):
+        nest = self._known("spider_cocoon", 18.0, cls="UnitCampItem", actions=(6,))
+        near_log = _unit(1, "log", 14, 0, 14.0)
+        near_flint = _unit(2, "flint", 16, 0, 15.0)
+        safe_log = _unit(3, "log", 4, 0, 4.0)
+        safe_flint = _unit(4, "flint", -6, 0, 6.0)
+        snap = _sandbox(
+            position=[0.0, 0.0, 0.0],
+            nearby=[nest, near_log, near_flint, safe_log, safe_flint],
+        )
+        world = _World(snap)
+        move = _Move(world)
+        cb, _hip = _cb(world, {}, move=move, now=5000.0)
+        got = cb.sweep_nearby(snap, radius=20.0, max_picks=4)
+        self.assertEqual(got["picks"], 2)
+        self.assertGreaterEqual(got["swept"].get("log", 0), 1)
+        self.assertGreaterEqual(got["swept"].get("flint", 0), 1)
+        walked = {(round(p[0], 1), round(p[1], 1)) for p in move.calls}
+        # 巢穴 10 格内的圆木/燧石一律不捡，绝不为了捡木踩蜘蛛网。
+        self.assertNotIn((14.0, 0.0), walked)
+        self.assertNotIn((16.0, 0.0), walked)
+        self.assertIn((4.0, 0.0), walked)
+
+        # 会跑的蜘蛛同样画禁区：离它 4 格的圆木也不捡。
+        spider = self._known("spider_build", 30.0, x=30.0)
+        snap2 = _sandbox(
+            position=[0.0, 0.0, 0.0],
+            nearby=[spider, _unit(5, "log", 34, 0, 34.0), safe_log],
+        )
+        world2 = _World(snap2)
+        move2 = _Move(world2)
+        cb2, _hip2 = _cb(world2, {}, move=move2, now=5000.0)
+        got2 = cb2.sweep_nearby(snap2, radius=40.0, max_picks=4)
+        self.assertEqual(got2["picks"], 1)
+        walked2 = {(round(p[0], 1), round(p[1], 1)) for p in move2.calls}
+        self.assertNotIn((34.0, 0.0), walked2)
+        self.assertIn((4.0, 0.0), walked2)
+
+    def test_next_frontier_avoids_nest_zone_and_crossing(self):
+        nest = self._known("spider_cocoon", 10.0, cls="UnitCampItem", actions=(6,),
+                           x=10.0)
+        nest["z"] = 6.0
+        zones = SP.collect_danger_zones({"nearby": [nest]})
+        self.assertTrue(zones)
+        ex = SP.MapExplorer(cell_size=10.0)
+        dest = ex.next_frontier([0.0, 0.0, 0.0], danger_zones=zones, max_ring=2)
+        self.assertIsNotNone(dest)
+        self.assertFalse(SP.point_in_danger(dest, zones))
+        self.assertFalse(SP.segment_hits_danger((0.0, 0.0), dest, zones))
+        # 直线穿过禁区的格子 (20, 0) 不能被选。
+        self.assertNotEqual([round(v, 3) for v in dest], [20.0, 0.0, 0.0])
+        # 不传 danger_zones 时行为 100% 不变：最近格 (10, 0) 照旧。
+        legacy = SP.MapExplorer(cell_size=10.0)
+        self.assertEqual(legacy.next_frontier([0.0, 0.0, 0.0], max_ring=2),
+                         [10.0, 0.0, 0.0])
+
+    def test_step_frontier_walks_around_nest(self):
+        nest = self._known("spider_cocoon", 20.0, cls="UnitCampItem", actions=(6,),
+                           x=20.0)
+        snap = _sandbox(position=[0.0, 0.0, 0.0], nearby=[nest])
+        world = _World(snap)
+        move = _Move(world)
+        cb, _hip = _cb(world, {}, move=move, now=5000.0,
+                       explorer=SP.MapExplorer(cell_size=16.0))
+        self.assertTrue(cb._step_frontier(snap, max_attempts=1, max_steps=2))
+        self.assertTrue(move.calls)
+        self.assertNotEqual(move.calls[0], [16.0, 0.0])
+        zones = SP.collect_danger_zones(snap)
+        self.assertFalse(
+            SP.point_in_danger(move.calls[0], zones)
+            or SP.segment_hits_danger((0.0, 0.0), move.calls[0], zones)
+        )
+
+    def test_gather_nearest_skips_resources_in_nest_zone(self):
+        nest = self._known("spider_cocoon", 14.0, cls="UnitCampItem", actions=(6,),
+                           x=14.0)
+        near = _unit(1, "flint", 14, 0, 3.0)
+        safe = _unit(2, "flint", -7, 0, 7.0)
+        snap = _sandbox(position=[0.0, 0.0, 0.0], nearby=[nest, near, safe])
+        skill = SP.GatherSkill("gather_flint", "flint", now_fn=lambda: 5000.0)
+        self.assertEqual(skill._nearest(snap, 5000.0)["id"], 2)
+        # 没有敌怪/巢穴时仍选最近的那个，旧行为不变。
+        no_nest = _sandbox(position=[0.0, 0.0, 0.0], nearby=[near, safe])
+        self.assertEqual(skill._nearest(no_nest, 5000.0)["id"], 1)
+
+    def test_goto_landmark_detours_around_nest(self):
+        nest = self._known("spider_cocoon", 16.0, cls="UnitCampItem", actions=(6,),
+                           x=16.0)
+        snap = _sandbox(position=[0.0, 0.0, 0.0], nearby=[nest])
+        world = _World(snap)
+        move = _Move(world)
+        cb, _hip = _cb(world, {}, move=move, now=5000.0)
+        got = cb.goto_landmark({"x": 60.0, "z": 0.0}, sweep=False, max_steps=1)
+        self.assertEqual(got.steps, 1)
+        self.assertTrue(move.calls)
+        # 原直线落点 (16, 0) 正好是巢穴圆心，必须偏转出去。
+        self.assertNotEqual(move.calls[0], [16.0, 0.0])
+        zones = SP.collect_danger_zones(snap)
+        self.assertFalse(SP.point_in_danger(move.calls[0], zones))
+        self.assertFalse(SP.segment_hits_danger((0.0, 0.0), move.calls[0], zones))
+
+    def test_reflex_flee_line_raised_to_eight_units(self):
+        self.assertEqual(reflex_shield.FLEE_DIST, 8.0)
+        self.assertEqual(reflex_shield.FAST_HOSTILE_FLEE_DIST, 12.0)
+        shield = reflex_shield.ReflexShield()
+        near = _healthy(nearby=[self._known("spider", 7.5)])
+        act = shield.evaluate(near)
+        self.assertIsNotNone(act)
+        self.assertEqual((act.rule_id, act.action), ("R0", "escape_home"))
+        self.assertTrue(act.params.get("flee"))
+        self.assertEqual(act.params.get("threat_pos"), [7.5, 0.0, 0.0])
+        # 8 格外不再触发；高速怪仍按 12 格提前撤。
+        self.assertIsNone(shield.evaluate(_healthy(nearby=[self._known("spider", 10.0)])))
+        fast = shield.evaluate(_healthy(nearby=[self._known("hound_build", 11.0)]))
+        self.assertIsNotNone(fast)
+        self.assertEqual(fast.action, "escape_home")
+
+    def test_escape_runs_away_before_going_home(self):
+        events = []
+
+        class _OrderMove(object):
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                events.append(("move", list(target)))
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        class _OrderEscape(object):
+            def escape_home(self, snap=None, **kwargs):
+                events.append(("escape_home", snap))
+                return _res(reason="回家")
+
+        act = {
+            "rule_id": "R0", "action": "escape_home",
+            "params": {"flee": True, "why": "spider@2.5",
+                       "threat_pos": [-70.0, 0.0, 58.0]},
+        }
+        world = _World(_sandbox(position=[-66.0, 0.0, 58.0]))
+        cb, _hip = _cb(world, {"escape_home": _OrderEscape()},
+                       move=_OrderMove(), now=5000.0)
+        cb._escape(world.snap, act=act)
+        # 严格顺序：先 move 拉开距离，再 escape_home。
+        self.assertEqual([row[0] for row in events], ["move", "escape_home"])
+        target = events[0][1]
+        # 威胁在西边 (-70)，人 (-66) 必须朝东 (+X) 跑，且要跑出去。
+        self.assertGreater(target[0], -66.0)
+        self.assertAlmostEqual(target[0], -51.0, places=1)
+        self.assertEqual(world.snap["position"][0], target[0])
+
+        # _run_reflex 必须把 act 传进 _escape，否则参数丢了就不跑了。
+        events[:] = []
+        world2 = _World(_sandbox(position=[-66.0, 0.0, 58.0]))
+        cb2, _hip2 = _cb(world2, {"escape_home": _OrderEscape()},
+                         move=_OrderMove(), now=5000.0)
+        cb2._run_reflex(dict(act), world2.snap)
+        self.assertEqual([row[0] for row in events], ["move", "escape_home"])
+        self.assertGreater(events[0][1][0], -66.0)
 
 
 if __name__ == "__main__":

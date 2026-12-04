@@ -48,6 +48,12 @@ _ACUTE_HP_DROP = 10
 _NEARBY_POLL_EVERY = 2
 _NEARBY_POLL_S = 3.0
 _LIVE_EVENT_CAP = 50
+# 第 3 层脱战：10 格内见到敌怪/巢穴就先反向拉 15 格脱离蛛网与仇恨，再回城。
+_FLEE_NEAR_RADIUS = 10.0
+_THREAT_NEAR_RADIUS = 14.0
+_FLEE_JUMP = 15.0
+# 赶路撞进禁区时的绕行角度：先缓后急、先右后左。
+_DETOUR_ANGLES = (60.0, -60.0, 90.0, -90.0)
 
 
 @dataclass
@@ -284,6 +290,96 @@ def _approach(pos, target, step):
     return [pos[0] + dx * scale, 0.0, pos[2] + dz * scale]
 
 
+def _danger_points(obs):
+    """obs 里所有带世界坐标的敌怪/敌怪巢穴 [(x, z), ...]。缺坐标的不猜。"""
+    import domain_kb as D
+    out = []
+    for source in ("nearby", "hostiles", "hostile_nests"):
+        rows = obs.get(source) if isinstance(obs, dict) else None
+        if not isinstance(rows, (list, tuple)):
+            continue
+        for unit in rows:
+            if not isinstance(unit, dict):
+                continue
+            if not (D.is_hostile_unit(unit) or D.is_hostile_nest_unit(unit)):
+                continue
+            xz = skill_pack._as_xz(skill_pack._xyz(unit))
+            if xz is not None and xz not in out:
+                out.append(xz)
+    return out
+
+
+def _danger_near(obs, limit=10.0):
+    """视野里 limit 格内有没有敌怪/敌怪巢穴。只有 dist、没有坐标的也算。"""
+    import domain_kb as D
+    if not isinstance(obs, dict):
+        return False
+    try:
+        limit = float(limit)
+    except (TypeError, ValueError):
+        limit = _FLEE_NEAR_RADIUS
+    for source in ("nearby", "hostiles", "hostile_nests"):
+        rows = obs.get(source)
+        if not isinstance(rows, (list, tuple)):
+            continue
+        for unit in rows:
+            if not isinstance(unit, dict):
+                continue
+            if not (D.is_hostile_unit(unit) or D.is_hostile_nest_unit(unit)):
+                continue
+            dist = _unit_dist(obs, unit)
+            # 读不到距离就按「可能贴脸」处理，回城前多跑一段不亏。
+            if dist is None or dist <= limit + 1e-6:
+                return True
+    return False
+
+
+def _wall_blocked(walls, cur, dest, now):
+    if walls is None or not hasattr(walls, "is_blocked"):
+        return False
+    try:
+        return bool(walls.is_blocked(skill_pack._as_xz(cur), dest, now))
+    except Exception:
+        return False
+
+
+def _rotate_about(cur, dest, deg):
+    """把 cur->dest 这个向量绕 cur 转 deg 度，长度不变。"""
+    xz = skill_pack._as_xz(cur)
+    if xz is None or not dest:
+        return None
+    try:
+        dx = float(dest[0]) - xz[0]
+        dz = float(dest[2]) - xz[1]
+        rad = math.radians(float(deg))
+    except (TypeError, ValueError, IndexError):
+        return None
+    if math.hypot(dx, dz) < 1e-6:
+        return None
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+    return [xz[0] + dx * cos_a - dz * sin_a, 0.0, xz[1] + dx * sin_a + dz * cos_a]
+
+
+def _detour_dest(cur, dest, zones, walls, now):
+    """禁区挡路时的绕行点。左右 ±60°/±90° 里挑第一个不撞危险也不撞墙的。"""
+    if not zones or not dest:
+        return None
+    cur_xz = skill_pack._as_xz(cur)
+    for deg in _DETOUR_ANGLES:
+        cand = _rotate_about(cur, dest, deg)
+        if cand is None:
+            continue
+        if skill_pack.point_in_danger(cand, zones):
+            continue
+        if skill_pack.segment_hits_danger(cur_xz, cand, zones):
+            continue
+        if _wall_blocked(walls, cur, cand, now):
+            continue
+        return cand
+    return None
+
+
 def _stat(obs, name):
     if not isinstance(obs, dict):
         return None
@@ -406,6 +502,8 @@ class Cerebellum(object):
             limit = 4
         now = self._now()
         cur = skill_pack._as_xz(obs.get("position"))
+        # 敌怪/巢穴 10 格禁区。绝不为了捡木/草踩进蜘蛛网。
+        zones = skill_pack.collect_danger_zones(obs)
         rows = []
         for unit in obs.get("nearby") or []:
             if not isinstance(unit, dict):
@@ -419,6 +517,11 @@ class Cerebellum(object):
             if not pref:
                 continue
             xyz = skill_pack._xyz(unit)
+            if xyz and zones and (
+                skill_pack.point_in_danger(xyz, zones)
+                or skill_pack.segment_hits_danger(cur, xyz, zones)
+            ):
+                continue
             if xyz and self.walls is not None and hasattr(self.walls, "is_blocked"):
                 try:
                     if self.walls.is_blocked(cur, xyz, now):
@@ -738,6 +841,23 @@ class Cerebellum(object):
                     delta={"dist": round(dist, 2)}, steps=steps,
                 )
             dest = _approach(pos, target, _SEGMENT)
+            # 直线撞进敌怪/巢穴禁区就绕。左右各 ±60°/±90° 找一个干净落点，
+            # 一个都没有就安全停下，绝不从蜘蛛巢正中间走过去。
+            zones = skill_pack.collect_danger_zones(obs)
+            if zones and (
+                skill_pack.point_in_danger(dest, zones)
+                or skill_pack.segment_hits_danger(
+                    skill_pack._as_xz(obs.get("position")), dest, zones)
+            ):
+                detour = _detour_dest(
+                    obs.get("position"), dest, zones, self.walls, self._now(),
+                )
+                if detour is None:
+                    return self._finish(
+                        "goto_landmark", False, "BLOCKED",
+                        "去地标的路被敌怪/巢穴禁区堵住，安全停下", steps=steps,
+                    )
+                dest = detour
             walked = self._walk(obs, dest, arrive=1.6, max_steps=6)
             steps += 1
             abort = self._pop_walk_abort()
@@ -945,7 +1065,7 @@ class Cerebellum(object):
             # 幽灵界面没有回家按钮，点了只会空耗。停手等人工处理。
             return
         if action == "escape_home":
-            self._escape(obs)
+            self._escape(obs, act=act)
             return
         if action == "eat_recovery":
             skill = _skill(self.registry, "eat_recovery")
@@ -1152,7 +1272,16 @@ class Cerebellum(object):
         self._adopt(obs, force=True)
         return False
 
-    def _escape(self, obs):
+    def _escape(self, obs, act=None):
+        """选项 A：先反向狂奔脱战，再安全回城。
+
+        贴脸被咬时直接读条回家，读条那几秒还在蜘蛛网里挨咬。先朝威胁合斥力
+        反方向拉开约 15 格，脱离蛛网与仇恨，再走 escape_home。
+        act=None 的旧调用方行为不变，只在视野里真有近敌时才多跑一段。
+        """
+        params = _reflex_params(act)
+        if params.get("flee") or _danger_near(obs, _FLEE_NEAR_RADIUS):
+            self._flee_from_danger(obs, act)
         skill = _skill(self.registry, "escape_home")
         if skill is not None and hasattr(skill, "escape_home"):
             _call(skill, "escape_home", snap=obs)
@@ -1161,6 +1290,80 @@ class Cerebellum(object):
         if self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
             self.hippocampus.add_stat("escapes", 1)
         self._invalidate()
+
+    def _flee_from_danger(self, obs, act=None):
+        """朝威胁合斥力反方向拉开 ~15 格。绝不传 abort_fn，别被同一条 R0 自我打断。"""
+        if self.move_skill is None or not isinstance(obs, dict):
+            return None
+        if obs.get("scene_kind") != "sandbox":
+            return None
+        hp = _num(obs.get("hp", obs.get("health")))
+        if hp is not None and hp <= 0:
+            return None
+        cur = skill_pack._as_xz(obs.get("position"))
+        if cur is None:
+            return None
+        threats = self._threat_points(obs, act)
+        if not threats:
+            return None
+        rx = 0.0
+        rz = 0.0
+        for tx, tz in threats:
+            scale = max(math.hypot(cur[0] - tx, cur[1] - tz), 0.5)
+            rx += (cur[0] - tx) / scale
+            rz += (cur[1] - tz) / scale
+        norm = math.hypot(rx, rz)
+        if norm > 1e-6:
+            dest = [
+                cur[0] + (rx / norm) * _FLEE_JUMP, 0.0,
+                cur[1] + (rz / norm) * _FLEE_JUMP,
+            ]
+        else:
+            # 被围在正中间、合斥力抵消：8 个方向里挑离最近威胁最远且不撞墙的。
+            dest = self._flee_spread_dest(cur, threats)
+        if dest is None:
+            return None
+        walked = skill_pack._walk(
+            self.move_skill, obs.get("position"), dest, arrive=2.0,
+            pos_fn=lambda: self._live_position(obs, obs.get("position")),
+            max_steps=3,
+        )
+        self._land(obs, walked, dest)
+        return dest
+
+    def _threat_points(self, obs, act=None):
+        """近距威胁坐标 [(x, z), ...]。反射给的 threat_pos + 视野 14 格内的敌人。"""
+        pts = []
+        params = _reflex_params(act)
+        given = skill_pack._as_xz(params.get("threat_pos"))
+        if given is not None:
+            pts.append(given)
+        cur = skill_pack._as_xz(obs.get("position")) if isinstance(obs, dict) else None
+        for tx, tz in _danger_points(obs):
+            if cur is not None and math.hypot(cur[0] - tx, cur[1] - tz) > _THREAT_NEAR_RADIUS:
+                continue
+            if (tx, tz) not in pts:
+                pts.append((tx, tz))
+        return pts
+
+    def _flee_spread_dest(self, cur, threats):
+        """合斥力为 0 时的兜底：8 个方向里选离最近威胁最远、且不撞墙的 15 格落点。"""
+        now = self._now()
+        best = None
+        best_score = None
+        for i in range(8):
+            angle = math.radians(45.0 * i)
+            dest = [
+                cur[0] + math.cos(angle) * _FLEE_JUMP, 0.0,
+                cur[1] + math.sin(angle) * _FLEE_JUMP,
+            ]
+            if _wall_blocked(self.walls, cur, dest, now):
+                continue
+            near = min(math.hypot(dest[0] - tx, dest[2] - tz) for tx, tz in threats)
+            if best_score is None or near > best_score + 1e-9:
+                best_score = near
+                best = dest
+        return best
 
     def _try_recraft_axe(self, obs):
         twigs = waterline.carried_count(obs, "twigs")
@@ -1335,7 +1538,11 @@ class Cerebellum(object):
             if self.explorer is None:
                 return False
             pos = obs.get("position")
-            dest = self.explorer.next_frontier(pos, self.walls, now)
+            # 白天探图、专程补货、黑夜持火把夜探全部走同一条路：自动绕开敌怪与巢穴。
+            zones = skill_pack.collect_danger_zones(obs)
+            dest = self.explorer.next_frontier(
+                pos, self.walls, now, danger_zones=zones,
+            )
             if dest is None:
                 return moved
             walked = self._walk(obs, dest, arrive=2.5, max_steps=steps)
@@ -1656,6 +1863,10 @@ class Cerebellum(object):
         if isinstance(hostiles, list):
             obs["hostiles"] = hostiles
             merged = True
+        nests = fresh.get("hostile_nests")
+        if isinstance(nests, list):
+            obs["hostile_nests"] = nests
+            merged = True
         return merged
 
     def _read_nearby(self):
@@ -1688,6 +1899,7 @@ class Cerebellum(object):
         return {
             "nearby": snap.get("nearby"),
             "hostiles": snap.get("hostiles"),
+            "hostile_nests": snap.get("hostile_nests"),
         }
 
     def _read_fast(self):
