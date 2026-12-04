@@ -4,6 +4,7 @@
 生产路径不在每刀之间截屏。未验证坐标拒绝盲点。
 负理智食物（生绿蘑菇）拒绝下口。
 """
+import inspect
 import time
 
 import skill_base as SB
@@ -183,7 +184,19 @@ def _tap(fn, pos):
     return fn(pos)
 
 
-def _walk(move, cur, xyz, arrive=0.9, pos_fn=None, max_steps=None):
+def _accepts_kwarg(fn, name):
+    """看 walk_to 能不能吃这个关键字。旧 mock 只写给固定形参，不能硬塞。"""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return True
+    for key, param in params.items():
+        if key == name or param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _walk(move, cur, xyz, arrive=0.9, pos_fn=None, max_steps=None, abort_fn=None):
     if move is None or not xyz:
         return None
     x = xyz[0]
@@ -194,7 +207,17 @@ def _walk(move, cur, xyz, arrive=0.9, pos_fn=None, max_steps=None):
         if max_steps is None:
             dist = _xz_dist(_xyz_pos(cur), xyz) or 0.0
             max_steps = min(20, max(10, int(dist / 4.0) + 6))
-        return move.walk_to(fn, target, arrive_dist=arrive, max_steps=max_steps)
+        kwargs = {"arrive_dist": arrive, "max_steps": max_steps}
+        # 旧 mock 的 walk_to 没有 abort_fn 形参，只有调用方给了才尝试注入。
+        if abort_fn is not None and _accepts_kwarg(move.walk_to, "abort_fn"):
+            kwargs["abort_fn"] = abort_fn
+        try:
+            return move.walk_to(fn, target, **kwargs)
+        except TypeError:
+            if "abort_fn" not in kwargs:
+                raise
+            kwargs.pop("abort_fn")
+            return move.walk_to(fn, target, **kwargs)
     if hasattr(move, "move_toward"):
         px = 0.0
         pz = 0.0

@@ -857,8 +857,9 @@ class ReflexShieldTests(unittest.TestCase):
             self.assertIsNotNone(act, pref)
             self.assertEqual(act.rule_id, "R0", pref)
             self.assertEqual(act.action, "escape_home", pref)
+        # 猎犬是高速追击怪：12 格内就撤，13 格才算还远。
         far = _healthy(nearby=[{
-            "prefab": "hound", "cls": "UnitCreature", "dist": 6.0,
+            "prefab": "hound", "cls": "UnitCreature", "dist": 13.0,
         }])
         self.assertIsNone(self.shield.evaluate(far))
 
@@ -1668,7 +1669,8 @@ class CerebellumTests(unittest.TestCase):
         self.assertEqual(move.seen[0][0], 0.0)
         self.assertEqual(move.seen[1][0], 4.0)
         self.assertEqual(move.seen[2][0], 8.0)
-        self.assertEqual(frozen["position"], [0.0, 0.0, 0.0])
+        # 快读同时把最新坐标同步回 obs；走路决策仍以每步快读为准，不靠冻结帧。
+        self.assertEqual(frozen["position"], [8.0, 0.0, 2.0])
 
     def test_night_hold_relights_then_escapes_when_torch_dies(self):
         snap = {
@@ -3237,6 +3239,476 @@ class WindowsCompatTests(unittest.TestCase):
             with open(path, encoding="utf-8") as handle:
                 raw = handle.read()
             self.assertIn("中文注释", raw)
+
+
+class _Joy(object):
+    w = 2400
+    h = 1080
+
+    def get(self, _key):
+        return (400, 800)
+
+
+class PlanAFastHostileReflexTests(unittest.TestCase):
+    def setUp(self):
+        self.shield = reflex_shield.ReflexShield()
+
+    def test_fast_hostiles_flee_at_twelve_units(self):
+        self.assertEqual(reflex_shield.FLEE_DIST, 4.5)
+        self.assertEqual(reflex_shield.FAST_HOSTILE_FLEE_DIST, 12.0)
+        self.assertEqual(reflex_shield.ACUTE_HP_DROP, 10)
+        for prefab in ("hound", "firehound", "crawlinghorror"):
+            snap = _healthy(
+                hp=140, hunger=160, sanity=140, hostiles=[],
+                nearby=[{
+                    "prefab": prefab, "cls": "UnitCreature", "dist": 10.0,
+                    "x": 10.0, "z": 0.0,
+                }],
+            )
+            act = self.shield.evaluate(snap)
+            self.assertIsNotNone(act, prefab)
+            self.assertEqual(act.rule_id, "R0", prefab)
+            self.assertEqual(act.action, "escape_home", prefab)
+            self.assertTrue(act.params.get("flee"), prefab)
+        # 普通怪 10 格外不算贴脸，4.5 格才撤；高速怪才提前到 12 格。
+        normal = _healthy(
+            hp=140, hunger=160, sanity=140, hostiles=[],
+            nearby=[{
+                "prefab": "spider", "cls": "UnitCreature", "dist": 10.0,
+                "x": 10.0, "z": 0.0,
+            }],
+        )
+        self.assertIsNone(self.shield.evaluate(normal))
+        close = _healthy(
+            hp=140, hunger=160, sanity=140, hostiles=[],
+            nearby=[{
+                "prefab": "spider", "cls": "UnitCreature", "dist": 4.0,
+                "x": 4.0, "z": 0.0,
+            }],
+        )
+        act = self.shield.evaluate(close)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+
+    def test_acute_hp_drop_and_death_guard(self):
+        bite = _healthy(hp=120, hp_drop=20, hostiles=[], nearby=[])
+        act = self.shield.evaluate(bite)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+        self.assertEqual(act.params.get("hp_drop"), 20)
+        self.assertIn("-20", act.reason)
+        # 只掉 9 点不报，别把每次小擦伤都当贴脸。
+        self.assertIsNone(self.shield.evaluate(
+            _healthy(hp=140, hp_drop=9, hostiles=[], nearby=[])))
+
+        dead = _healthy(hp=0, hostiles=[], nearby=[])
+        act = self.shield.evaluate(dead)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "player_dead")
+        self.assertEqual(act.params.get("hp"), 0)
+        self.assertIn("死亡", act.reason)
+        # hp=0 优先于低血/掉血：幽灵界面只停手，不回家。
+        both = _healthy(hp=0, hp_drop=30, hostiles=[], nearby=[])
+        self.assertEqual(self.shield.evaluate(both).action, "player_dead")
+
+
+class PlanAMoveAbortTests(unittest.TestCase):
+    def test_walk_to_aborts_before_next_drag(self):
+        import move_skill as MS
+        held = []
+        ms = MS.MoveSkill(_Joy(), swipe_fn=lambda *a: held.append(a))
+        seen = []
+
+        def pos_fn():
+            return [0.0, 0.0, 0.0]
+
+        def abort_now(cur):
+            seen.append(list(cur))
+            return "hound@11"
+
+        got = ms.walk_to(
+            pos_fn, [40.0, 0.0, 0.0], arrive_dist=1.6, max_steps=5,
+            settle=0, abort_fn=abort_now,
+        )
+        self.assertTrue(got["aborted"])
+        self.assertFalse(got["arrived"])
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["abort_reason"], "hound@11")
+        self.assertEqual(got["steps"], [])
+        self.assertEqual(got["position"], [0.0, 0.0, 0.0])
+        self.assertEqual(seen, [[0.0, 0.0, 0.0]])
+        # 一帧都不再拖摇杆。
+        self.assertEqual(held, [])
+
+    def test_walk_to_aborts_after_first_step_only(self):
+        import move_skill as MS
+        held = []
+        ms = MS.MoveSkill(_Joy(), swipe_fn=lambda *a: held.append(a))
+        calls = {"n": 0}
+
+        def abort_second(cur):
+            calls["n"] += 1
+            return None if calls["n"] == 1 else "hp_drop"
+
+        got = ms.walk_to(
+            lambda: [0.0, 0.0, 0.0], [40.0, 0.0, 0.0],
+            arrive_dist=1.6, max_steps=5, settle=0, abort_fn=abort_second,
+        )
+        self.assertTrue(got["aborted"])
+        self.assertEqual(got["abort_reason"], "hp_drop")
+        self.assertEqual(len(got["steps"]), 1)
+        self.assertEqual(len(held), 1)
+
+    def test_skill_pack_walk_keeps_old_mocks_working(self):
+        class Legacy:
+            def __init__(self):
+                self.kw = None
+
+            def walk_to(self, pos_fn, target, arrive_dist=0.9, max_steps=8):
+                self.kw = (arrive_dist, max_steps)
+                return {"ok": True, "arrived": True}
+
+        legacy = Legacy()
+        got = SP._walk(
+            legacy, [0, 0, 0], [3, 0, 4], pos_fn=lambda: [0, 0, 0],
+            abort_fn=lambda _pos: "hound",
+        )
+        self.assertTrue(got["arrived"])
+        self.assertEqual(legacy.kw, (0.9, 10))
+
+        class Modern:
+            def __init__(self):
+                self.seen = None
+
+            def walk_to(self, *a, **k):
+                self.seen = dict(k)
+                return {"ok": True, "arrived": True}
+
+        modern = Modern()
+        SP._walk(
+            modern, [0, 0, 0], [3, 0, 4], pos_fn=lambda: [0, 0, 0],
+            abort_fn=lambda _pos: "hound",
+        )
+        self.assertIn("abort_fn", modern.seen)
+
+
+class PlanALiveSyncTests(unittest.TestCase):
+    def test_walk_syncs_hp_detects_bite_and_aborts(self):
+        import move_skill as MS
+
+        class _BiteWorld(object):
+            def __init__(self):
+                self.fast_calls = 0
+                self.snap = _sandbox(hp=140, position=[0.0, 0.0, 0.0])
+
+            def read_fast(self):
+                self.fast_calls += 1
+                hp = 140 if self.fast_calls == 1 else 120
+                return {
+                    "scene_kind": "sandbox", "hp": hp, "health": hp,
+                    "hunger": 150, "sanity": 140,
+                    "position": [float(self.fast_calls * 2), 0.0, 0.0],
+                    "in_world": True,
+                }
+
+            def observe(self, force=False, **kwargs):
+                return self.snap
+
+            def check_clock_only(self):
+                return {"dial": True, "phase": "day", "deg_to_night": 180.0}
+
+        world = _BiteWorld()
+        swipes = []
+        move = MS.MoveSkill(_Joy(), swipe_fn=lambda *a: swipes.append(a))
+        escape = _FnSkill(name="escape_home")
+        cb, hip = _cb(world, {"escape_home": escape}, move=move)
+        cb.sensory = world
+        got = cb.goto_landmark({"x": 60.0, "z": 0.0}, sweep=False, max_steps=1)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.stop_reason, "REFLEX")
+        self.assertEqual(got.steps, 1)
+        self.assertEqual(len(swipes), 1)
+        self.assertEqual(len(escape.calls), 1)
+        self.assertGreaterEqual(hip.stats["escapes"], 1)
+        # 快读把三维同步回 obs，掉血立刻可判。
+        self.assertEqual(world.snap["hp"], 120)
+        self.assertEqual(world.snap["hunger"], 150)
+        self.assertEqual(world.snap["sanity"], 140)
+        events = cb.drain_live_events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["type"], "hp_drop")
+        self.assertEqual(events[0]["from"], 140)
+        self.assertEqual(events[0]["to"], 120)
+        self.assertEqual(events[0]["delta"], -20)
+        # 痛觉标记只活一次，别在内存里粘住。
+        self.assertNotIn("hp_drop", world.snap)
+
+    def test_walk_polls_nearby_and_aborts_before_bite(self):
+        import move_skill as MS
+
+        class _HoundWorld(object):
+            def __init__(self):
+                self.snap = _sandbox(hp=140, position=[0.0, 0.0, 0.0])
+                self.polls = 0
+
+            def read_fast(self):
+                return {
+                    "scene_kind": "sandbox", "hp": 140,
+                    "position": [4.0, 0.0, 0.0], "in_world": True,
+                }
+
+            def read_nearby(self):
+                self.polls += 1
+                return [{
+                    "prefab": "hound", "cls": "UnitCreature",
+                    "dist": 11.0, "x": 15.0, "z": 0.0,
+                }]
+
+            def observe(self, force=False, **kwargs):
+                return self.snap
+
+            def check_clock_only(self):
+                return {"dial": True, "phase": "day", "deg_to_night": 180.0}
+
+        world = _HoundWorld()
+        swipes = []
+        move = MS.MoveSkill(_Joy(), swipe_fn=lambda *a: swipes.append(a))
+        escape = _FnSkill(name="escape_home")
+        cb, hip = _cb(world, {"escape_home": escape}, move=move)
+        cb.sensory = world
+        got = cb.goto_landmark({"x": 60.0, "z": 0.0}, sweep=False, max_steps=1)
+        self.assertEqual(got.stop_reason, "REFLEX")
+        self.assertEqual(len(swipes), 1)
+        self.assertEqual(world.polls, 1)
+        self.assertEqual(world.snap["nearby"][0]["prefab"], "hound")
+        self.assertEqual(len(escape.calls), 1)
+        events = cb.drain_live_events()
+        self.assertEqual([row.get("type") for row in events], ["hostile_near"])
+        self.assertIn("hound@11", events[0]["reason"])
+
+    def test_harvest_sweep_aborts_on_mid_walk_bite(self):
+        import move_skill as MS
+
+        class _BiteHarvestWorld(object):
+            def __init__(self):
+                self.fast_calls = 0
+                self.snap = _sandbox(
+                    hp=140, position=[0.0, 0.0, 0.0],
+                    nearby=[{
+                        "id": 1, "prefab": "log", "actions": [9],
+                        "dist": 6.0, "x": 6.0, "z": 0.0,
+                    }],
+                    choppable_trees=[],
+                )
+
+            def read_fast(self):
+                self.fast_calls += 1
+                hp = 140 if self.fast_calls == 1 else 120
+                return {
+                    "scene_kind": "sandbox", "hp": hp,
+                    "position": [float(self.fast_calls), 0.0, 0.0],
+                    "in_world": True,
+                }
+
+            def observe(self, force=False, **kwargs):
+                return self.snap
+
+            def check_clock_only(self):
+                return {"dial": True, "phase": "day", "deg_to_night": 180.0}
+
+        world = _BiteHarvestWorld()
+        escape = _FnSkill(name="escape_home")
+        cb, hip = _cb(
+            world, {"escape_home": escape}, move=MS.MoveSkill(_Joy()),
+        )
+        cb.sensory = world
+        got = cb.harvest_forest(
+            target_logs=40, dig_stumps=False, sweep=True, max_trees=2,
+        )
+        self.assertFalse(got.ok)
+        self.assertEqual(got.stop_reason, "REFLEX")
+        self.assertEqual(len(escape.calls), 1)
+        events = cb.drain_live_events()
+        self.assertEqual([row.get("type") for row in events], ["hp_drop"])
+
+    def test_cerebellum_on_live_sync_callback_never_breaks_locomotion(self):
+        seen = []
+        world = _World(_sandbox())
+        cb, hip = _cb(
+            world, {}, on_live_sync=lambda snap: seen.append(dict(snap)),
+        )
+        out = cb._sync_live({}, {
+            "hp": 120, "hunger": 140, "sanity": 130,
+            "position": [1.0, 0.0, 2.0], "scene_kind": "sandbox",
+        })
+        self.assertEqual(out["hp"], 120)
+        self.assertEqual(seen[-1]["hp"], 120)
+        self.assertEqual(seen[-1]["position"], [1.0, 0.0, 2.0])
+        # HUD 回调抛异常也不能把快读同步带崩。
+        def boom(_snap):
+            raise RuntimeError("hud boom")
+        cb.on_live_sync = boom
+        out2 = cb._sync_live({}, {"hp": 110, "scene_kind": "sandbox"})
+        self.assertEqual(out2["hp"], 110)
+        self.assertEqual(cb.drain_live_events()[0]["type"], "hp_drop")
+
+    def test_runner_live_sync_hud_and_event_drain(self):
+        world = _World(_sandbox())
+        cb, hip = _cb(world, {})
+        brain = cortex.Cortex(offline=True, api_key="")
+        with tempfile.TemporaryDirectory() as folder:
+            state_path = os.path.join(folder, "hud_state.json")
+            events_path = os.path.join(folder, "hud_events.jsonl")
+            runner = run_brain.NervousRunner(
+                _Sens(world), reflex_shield.ReflexShield(), hip, cb, brain,
+                hud_state_path=state_path, hud_events_path=events_path,
+                escalation_path=False, max_cycles=5, logger=_ListLog(),
+            )
+            obs = _sandbox(
+                hp=133, hunger=141, sanity=129, position=[7.0, 0.0, 8.0],
+            )
+            self.assertTrue(runner._live_sync(obs))
+            with open(state_path, encoding="utf-8") as handle:
+                state = json.load(handle)
+            self.assertEqual(state["hp"], 133)
+            self.assertEqual(state["hunger"], 141)
+            self.assertEqual(state["sanity"], 129)
+            self.assertEqual(state["scene"], "sandbox")
+            self.assertEqual(state["position"], [7.0, 0.0, 8.0])
+            # 近实时只写状态文件，不往事件流里灌噪声。
+            self.assertFalse(os.path.exists(events_path))
+            obs["hp"] = 101
+            self.assertFalse(runner._live_sync(obs))
+            with open(state_path, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["hp"], 133)
+            runner._live_ts = 0.0
+            self.assertTrue(runner._live_sync(obs))
+            with open(state_path, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["hp"], 101)
+
+            cb._live_events = [
+                {"type": "hp_drop", "from": 133, "to": 101, "delta": -32},
+                {"type": "hostile_near", "reason": "hound@11"},
+            ]
+            drained = runner._drain_live_events()
+            self.assertEqual(
+                [row.get("type") for row in drained],
+                ["hp_drop", "hostile_near"],
+            )
+            self.assertEqual(cb.drain_live_events(), [])
+            types = [row.get("type") for row in hip.recent_events]
+            self.assertIn("hp_drop", types)
+            self.assertIn("hostile_near", types)
+            # 事件里的 to 回填 _last_hp，下一轮不会把同一次掉血再记一遍。
+            self.assertEqual(runner._last_hp, 101.0)
+
+
+class PlanADeathHaltTests(unittest.TestCase):
+    def test_hp_zero_halts_runner_without_escape(self):
+        world = _World(_sandbox(hp=0, hostiles=[], nearby=[]))
+        escape = _FnSkill(name="escape_home")
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        cb = muscle_memory.Cerebellum(
+            _Sens(world), reflex_shield.ReflexShield(), hip,
+            _Reg(escape_home=escape), move_skill=_Move(world),
+            now_fn=lambda: 1000.0, night_poll_s=0.0, rest_poll_s=0.0,
+            sweep_settle_s=0.0,
+        )
+        brain = cortex.Cortex(offline=True, api_key="")
+        with tempfile.TemporaryDirectory() as folder:
+            state_path = os.path.join(folder, "hud_state.json")
+            events_path = os.path.join(folder, "hud_events.jsonl")
+            esc_path = os.path.join(folder, "escalation_v2.json")
+            runner = run_brain.NervousRunner(
+                _Sens(world), reflex_shield.ReflexShield(), hip, cb, brain,
+                hud_state_path=state_path, hud_events_path=events_path,
+                escalation_path=esc_path, max_cycles=20, logger=_ListLog(),
+            )
+            summary = runner.run()
+            self.assertFalse(summary["done"])
+            self.assertEqual(summary["reason"], "PLAYER_DEAD")
+            self.assertEqual(summary["cycles"], 1)
+            self.assertEqual(escape.calls, [])
+            with open(esc_path, encoding="utf-8") as handle:
+                esc = json.load(handle)
+            self.assertEqual(esc["reason"], "PLAYER_DEAD")
+            with open(events_path, encoding="utf-8") as handle:
+                events = [json.loads(line) for line in handle if line.strip()]
+            self.assertTrue(any(row.get("kind") == "escalate" for row in events))
+            with open(state_path, encoding="utf-8") as handle:
+                state = json.load(handle)
+            self.assertEqual(state["kind"], "escalate")
+            # 幽灵界面不点回家：直连小脑也返回 player_dead，不发 escape。
+            act = cb._check_reflex(dict(_sandbox(hp=0, hostiles=[], nearby=[])))
+            self.assertEqual(act.rule_id, "R0")
+            self.assertEqual(act.action, "player_dead")
+            self.assertEqual(escape.calls, [])
+
+
+class PlanAEventFlowTests(unittest.TestCase):
+    def test_recent_events_ring_persists_and_reaches_cortex(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "memory_v2.json")
+            hip = hippocampus.Hippocampus(path=path, load=False)
+            hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+            hip.visited_cells = [[99, 88]]
+            hip.record_event({
+                "type": "hp_drop", "from": 140, "to": 120,
+                "delta": -20, "scene": "sandbox",
+            }, now=5)
+            brief = hip.brief_for_cortex([0, 0, 0])
+            event = brief["recent_events"][-1]
+            self.assertEqual(event["type"], "hp_drop")
+            self.assertEqual(event["from"], 140)
+            self.assertEqual(event["to"], 120)
+            self.assertEqual(event["delta"], -20)
+            self.assertEqual(event["scene"], "sandbox")
+            self.assertNotIn("visited_cells", brief)
+
+            hip.save()
+            loaded = hippocampus.Hippocampus(path=path, load=True)
+            self.assertEqual(loaded.recent_events[-1]["type"], "hp_drop")
+            self.assertEqual(loaded.recent_events[-1]["ts"], 5.0)
+
+            bodies = []
+
+            def post(url, body, headers, timeout):
+                bodies.append(body)
+                return 200, _llm_envelope("看到掉血，先回满", "continue", [
+                    {"tool": "travel", "args": {"dest": "home"}},
+                ])
+
+            brain = cortex.Cortex(
+                api_key="test-key-not-real", post_fn=post, offline=False,
+            )
+            got = brain.think(_cortex_obs(), hip, sensory=sensory.Sensory(None))
+            self.assertEqual(got["source"], "opencode_go")
+            blob = json.dumps(bodies, ensure_ascii=False)
+            self.assertIn("hp_drop", blob)
+            self.assertNotIn("visited_cells", blob)
+            self.assertNotIn("[99, 88]", blob)
+            self.assertNotIn("SECRET_NEARBY_MARKER", blob)
+            self.assertNotIn("data:image", blob)
+            user = json.loads(bodies[0]["messages"][1]["content"])
+            self.assertEqual(
+                user["memory"]["recent_events"][-1]["type"], "hp_drop",
+            )
+            system = bodies[0]["messages"][0]["content"]
+            self.assertIn("每 7 天", system)
+            self.assertIn("recent_events", system)
+
+        # 急性变化只留最近 6 条，旧事件不无限堆积。
+        mem = hippocampus.Hippocampus(path=False)
+        for i in range(8):
+            mem.record_event({
+                "type": "hostile_near", "reason": "hound@%d" % i,
+                "scene": "sandbox",
+            }, now=10 + i)
+        compact = [row for row in mem.recent_events if row.get("type")]
+        self.assertEqual(len(compact), 6)
+        self.assertEqual(compact[-1]["reason"], "hound@7")
+        self.assertEqual(compact[0]["reason"], "hound@2")
 
 
 if __name__ == "__main__":

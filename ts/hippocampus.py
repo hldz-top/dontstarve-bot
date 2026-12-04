@@ -17,6 +17,8 @@ _FOREST_MERGE = 18.0
 _FOREST_CLEAR = 14.0
 _FOREST_CAP = 24
 _EVENT_CAP = 10
+# 急性变化（掉血/遇怪/撤离/换场景）只留最近 6 条，别把简报撑爆。
+_CHANGE_EVENT_CAP = 6
 _STAT_KEYS = (
     "trees_chopped", "stumps_dug", "trips", "escapes",
     "reflex_interrupts", "cortex_calls",
@@ -254,7 +256,22 @@ class Hippocampus(object):
     def record_craft(self, prefab, count=1):
         return self._add_bucket("crafted", prefab, count)
 
-    def record_event(self, kind, summary, ok=True, now=None):
+    def record_event(self, kind, summary=None, ok=True, now=None):
+        """两种记法。
+
+        - 宏事件：record_event(kind, summary, ok=True, now=...)
+        - 急性变化：record_event({"type": "hp_drop", ...}, now=...)
+          只留紧凑键（type / reason|detail / delta / scene / from|to|hp / ts），
+          最多 6 条，落进 memory JSON，reset 时随 --reset-memory 一起清空。
+        """
+        if isinstance(kind, dict):
+            if now is None and isinstance(summary, (int, float)) and not isinstance(summary, bool):
+                now = summary
+            row = _compact_event(kind, now)
+            self.recent_events.append(row)
+            self._trim_events()
+            self.save()
+            return row
         now_v = time.time() if now is None else _as_float(now, time.time())
         self.recent_events.append({
             "ts": now_v,
@@ -262,8 +279,7 @@ class Hippocampus(object):
             "ok": bool(ok),
             "summary": str(summary or "")[:180],
         })
-        if len(self.recent_events) > _EVENT_CAP:
-            self.recent_events = self.recent_events[-_EVENT_CAP:]
+        self._trim_events()
         self.save()
         return self.recent_events[-1]
 
@@ -323,7 +339,7 @@ class Hippocampus(object):
             }
         swept = dict((self.stats.get("swept") or {}))
         crafted = dict((self.stats.get("crafted") or {}))
-        return {
+        brief = {
             "goal": {
                 "name": self.goal.get("name") or "",
                 "target_logs": _as_int(self.goal.get("target_logs"), 0),
@@ -345,12 +361,15 @@ class Hippocampus(object):
                 "swept": swept,
                 "crafted": crafted,
             },
-            "recent_events": [dict(row) for row in self.recent_events[-3:]],
             "waterline_audit": {
                 "last_ts": _as_float(self.waterline_audit.get("last_ts"), 0.0) or 0.0,
                 "trips_since": _as_int(self.waterline_audit.get("trips_since"), 0),
             },
         }
+        events = [dict(row) for row in self.recent_events[-3:]]
+        if events:
+            brief["recent_events"] = events
+        return brief
 
     def save(self):
         if self._memory_only or not self.path:
@@ -423,13 +442,29 @@ class Hippocampus(object):
         for row in raw.get("recent_events") or []:
             if not isinstance(row, dict):
                 continue
+            if row.get("type"):
+                events.append(_compact_event(row, row.get("ts")))
+                continue
             events.append({
                 "ts": _as_float(row.get("ts"), 0.0) or 0.0,
                 "kind": str(row.get("kind") or ""),
                 "ok": bool(row.get("ok")),
                 "summary": str(row.get("summary") or ""),
             })
-        self.recent_events = events[-_EVENT_CAP:]
+        self.recent_events = events
+        self._trim_events()
+
+    def _trim_events(self):
+        """急性变化最多 6 条；宏事件总上限仍是 10，旧简报体的用例不变。"""
+        rows = list(self.recent_events)
+        changes = [i for i, row in enumerate(rows)
+                   if isinstance(row, dict) and row.get("type")]
+        if len(changes) > _CHANGE_EVENT_CAP:
+            drop = set(changes[:-_CHANGE_EVENT_CAP])
+            rows = [row for i, row in enumerate(rows) if i not in drop]
+        if len(rows) > _EVENT_CAP:
+            rows = rows[-_EVENT_CAP:]
+        self.recent_events = rows
 
     def _add_bucket(self, bucket, prefab, count):
         prefab = str(prefab or "")
@@ -476,6 +511,29 @@ class Hippocampus(object):
             reverse=True,
         )
         self.forests = ranked[:_FOREST_CAP]
+
+
+def _compact_event(event, now=None):
+    """急性变化压成紧凑行。只留能影响决策的几个键，不塞原始视野。"""
+    row = {
+        "type": str(event.get("type") or "")[:32],
+        "ts": time.time() if now is None else _as_float(now, time.time()),
+    }
+    for key in ("reason", "detail"):
+        val = event.get(key)
+        if val:
+            row[key] = str(val)[:120]
+    for key in ("from", "to", "hp"):
+        val = event.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            row[key] = val
+    delta = event.get("delta")
+    if isinstance(delta, (int, float)) and not isinstance(delta, bool):
+        row["delta"] = delta
+    scene = event.get("scene")
+    if scene:
+        row["scene"] = str(scene)[:16]
+    return row
 
 
 def _cell_tuples(rows):

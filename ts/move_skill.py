@@ -45,6 +45,17 @@ def _clamp_speed(value):
     return value
 
 
+def _abort_reason(abort_fn, pos):
+    """脊髓中断回调。回调自身报错不能把走路拖死，按“没中断”处理。"""
+    try:
+        reason = abort_fn(pos)
+    except Exception:
+        return None
+    if not reason:
+        return None
+    return reason if isinstance(reason, str) else str(reason)
+
+
 def _verified(coords, key):
     if coords is None:
         return False
@@ -231,8 +242,12 @@ class MoveSkill(object):
                 stuck_eps=0.35, stuck_limit=2, sidestep=True, progress_eps=0.5,
                 speed_ups=None, dynamic_time=True,
                 min_step_ms=MIN_STEP_MS, max_step_ms=MAX_STEP_MS,
-                max_detour=1):
+                max_detour=1, abort_fn=None):
         """闭环走向世界目标：读坐标 → 推摇杆 → 再读，直到进入 arrive_dist。
+
+        abort_fn: 可选 `fn(cur_pos) -> reason`。每段读坐标之后、下一次拖摇杆之前
+        调用；返回非空就立刻停，返回 `aborted=True` 和 `abort_reason`，不再拖。
+        脊髓用它做走一半被猎犬咬中断，别把摇杆继续拖满整段。
 
         dynamic_time=True（默认）时，每段长按按剩余距离 / 当前移速计算，
         夹在 min_step_ms..max_step_ms。默认用 self.speed_ups；调用方显式传
@@ -279,6 +294,14 @@ class MoveSkill(object):
                 return self._with_speed({
                     "ok": False, "reason": "坐标未知，无法行走", "steps": hist,
                 })
+            # 脊髓中断：读到的这一帧已经危险（猎犬/掉血/死亡）就不再拖下一段。
+            if callable(abort_fn):
+                reason = _abort_reason(abort_fn, cur)
+                if reason:
+                    return self._with_speed({
+                        "ok": False, "arrived": False, "aborted": True,
+                        "abort_reason": reason, "steps": hist, "position": cur,
+                    })
             d = _dist(cur, target_pos)
             if d <= arrive_dist:
                 return self._with_speed({

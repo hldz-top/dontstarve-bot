@@ -172,6 +172,17 @@ class World(unittest.TestCase):
         self.assertTrue(D.is_hostile("shadow_skittish"))
         self.assertFalse(D.is_hostile("pigman"))
 
+    def test_seven_day_hound_wave(self):
+        sandbox = D.get_world_rule("sandbox")
+        self.assertTrue(sandbox["periodicHounds"])
+        self.assertEqual(sandbox["hound_wave_period_days"], 7)
+        note = sandbox["houndWaveNote"]
+        self.assertIn("7 天", note)
+        self.assertIn("猎犬", note)
+        self.assertIn("撤离", note)
+        # 规则来自真机任务单，和 periodicHounds 放在同一段经验规则里。
+        self.assertEqual(sandbox["source"], "live_verified")
+
     def test_summary_fits(self):
         text = D.summary_for_prompt(home_level=4, max_chars=900)
         self.assertLessEqual(len(text), 900)

@@ -20,6 +20,10 @@ DEFAULT_ESCALATION_V2 = os.path.join(_ROOT, "config", "escalation_v2.json")
 
 _FAIL_STOPS = {"BLOCKED", "NO_TARGET", "NO_TOOL", "WATERLINE_LOW", "WRONG_SCENE"}
 _BAG_KEYS = ("log", "axe", "goldenaxe", "torch", "shovel", "cutgrass", "twigs", "flint")
+# 小脑每次快读都回调，HUD 最多 1.5 秒落一次盘。
+_LIVE_SYNC_S = 1.5
+# 沙盒一帧掉这么多血就记进海马体，交给皮层判断要不要休整。
+_HP_DROP_NOTE = 10
 _GOALS = {
     "wood_2_stacks": (40, 40),
     "wood_20_stacks": (400, 140),
@@ -54,6 +58,55 @@ def _path_of(given, default):
     if given is None:
         return default
     return os.fspath(given)
+
+
+def _num_or_none(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pos_list(pos):
+    """世界坐标转纯 float 列表。读不到就 None，不写半截坐标进 HUD。"""
+    if not isinstance(pos, (list, tuple)) or len(pos) < 2:
+        return None
+    out = []
+    for item in pos:
+        try:
+            out.append(float(item))
+        except (TypeError, ValueError):
+            return None
+    return out
+
+
+def _hud_live_skeleton(now):
+    """第一次快读早于首轮 _publish 时的骨架，字段与 _state 对齐。"""
+    return {
+        "version": 2,
+        "ts": now,
+        "cycle": 0,
+        "kind": "live",
+        "done": False,
+        "goal": {},
+        "scene": None,
+        "phase": None,
+        "clock": None,
+        "waterline": "",
+        "waterlines": {},
+        "thought": "实时同步",
+        "status": None,
+        "source": None,
+        "stage": "live",
+        "macro": None,
+        "reflex": None,
+        "bag": {},
+        "warehouse_log": None,
+        "free_slots": None,
+        "stats": {},
+    }
 
 
 def _dump_atomic(path, payload):
@@ -236,6 +289,9 @@ class NervousRunner(object):
         except (TypeError, ValueError):
             self.max_stalls = 6
         self.logger = logger
+        self._live_ts = 0.0
+        self._last_hp = None
+        self._dead_flag = False
 
     def run(self):
         last_result = None
@@ -247,6 +303,10 @@ class NervousRunner(object):
             while cycles < self.max_cycles:
                 cycles += 1
                 obs = self._observe()
+                self._note_cycle_hp(obs)
+                # 沙盒 hp<=0 是幽灵界面，任何宏都没有意义。先停手再谈目标。
+                if self._dead_guard(obs):
+                    return self._halt_dead(obs, cycles, last_decision, last_result)
                 if self._goal_done():
                     self._publish(
                         obs, cycles, kind="done", thought="目标已达成",
@@ -255,6 +315,9 @@ class NervousRunner(object):
                     return self._summary(True, "GOAL_DONE", cycles)
                 reflex = self._reflex(obs)
                 if reflex is not None:
+                    self._note_step(obs, reflex=reflex)
+                    if self._dead_guard(obs, reflex):
+                        return self._halt_dead(obs, cycles, last_decision, last_result)
                     # 黄昏末段备火把：走小脑 _run_reflex，不算逃跑、不计入死循环。
                     if _reflex_action_name(reflex) == "prep_torch":
                         cb = self.cerebellum
@@ -322,6 +385,8 @@ class NervousRunner(object):
                 results = self._act(obs, cycles, decision, last_result)
                 if results:
                     last_result = results[-1]
+                if self._dead_guard(obs, results=results):
+                    return self._halt_dead(obs, cycles, decision, last_result)
                 after = _progress_key(self.hippocampus)
                 if _grew(before, after):
                     stalls = 0
@@ -344,6 +409,7 @@ class NervousRunner(object):
                         decision=decision, result=last_result,
                     )
                     return self._summary(False, "STALL_ESCALATE", cycles)
+                self._clear_hp_drop(obs)
             return self._summary(False, "MAX_CYCLES", cycles)
         except Exception as exc:
             return self._summary(False, "RUNNER_ERROR:%s" % type(exc).__name__, cycles)
@@ -429,7 +495,10 @@ class NervousRunner(object):
                 result=view, thought=(decision or {}).get("thought"),
                 decision=decision, reflex=view.get("reflex"),
             )
-            if view["stop_reason"] != "DONE":
+            # 每个宏之后立刻把快读攒下的急性变化交给海马体，不攒到下一轮。
+            self._note_step(fresh, reflex=view.get("reflex"), result=view)
+            # 死了或宏没做完都不再派下一步，主循环统一收尾。
+            if self._dead_flag or view["stop_reason"] != "DONE":
                 break
         return results
 
@@ -450,6 +519,166 @@ class NervousRunner(object):
         event = self._event(state, kind, tool, args, result, reflex)
         _append_jsonl(self.hud_events_path, event)
         self._log(event)
+
+    def _live_sync(self, obs):
+        """小脑快读回调：最多 1.5 秒原子更新一次 hud_state.json。
+
+        只改 hp/hunger/sanity/position/scene，不碰 hud_events.jsonl，也不进日志。
+        Host HUD 因此能近实时看到三维，而不必等下一轮 _publish。
+        """
+        path = self.hud_state_path
+        if not path or not isinstance(obs, dict):
+            return False
+        now = time.time()
+        try:
+            if now - float(self._live_ts) < _LIVE_SYNC_S:
+                return False
+        except (TypeError, ValueError):
+            pass
+        self._live_ts = now
+        try:
+            state = self._read_hud_state(path)
+            if not state:
+                state = _hud_live_skeleton(now)
+            hp = _num_or_none(obs.get("hp", obs.get("health")))
+            if hp is not None:
+                state["hp"] = hp
+            hunger = _num_or_none(obs.get("hunger"))
+            if hunger is not None:
+                state["hunger"] = hunger
+            sanity = _num_or_none(obs.get("sanity"))
+            if sanity is not None:
+                state["sanity"] = sanity
+            pos = _pos_list(obs.get("position"))
+            if pos is not None:
+                state["position"] = pos
+            scene = obs.get("scene_kind") or obs.get("scene")
+            if scene:
+                state["scene"] = scene
+            state["live_ts"] = now
+            _dump_atomic(path, state)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _read_hud_state(path):
+        if not path or not os.path.isfile(path):
+            return {}
+        try:
+            with open(path, encoding="utf-8") as handle:
+                got = json.load(handle)
+        except Exception:
+            return {}
+        return got if isinstance(got, dict) else {}
+
+    def _drain_live_events(self):
+        cb = self.cerebellum
+        fn = getattr(cb, "drain_live_events", None) if cb is not None else None
+        if not callable(fn):
+            return []
+        try:
+            events = fn()
+        except Exception:
+            return []
+        out = []
+        for event in events or []:
+            if not isinstance(event, dict):
+                continue
+            kind = str(event.get("type") or "")
+            if kind == "player_dead":
+                self._dead_flag = True
+            if kind == "hp_drop":
+                to = _num_or_none(event.get("to"))
+                if to is not None:
+                    # 事件已经记过这次掉血，下一轮别再重复记一遍。
+                    self._last_hp = to
+            self._record_event(event)
+            out.append(event)
+        return out
+
+    def _record_event(self, event):
+        hip = self.hippocampus
+        fn = getattr(hip, "record_event", None) if hip is not None else None
+        if not callable(fn):
+            return None
+        try:
+            return fn(event)
+        except Exception:
+            return None
+
+    def _note_step(self, obs, reflex=None, result=None):
+        """一步结束：排空急性事件，顺手记反射撤离和原木增量。"""
+        events = self._drain_live_events()
+        scene = obs.get("scene_kind") if isinstance(obs, dict) else None
+        if _reflex_action_name(reflex) == "escape_home":
+            view = _reflex_view(reflex) or {}
+            self._record_event({
+                "type": "reflex_escape",
+                "reason": str(view.get("reason") or ""),
+                "scene": scene,
+            })
+        if isinstance(result, dict):
+            delta = result.get("delta") if isinstance(result.get("delta"), dict) else {}
+            try:
+                logs = int(delta.get("log") or 0)
+            except (TypeError, ValueError):
+                logs = 0
+            if logs > 0:
+                self._record_event({"type": "log_gain", "delta": logs, "scene": scene})
+        self._clear_hp_drop(obs)
+        return events
+
+    def _note_cycle_hp(self, obs):
+        """宏与宏之间的掉血也要记账。走路里的 hp_drop 事件会用 to 回填 _last_hp 去重。"""
+        if not isinstance(obs, dict):
+            return
+        hp = _num_or_none(obs.get("hp", obs.get("health")))
+        if hp is None:
+            return
+        prev = self._last_hp
+        if obs.get("scene_kind") == "sandbox" and prev is not None and hp < prev:
+            drop = prev - hp
+            if drop >= _HP_DROP_NOTE:
+                self._record_event({
+                    "type": "hp_drop", "from": prev, "to": hp, "delta": -drop,
+                    "scene": "sandbox",
+                })
+        self._last_hp = hp
+
+    @staticmethod
+    def _clear_hp_drop(obs):
+        # 痛觉标记只活一轮。不清理会在内存里贴一整天，每步都误报撤离。
+        if isinstance(obs, dict):
+            obs.pop("hp_drop", None)
+
+    def _dead(self, obs):
+        if not isinstance(obs, dict) or obs.get("scene_kind") != "sandbox":
+            return False
+        hp = _num_or_none(obs.get("hp", obs.get("health")))
+        return hp is not None and hp <= 0
+
+    def _dead_guard(self, obs, reflex=None, results=None):
+        if self._dead_flag:
+            return True
+        if _reflex_action_name(reflex) == "player_dead":
+            return True
+        if self._dead(obs):
+            return True
+        for row in results or []:
+            if _row_stop(row) == "PLAYER_DEAD":
+                return True
+        return False
+
+    def _halt_dead(self, obs, cycles, decision=None, last_result=None):
+        """hp=0 就写升级文件、发 HUD escalate，干净返回。绝不循环点幽灵界面。"""
+        self._write_escalation("PLAYER_DEAD", cycles, obs, decision, last_result)
+        self._publish(
+            obs, cycles, kind="escalate",
+            thought="角色已死亡(hp=0)，停止自动操作等待人工处理",
+            decision=decision, result=last_result,
+        )
+        return self._summary(False, "PLAYER_DEAD", cycles)
 
     def _state(self, obs, cycle, kind, thought, decision, tool, args, result, reflex):
         obs = obs if isinstance(obs, dict) else {}
@@ -515,6 +744,10 @@ class NervousRunner(object):
                 "done": self._goal_done(),
             },
             "scene": obs.get("scene_kind") or obs.get("scene"),
+            "hp": obs.get("hp", obs.get("health")),
+            "hunger": obs.get("hunger"),
+            "sanity": obs.get("sanity"),
+            "position": obs.get("position"),
             "phase": phase,
             "clock": None if clock is None else {
                 "phase": clock.get("phase"),
@@ -805,6 +1038,8 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
     runner = NervousRunner(
         sens, shield, hip, cb, brain, max_cycles=max_cycles,
     )
+    # 近实时 HUD：小脑每次快读都回调，Runner 自己节流到 1.5 秒。
+    cb.on_live_sync = runner._live_sync
     runner._live_log = log
     return runner
 

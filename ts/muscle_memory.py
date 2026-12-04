@@ -22,7 +22,7 @@ MACRO_NAMES = (
     "travel",
 )
 _STOPS = {
-    "DONE", "REFLEX", "BAG_FULL", "BATCH_REACHED", "WATERLINE_LOW",
+    "DONE", "REFLEX", "PLAYER_DEAD", "BAG_FULL", "BATCH_REACHED", "WATERLINE_LOW",
     "NO_TARGET", "NO_TOOL", "BLOCKED", "WRONG_SCENE",
 }
 _CRAFTABLE = ("axe", "torch", "shovel")
@@ -35,6 +35,12 @@ _ARRIVE_LANDMARK = 6.0
 _BLACKLIST_S = 60.0
 _NIGHT_HP = 60
 _TORCH_RELIGHT = 25
+# 一次快读掉这么多血就按“被咬中”处理，走一半也要停。
+_ACUTE_HP_DROP = 10
+# 走路时每 2 步、且距上次 ≥3 秒，才全量刷一次 nearby。
+_NEARBY_POLL_EVERY = 2
+_NEARBY_POLL_S = 3.0
+_LIVE_EVENT_CAP = 50
 
 
 @dataclass
@@ -100,6 +106,44 @@ def _map_stop(code):
 
 def _off_route(walked):
     return isinstance(walked, dict) and walked.get("off_route") is True
+
+
+def _walk_aborted(walked):
+    return isinstance(walked, dict) and walked.get("aborted") is True
+
+
+def _reflex_rule(act):
+    if act is None:
+        return ""
+    if isinstance(act, dict):
+        return str(act.get("rule_id") or "")
+    return str(getattr(act, "rule_id", "") or "")
+
+
+def _reflex_stop(act):
+    return "PLAYER_DEAD" if _reflex_action(act) == "player_dead" else "REFLEX"
+
+
+def _got_stop(got):
+    """顺手采/走路的返回值里有没有反射中断，返回 stop_reason。"""
+    if not isinstance(got, dict):
+        return None
+    act = got.get("reflex")
+    if act is not None:
+        return _reflex_stop(act)
+    if got.get("aborted"):
+        return "REFLEX"
+    return None
+
+
+def _got_summary(got, default="走路中途因危险中断"):
+    if not isinstance(got, dict):
+        return default
+    text = _reflex_text(got.get("reflex"))
+    if text:
+        return text
+    reason = got.get("abort_reason")
+    return str(reason) if reason else default
 
 
 def _failed_arrive(walked):
@@ -267,7 +311,7 @@ class Cerebellum(object):
     def __init__(self, sensory, reflex_shield, hippocampus, registry,
                  move_skill=None, tap_fn=None, coords=None, explorer=None,
                  walls=None, now_fn=None, night_poll_s=0.0, max_night_polls=60,
-                 rest_poll_s=0.0, sweep_settle_s=0.0):
+                 rest_poll_s=0.0, sweep_settle_s=0.0, on_live_sync=None):
         self.sensory = sensory
         self.reflex_shield = reflex_shield
         self.hippocampus = hippocampus
@@ -276,6 +320,13 @@ class Cerebellum(object):
         self.tap_fn = tap_fn
         self.coords = coords
         self.now_fn = now_fn or time.time
+        # 宿主 HUD 的近实时回调。小脑只管喊，节流和落盘由调用方决定。
+        self.on_live_sync = on_live_sync if callable(on_live_sync) else None
+        self._live_events = []
+        self._last_live_hp = None
+        self._last_nearby_poll_ts = 0.0
+        self._live_dead_noted = False
+        self._walk_abort = None
         try:
             self.night_poll_s = float(night_poll_s or 0.0)
         except (TypeError, ValueError):
@@ -366,6 +417,8 @@ class Cerebellum(object):
         swept = {}
         picks = 0
         reflex = None
+        aborted = False
+        abort_reason = ""
         for _dist, pref, unit, xyz in rows:
             if picks >= limit or pref not in wanted or _at_safe(obs, pref):
                 if _at_safe(obs, pref):
@@ -375,6 +428,13 @@ class Cerebellum(object):
             if reflex is not None:
                 break
             if not self._reach(obs, unit, xyz, arrive=1.2):
+                abort = self._pop_walk_abort()
+                if abort is not None:
+                    # 走一半被脊髓截断。反射已经在 _walk 里跑过，这里只带回结果。
+                    reflex = abort.get("reflex")
+                    aborted = True
+                    abort_reason = str(abort.get("reason") or "")
+                    break
                 continue
             before = waterline.carried_count(obs, pref)
             self._tap_interact()
@@ -402,7 +462,10 @@ class Cerebellum(object):
             free_now = _free_slots(obs)
             if free_now is not None and free_now < 2:
                 wanted.discard("log")
-        return {"swept": swept, "picks": picks, "reflex": reflex, "obs": obs}
+        return {
+            "swept": swept, "picks": picks, "reflex": reflex, "obs": obs,
+            "aborted": aborted, "abort_reason": abort_reason,
+        }
 
     def harvest_forest(self, target_logs=None, dig_stumps=True, sweep=True, max_trees=10):
         obs = self._observe(force=True)
@@ -452,9 +515,10 @@ class Cerebellum(object):
                     _add_carry(obs, "axe", 1)
             if sweep:
                 got = self.sweep_nearby(obs, radius=8.0, max_picks=3)
-                if got.get("reflex") is not None:
+                stop = _got_stop(got)
+                if stop is not None:
                     return self._harvest_stop(
-                        False, "REFLEX", _reflex_text(got.get("reflex")),
+                        False, stop, _got_summary(got),
                         chopped, log_gain, stumps, got.get("obs") or obs,
                         reflex=got.get("reflex"),
                     )
@@ -540,9 +604,10 @@ class Cerebellum(object):
                     reflex=reflex, steps=steps,
                 )
             got = self.sweep_nearby(obs, radius=pick_radius, max_picks=6)
-            if got.get("reflex") is not None:
+            stop = _got_stop(got)
+            if stop is not None:
                 return self._finish(
-                    "explore_and_replenish", False, "REFLEX", _reflex_text(got.get("reflex")),
+                    "explore_and_replenish", False, stop, _got_summary(got),
                     reflex=got.get("reflex"), steps=steps,
                 )
             obs = got.get("obs") or obs
@@ -561,6 +626,13 @@ class Cerebellum(object):
             if done:
                 return self._finish("explore_and_replenish", True, "DONE", text, steps=steps)
             moved = self._step_frontier(obs)
+            abort = self._pop_walk_abort()
+            if abort is not None:
+                # 走一半被猎犬/掉血截断：反射已跑过，立刻交回上层，不再探下一步。
+                self._sync_explorer()
+                return self._finish_walk_abort(
+                    "explore_and_replenish", abort, steps=steps,
+                )
             self._sync_explorer()
             obs = self._observe(force=True) or obs
             steps += 1
@@ -572,9 +644,10 @@ class Cerebellum(object):
                 )
             step_picks = 6 if mode == "replenish" else 5
             got = self.sweep_nearby(obs, radius=pick_radius, max_picks=step_picks)
-            if got.get("reflex") is not None:
+            stop = _got_stop(got)
+            if stop is not None:
                 return self._finish(
-                    "explore_and_replenish", False, "REFLEX", _reflex_text(got.get("reflex")),
+                    "explore_and_replenish", False, stop, _got_summary(got),
                     reflex=got.get("reflex"), steps=steps,
                 )
             obs = got.get("obs") or obs
@@ -638,6 +711,11 @@ class Cerebellum(object):
             dest = _approach(pos, target, _SEGMENT)
             walked = self._walk(obs, dest, arrive=1.6, max_steps=6)
             steps += 1
+            abort = self._pop_walk_abort()
+            if abort is not None:
+                return self._finish_walk_abort(
+                    "goto_landmark", abort, steps=steps,
+                )
             if _off_route(walked):
                 self._note_wall(obs.get("position"), dest)
                 return self._finish(
@@ -646,9 +724,10 @@ class Cerebellum(object):
             self._land(obs, walked, dest)
             if sweep:
                 got = self.sweep_nearby(obs, radius=8.0, max_picks=3)
-                if got.get("reflex") is not None:
+                stop = _got_stop(got)
+                if stop is not None:
                     return self._finish(
-                        "goto_landmark", False, "REFLEX", _reflex_text(got.get("reflex")),
+                        "goto_landmark", False, stop, _got_summary(got),
                         reflex=got.get("reflex"), steps=steps,
                     )
                 obs = got.get("obs") or obs
@@ -806,6 +885,12 @@ class Cerebellum(object):
     def _run_reflex(self, act, obs):
         action = _reflex_action(act)
         params = _reflex_params(act)
+        # 一次性痛觉标记。反射已经拿到参数，这里立刻清掉，避免每步反复触发。
+        if isinstance(obs, dict):
+            obs.pop("hp_drop", None)
+        if action == "player_dead":
+            # 幽灵界面没有回家按钮，点了只会空耗。停手等人工处理。
+            return
         if action == "escape_home":
             self._escape(obs)
             return
@@ -1002,6 +1087,9 @@ class Cerebellum(object):
             if dest is None:
                 return moved
             walked = self._walk(obs, dest, arrive=2.5, max_steps=6)
+            if _walk_aborted(walked):
+                # 脊髓截断：摇杆已停，_walk 已经跑过反射。标志留给调用方收。
+                return False
             if _off_route(walked) or (_failed_arrive(walked) and not self._moved_toward(obs, dest)):
                 self.explorer.mark_blocked(dest)
                 if self.walls is not None and hasattr(self.walls, "record"):
@@ -1020,6 +1108,8 @@ class Cerebellum(object):
         if dist is not None and dist <= arrive:
             return True
         walked = self._walk(obs, xyz, arrive=arrive, max_steps=6)
+        if _walk_aborted(walked):
+            return False
         if _off_route(walked):
             self._blacklist_unit(unit, _BLACKLIST_S)
             self._note_wall(obs.get("position"), xyz)
@@ -1034,14 +1124,67 @@ class Cerebellum(object):
         if self.move_skill is None or not xyz:
             return None
         cur = obs.get("position") if isinstance(obs, dict) else None
+        self._walk_abort = None
+        steps = {"n": 0}
 
         def pos_fn():
             # 真机 walk_to 每拖一次摇杆就问一次。冻结的 obs 坐标会被判成没动，误报 off_route。
+            steps["n"] += 1
+            if steps["n"] % _NEARBY_POLL_EVERY == 0:
+                self._poll_nearby(obs)
             return self._live_position(obs, cur)
 
-        return skill_pack._walk(
-            self.move_skill, cur, xyz, arrive=arrive, pos_fn=pos_fn, max_steps=max_steps,
+        walked = skill_pack._walk(
+            self.move_skill, cur, xyz, arrive=arrive, pos_fn=pos_fn,
+            max_steps=max_steps, abort_fn=lambda _pos: self._walk_abort_reason(obs),
         )
+        if _walk_aborted(walked):
+            # 摇杆已经停了，反射动作在这里补跑一次，调用方只看 _walk_abort。
+            act = self._walk_abort_reflex(obs)
+            self._walk_abort = {
+                "reason": str(walked.get("abort_reason") or ""),
+                "reflex": act,
+            }
+            self._note_abort_event(act, walked)
+        return walked
+
+    def _note_abort_event(self, act, walked):
+        """贴脸中断记成 hostile_near；掉血/死亡已由 _note_live_vitals 记过。"""
+        if _reflex_action(act) != "escape_home":
+            return
+        if not _reflex_params(act).get("flee"):
+            return
+        reason = _reflex_text(act) or str((walked or {}).get("abort_reason") or "")
+        self._note_live_event({"type": "hostile_near", "reason": reason})
+
+    def _walk_abort_reason(self, obs):
+        """走一半只认 R0：死亡或撤离。R1 备火把 / R2 关面板不打断赶路。"""
+        if not isinstance(obs, dict):
+            return None
+        shield = self.reflex_shield
+        if shield is None or not hasattr(shield, "evaluate"):
+            return None
+        try:
+            act = shield.evaluate(obs)
+        except Exception:
+            return None
+        if act is None or _reflex_rule(act) != "R0":
+            return None
+        action = _reflex_action(act)
+        if action not in ("player_dead", "escape_home"):
+            return None
+        return _reflex_text(act) or action
+
+    def _walk_abort_reflex(self, obs):
+        try:
+            return self._check_reflex(obs, clock_only=True)
+        except Exception:
+            return None
+
+    def _pop_walk_abort(self):
+        got = self._walk_abort
+        self._walk_abort = None
+        return got if isinstance(got, dict) else None
 
     def _land(self, obs, walked, dest):
         if not isinstance(obs, dict) or not dest:
@@ -1151,7 +1294,10 @@ class Cerebellum(object):
         return False
 
     def _live_position(self, obs, fallback):
+        """快读一次同时同步三维和坐标，别再只要 position 把血丢掉。"""
         fast = self._read_fast()
+        if isinstance(fast, dict) and fast:
+            self._sync_live(obs, fast)
         if isinstance(fast, dict):
             pos = fast.get("position")
             if skill_pack._xyz_pos(pos) is not None:
@@ -1161,6 +1307,133 @@ class Cerebellum(object):
             if skill_pack._xyz_pos(pos) is not None:
                 return pos
         return fallback
+
+    def _sync_live(self, obs, fast=None):
+        """单线程近实时同步：hp/hunger/sanity/position/scene 直接写回 obs。
+
+        read_fast 本来一次就带回这些字段，旧路径只取 position，等于每步白读。
+        掉血 ≥10 记一次性 hp_drop 事件；沙盒 hp<=0 记 player_dead。
+        """
+        if not isinstance(obs, dict):
+            return None
+        if fast is None:
+            fast = self._read_fast()
+        if not isinstance(fast, dict) or not fast:
+            return None
+        for key in ("hp", "health", "hunger", "sanity"):
+            val = fast.get(key)
+            if _num(val) is not None:
+                obs[key] = val
+        pos = fast.get("position")
+        if skill_pack._xyz_pos(pos) is not None and isinstance(pos, (list, tuple)):
+            obs["position"] = list(pos)
+        scene = fast.get("scene_kind")
+        if scene:
+            obs["scene_kind"] = scene
+        if "in_world" in fast and fast.get("in_world") is not None:
+            obs["in_world"] = fast.get("in_world")
+        self._note_live_vitals(obs)
+        callback = self.on_live_sync
+        if callable(callback):
+            try:
+                callback(obs)
+            except Exception:
+                pass
+        return obs
+
+    def _note_live_vitals(self, obs):
+        hp = _num(obs.get("hp", obs.get("health")))
+        if hp is None:
+            return
+        sandbox = obs.get("scene_kind") == "sandbox"
+        prev = self._last_live_hp
+        if sandbox and prev is not None and hp < prev:
+            drop = prev - hp
+            if drop >= _ACUTE_HP_DROP:
+                obs["hp_drop"] = drop
+                self._note_live_event({
+                    "type": "hp_drop", "from": prev, "to": hp, "delta": -drop,
+                })
+        if sandbox and hp <= 0:
+            if not self._live_dead_noted:
+                self._live_dead_noted = True
+                self._note_live_event({"type": "player_dead", "hp": 0})
+        elif hp > 0:
+            self._live_dead_noted = False
+        self._last_live_hp = hp
+
+    def _note_live_event(self, event):
+        if not isinstance(event, dict):
+            return None
+        row = dict(event)
+        self._live_events.append(row)
+        if len(self._live_events) > _LIVE_EVENT_CAP:
+            del self._live_events[:-_LIVE_EVENT_CAP]
+        return row
+
+    def drain_live_events(self):
+        """把攒下的急性变化交给大脑层记账。取走即清空。"""
+        events = list(self._live_events)
+        self._live_events = []
+        return events
+
+    def _poll_nearby(self, obs):
+        """沙盒走路中低频刷新视野。单线程，只读内存，绝不 allow_discover。"""
+        if not isinstance(obs, dict) or obs.get("scene_kind") != "sandbox":
+            return False
+        now = self._now()
+        try:
+            last = float(self._last_nearby_poll_ts or 0.0)
+        except (TypeError, ValueError):
+            last = 0.0
+        if now - last < _NEARBY_POLL_S:
+            return False
+        self._last_nearby_poll_ts = now
+        fresh = self._read_nearby()
+        if not isinstance(fresh, dict):
+            return False
+        merged = False
+        nearby = fresh.get("nearby")
+        if isinstance(nearby, list):
+            obs["nearby"] = nearby
+            merged = True
+        hostiles = fresh.get("hostiles")
+        if isinstance(hostiles, list):
+            obs["hostiles"] = hostiles
+            merged = True
+        return merged
+
+    def _read_nearby(self):
+        sens = self.sensory
+        fn = getattr(sens, "read_nearby", None) if sens is not None else None
+        if callable(fn):
+            try:
+                got = fn()
+            except Exception:
+                got = None
+            if isinstance(got, list):
+                return {"nearby": got}
+            if isinstance(got, dict):
+                return got
+        perc = getattr(sens, "perception", None) if sens is not None else None
+        fn = getattr(perc, "read_full", None) if perc is not None else None
+        if not callable(fn):
+            return None
+        try:
+            snap = fn(force=True)
+        except TypeError:
+            try:
+                snap = fn()
+            except Exception:
+                return None
+        except Exception:
+            return None
+        if not isinstance(snap, dict):
+            return None
+        return {
+            "nearby": snap.get("nearby"),
+            "hostiles": snap.get("hostiles"),
+        }
 
     def _read_fast(self):
         fn = getattr(self.sensory, "read_fast", None)
@@ -1257,6 +1530,16 @@ class Cerebellum(object):
             "harvest_forest", ok, stop, summary,
             delta={"log": log_gain, "trees": chopped, "stumps_dug": stumps},
             reflex=reflex, steps=chopped,
+        )
+
+    def _finish_walk_abort(self, kind, abort, steps=0, delta=None):
+        """走路被脊髓截断时的统一收尾：反射已跑过，只翻成宏结果交回上层。"""
+        abort = abort if isinstance(abort, dict) else {}
+        act = abort.get("reflex")
+        text = _reflex_text(act) or str(abort.get("reason") or "")
+        return self._finish(
+            kind, False, _reflex_stop(act), text or "走路中途因危险中断",
+            delta=delta, reflex=act, steps=steps,
         )
 
     def _finish(self, kind, ok, stop, summary, delta=None, reflex=None, steps=0):

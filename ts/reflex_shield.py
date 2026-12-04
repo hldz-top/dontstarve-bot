@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """0-token 脊髓快反射。只保命，不写回仓、家园休息或任何前置策略。
 
-R0 沙盒痛觉：怪贴脸或低血撤离；低理智/低饥饿只吃人类安全食物。
-树枝、草、木头等原料即使配置表标了饥饿值也不吃。
+R0 沙盒痛觉：怪贴脸或低血撤离；突然掉血也算贴脸级危险。
+猎犬/猎犬变种/爬行暗影怪这类高速追击的怪，12 格就开始撤，别等它咬上来。
+hp<=0 是幽灵界面，直接 player_dead 停手，不点回家。
+低理智/低饥饿只吃人类安全食物。树枝、草、木头等原料即使配置表标了饥饿值也不吃。
 can_eat=False 时不发进食，直接回 ≤5 级家园免费回满。
 R1 沙盒临夜：day 与 dusk 在距夜 ≤30° 且无火把有原料时静默备 1 根
 （盛夏极短黄昏轮盘仍可能报 day），不打断干活。
@@ -15,6 +17,13 @@ import waterline
 
 
 FLEE_DIST = 4.5
+# 猎犬实测约 10 单位/秒，4.5 格只够它咬一口。高速追击怪提前到 12 格撤。
+FAST_HOSTILE_FLEE_DIST = 12.0
+FAST_HOSTILE_PREFABS = (
+    "hound", "firehound", "icehound", "crawlinghorror", "terrorbeak",
+)
+# 一次快读就掉这么多血，按贴脸处理，不等 hp 掉到红线。
+ACUTE_HP_DROP = 10
 HP_RED = 60
 SANITY_RED = 45
 HUNGER_RED = 25
@@ -50,15 +59,28 @@ class ReflexShield:
         return self._r2(obs)
 
     def _r0(self, obs):
-        flee, why = _face(obs)
         hp = _num(obs.get("hp", obs.get("health")))
-        if flee or (hp is not None and 0 <= hp <= HP_RED):
+        # 死亡守卫排第一：幽灵界面没有回家按钮，逃跑只会空点。
+        if hp is not None and hp <= 0 and _in_sandbox(obs):
+            return ReflexAction(
+                "R0", "player_dead", {"hp": 0},
+                "角色已死亡(hp=0)，停止自动操作等待人工处理",
+            )
+        drop = _num(obs.get("hp_drop"))
+        if drop is not None and drop >= ACUTE_HP_DROP and _in_sandbox(obs):
+            return ReflexAction(
+                "R0", "escape_home", {"hp_drop": drop},
+                "沙盒保命：突发掉血 -%s" % _fmt(drop),
+            )
+        flee, why = _face(obs)
+        if flee or (hp is not None and 0 < hp <= HP_RED):
             bits = []
             if flee:
                 bits.append("怪物贴脸 %s" % why)
-            if hp is not None and 0 <= hp <= HP_RED:
+            if hp is not None and 0 < hp <= HP_RED:
                 bits.append("hp=%s≤%s" % (_fmt(hp), HP_RED))
-            return ReflexAction("R0", "escape_home", {}, "沙盒保命：" + "；".join(bits))
+            params = {"flee": True, "why": why} if flee else {}
+            return ReflexAction("R0", "escape_home", params, "沙盒保命：" + "；".join(bits))
         san = _num(obs.get("sanity"))
         if san is not None and 0 <= san <= SANITY_RED:
             if not self.can_eat:
@@ -167,12 +189,28 @@ def _known_hostile(unit):
     return bool(domain_kb.is_hostile(prefab))
 
 
+def _in_sandbox(obs):
+    return isinstance(obs, dict) and obs.get("scene_kind") == "sandbox"
+
+
+def _fast_hostile(unit):
+    """猎犬/火猎犬/冰猎犬/爬行暗影怪/尖牙暗影怪：跑得比 4.5 格反应快。"""
+    if not isinstance(unit, dict):
+        return False
+    prefab = str(unit.get("prefab") or "").strip().lower()
+    return prefab in FAST_HOSTILE_PREFABS
+
+
+def _flee_limit(unit):
+    return FAST_HOSTILE_FLEE_DIST if _fast_hostile(unit) else FLEE_DIST
+
+
 def _face(obs):
     for h in obs.get("hostiles") or []:
         if not isinstance(h, dict):
             continue
         d = _num(h.get("dist"))
-        if d is None or d > FLEE_DIST:
+        if d is None or d > _flee_limit(h):
             continue
         # 无 prefab 的旧 mock 仍放行；带了名字就必须是真怪物或 hostile=True。
         if h.get("prefab") and not _known_hostile(h):
@@ -185,7 +223,7 @@ def _face(obs):
         if not _known_hostile(u):
             continue
         d = _num(u.get("dist"))
-        if d is not None and d <= FLEE_DIST:
+        if d is not None and d <= _flee_limit(u):
             return True, "%s@%s" % (u.get("prefab"), d)
     return False, None
 

@@ -66,6 +66,8 @@
   "duskNightSanityDrain": true,
   "lowSanitySpawnsShadows": true,
   "periodicHounds": true,
+  "hound_wave_period_days": 7,
+  "houndWaveNote": "沙盒每 7 天刷新一波猎犬（7 天周期），需提前警戒或撤离",
   "torchWatch": {
    "action": "傍晚前装备火把，并预留原料",
    "materials": {
@@ -78,7 +80,8 @@
   "evidence": [
    "notes/15 低理智刷爬行暗影怪致死；猎犬咬死复盘",
    "notes/13a 教程：夜晚前做火把并装备",
-   "recipes.json torch = cutgrass×2 + twigs×2"
+   "recipes.json torch = cutgrass×2 + twigs×2",
+   "任务单给定：沙盒每 7 天刷新一波猎犬（7 天周期），需提前警戒或撤离"
   ]
  },
  "cave": {
