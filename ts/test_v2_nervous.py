@@ -5737,5 +5737,69 @@ class NightTorchGuardTests(unittest.TestCase):
         self.assertGreaterEqual(hip.stats["escapes"], 1)
 
 
+class R2OverlayCloseTests(unittest.TestCase):
+    """R2 clear_panel(panel="overlay") 曾经没有关闭动作，实机空转 143 轮。"""
+
+    def test_overlay_uses_panel_close(self):
+        import actions
+        self.assertEqual(actions.close_action_for("overlay"), "close_panel")
+        taps = []
+        skill = SP.ClearPanelSkill(tap_fn=lambda act: taps.append(act))
+        got = skill.execute(snap={"panel": "overlay"}, panel="overlay")
+        self.assertTrue(got.ok)
+        self.assertEqual(taps, ["close_panel"])
+        self.assertEqual(got.next_panel, None)
+
+    def test_runner_stalled_when_overlay_never_closes(self):
+        class _ScriptedReflex(object):
+            """按脚本回放反射：clear_panel / night_hold（打断连续计数）。"""
+
+            def __init__(self, script):
+                self.script = list(script)
+                self.idx = 0
+                self.taps = 0
+
+            def _check_reflex(self, obs):
+                step = self.script[self.idx] if self.idx < len(self.script) else "clear_panel"
+                self.idx += 1
+                if step == "clear_panel":
+                    self.taps += 1
+                    return reflex_shield.ReflexAction(
+                        "R2", "clear_panel", {"panel": "overlay"},
+                        "面板 overlay 遮挡",
+                    )
+                if step == "night_hold":
+                    return reflex_shield.ReflexAction("R1", "night_hold", {}, "守夜")
+                return None
+
+        # 4 轮关不掉 → 一轮别的反射清零 → 再连续 5 轮才止损。
+        script = ["clear_panel"] * 4 + ["night_hold"] + ["clear_panel"] * 4
+        cb = _ScriptedReflex(script)
+        world = _World(_sandbox(panel="overlay"))
+        sens = _Sens(world)
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        brain = cortex.Cortex(offline=True, api_key="")
+        with tempfile.TemporaryDirectory() as folder:
+            esc = os.path.join(folder, "escalation_v2.json")
+            runner = run_brain.NervousRunner(
+                sens, reflex_shield.ReflexShield(), hip, cb, brain,
+                hud_state_path=False, hud_events_path=False,
+                escalation_path=esc, max_cycles=60, max_stalls=6,
+                logger=lambda line: None,
+            )
+            result = runner.run()
+            self.assertFalse(result["done"])
+            self.assertEqual(result["reason"], "STALLED")
+            # 4 轮 → 清零 → 再 5 轮，第 10 轮才触发止损，别跑到 MAX_CYCLES。
+            self.assertEqual(result["cycles"], 10)
+            self.assertEqual(cb.taps, 9)
+            self.assertFalse(os.path.exists(esc + ".tmp"))
+            with open(esc, encoding="utf-8") as handle:
+                doc = json.load(handle)
+            self.assertEqual(doc["reason"], "STALLED")
+            self.assertEqual(doc["cycles"], 10)
+
+
 if __name__ == "__main__":
     unittest.main()

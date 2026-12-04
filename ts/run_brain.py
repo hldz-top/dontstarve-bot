@@ -26,6 +26,9 @@ _BAG_KEYS = ("log", "axe", "goldenaxe", "torch", "shovel", "cutgrass", "twigs", 
 _LIVE_SYNC_S = 1.5
 # 沙盒一帧掉这么多血就记进海马体，交给皮层判断要不要休整。
 _HP_DROP_NOTE = 10
+# 连续这么多轮 R2 clear_panel 还没清掉面板就停手。地图/背包的红 X 打偏或者面板
+# 被反复重开时，反射会每轮都命中，干跑到 MAX_CYCLES 只是空耗（实机卡过 143 轮）。
+CLEAR_PANEL_STREAK_LIMIT = 5
 _GOALS = {
     "wood_2_stacks": (40, 40),
     "wood_20_stacks": (400, 140),
@@ -361,7 +364,8 @@ def _deferrable_travel(results):
 class NervousRunner(object):
     def __init__(self, sensory, reflex_shield, hippocampus, cerebellum, cortex,
                  hud_state_path=None, hud_events_path=None, escalation_path=None,
-                 max_cycles=120, max_stalls=6, logger=None):
+                 max_cycles=120, max_stalls=6, logger=None,
+                 max_clear_panel_streak=CLEAR_PANEL_STREAK_LIMIT):
         self.sensory = sensory
         self.reflex_shield = reflex_shield
         self.hippocampus = hippocampus
@@ -378,6 +382,10 @@ class NervousRunner(object):
             self.max_stalls = max(1, int(max_stalls))
         except (TypeError, ValueError):
             self.max_stalls = 6
+        try:
+            self.max_clear_panel_streak = max(1, int(max_clear_panel_streak))
+        except (TypeError, ValueError):
+            self.max_clear_panel_streak = CLEAR_PANEL_STREAK_LIMIT
         self.logger = logger
         self._live_ts = 0.0
         self._last_hp = None
@@ -389,6 +397,7 @@ class NervousRunner(object):
         last_result = None
         last_decision = None
         stalls = 0
+        clear_panel_streak = 0
         cycles = 0
         deferred = []
         try:
@@ -406,10 +415,28 @@ class NervousRunner(object):
                     )
                     return self._summary(True, "GOAL_DONE", cycles)
                 reflex = self._reflex(obs)
+                # 面板关不掉的止损：R2 clear_panel 每轮都会重新命中，主循环却没有任何
+                # 进展。连续 max_clear_panel_streak 轮还挡着就直接升级停手，别空转。
+                # 任何一轮不是 clear_panel（皮层接管 / 面板清掉了）就立刻清零。
+                if _reflex_action_name(reflex) == "clear_panel":
+                    clear_panel_streak += 1
+                else:
+                    clear_panel_streak = 0
                 if reflex is not None:
                     self._note_step(obs, reflex=reflex)
                     if self._dead_guard(obs, reflex):
                         return self._halt_dead(obs, cycles, last_decision, last_result)
+                    if clear_panel_streak >= self.max_clear_panel_streak:
+                        self._write_escalation(
+                            "STALLED", cycles, obs, last_decision, last_result,
+                        )
+                        self._publish(
+                            obs, cycles, kind="escalate",
+                            thought="连续 %d 轮关面板失败，止损" % clear_panel_streak,
+                            decision=last_decision, result=last_result,
+                            reflex=reflex,
+                        )
+                        return self._summary(False, "STALLED", cycles)
                     # 黄昏末段备火把：走小脑 _run_reflex，不算逃跑、不计入死循环。
                     if _reflex_action_name(reflex) == "prep_torch":
                         cb = self.cerebellum

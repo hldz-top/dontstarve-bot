@@ -287,7 +287,10 @@ PANEL_REOPEN_COOLDOWN = 2
 
 # 右上角红 X (panel_close) 实测通用的面板集合。
 # 教学面板的 X 内缩，走 close_panel_inset；放置态走 place_cancel；都不要硬套这颗红 X。
-CLOSE_OK = ("guide", "quest", "map", "bag", "craft", "activity", "home", "reward")
+# overlay 是感知层的兜底面板名：只有 clock.has_close_x() 真的在屏幕右上角看见红 X / 背包白 X
+# 时才会产生，所以那颗 panel_close 落点一定存在，点它安全可靠。
+CLOSE_OK = ("guide", "quest", "map", "bag", "craft", "activity", "home", "reward",
+            "overlay")
 
 # 同一"面板打开周期"内某动作最多用几次（面板一换就重置）。
 # claim_reward 设 1 是因为顶部图标簇会平移：活跃图标隐藏时 btn_reward 会误开"冒险指南"，
