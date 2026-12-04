@@ -82,7 +82,7 @@ class Perception:
         scene = self._scene_kind(st)
         if scene in (None, "", "unknown") and fast.get("scene_kind") not in (None, "", "unknown"):
             scene = fast.get("scene_kind")
-        choppable, hostiles = self._split_nearby(nearby)
+        choppable, hostiles, nests = self._split_nearby(nearby)
         diggable = self._diggable_stumps(nearby)
         phase = None
         if scene == "sandbox":
@@ -106,6 +106,7 @@ class Perception:
             "choppable_trees": choppable,
             "diggable_stumps": diggable,
             "hostiles": hostiles,
+            "hostile_nests": nests,
             "bag_free_slots": self._free_slots(inv, items, st.get("bag_unlock_size")),
             "time_phase": phase,
         }
@@ -365,21 +366,27 @@ class Perception:
         return False
 
     def _split_nearby(self, nearby):
+        """拆成 (可砍树, 敌怪, 敌怪巢穴) 三元组。
+
+        敌怪走引擎级 is_hostile_unit：cls=UnitCreature + action 6 就算，
+        已知表查不到的新赛季怪也收进来。静态巢穴单独收，别混进 hostiles。
+        """
         if nearby is None:
-            return None, None
+            return None, None, None
         if not isinstance(nearby, list):
-            return None, None
+            return None, None, None
         import domain_kb as D
-        trees, foes = [], []
+        trees, foes, nests = [], [], []
         for u in nearby:
             if not isinstance(u, dict):
                 continue
             if D.is_choppable_tree(u):
                 trees.append(u)
-            pref = u.get("prefab")
-            if D.is_hostile(pref) or u.get("hostile") is True:
+            if D.is_hostile_unit(u):
                 foes.append(u)
-        return trees, foes
+            if D.is_hostile_nest_unit(u):
+                nests.append(u)
+        return trees, foes, nests
 
     def _diggable_stumps(self, nearby):
         """全量 nearby 才筛树桩。没有列表就保持 None，不编空表。"""

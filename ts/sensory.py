@@ -11,10 +11,11 @@ import waterline
 
 _FAST_DROP = (
     "nearby", "inventory", "inventory_items", "choppable_trees",
-    "diggable_stumps", "hostiles",
+    "diggable_stumps", "hostiles", "hostile_nests",
 )
 _SUMMARY_KEYS = (
-    "trees", "stumps", "cutgrass", "twigs", "flint", "log", "food", "hostiles",
+    "trees", "stumps", "cutgrass", "twigs", "flint", "log", "food",
+    "hostiles", "nests",
 )
 _GATHER_KEYS = ("cutgrass", "twigs", "flint", "log")
 _FOOD_MARKS = ("berries", "berrybush", "carrot")
@@ -405,7 +406,10 @@ def nearby_summary(snap):
     if not isinstance(snap, dict):
         return buckets
     seen = set()
-    for source in ("nearby", "choppable_trees", "diggable_stumps", "hostiles"):
+    for source in (
+        "nearby", "choppable_trees", "diggable_stumps", "hostiles",
+        "hostile_nests",
+    ):
         rows = snap.get(source)
         if not isinstance(rows, list):
             continue
@@ -453,9 +457,11 @@ def _bump(bucket, dist):
 
 
 def _classify(unit, source, D, SP):
-    pref = unit.get("prefab")
-    if source == "hostiles" or unit.get("hostile") is True or D.is_hostile(pref):
+    if source == "hostiles" or D.is_hostile_unit(unit):
         return "hostiles"
+    # 静态巢穴不喊回家，但必须在大脑简报里可见：绕开它，别在门口砍树。
+    if D.is_hostile_nest_unit(unit):
+        return "nests"
     if D.is_choppable_tree(unit):
         return "trees"
     if D.is_diggable_stump(unit):

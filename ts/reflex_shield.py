@@ -13,15 +13,16 @@ R2 任意场景：遮挡面板关掉。waiting / loading 不算遮挡。
 """
 from dataclasses import dataclass, field
 
+import domain_kb
 import waterline
 
 
-FLEE_DIST = 4.5
-# 猎犬实测约 10 单位/秒，4.5 格只够它咬一口。高速追击怪提前到 12 格撤。
+# 8 格是蜘蛛网外的预警线：4.5 格才反应，等于先贴脸读条再被咬死。
+FLEE_DIST = 8.0
+# 猎犬实测约 10 单位/秒，8 格也只够它咬一口。高速追击怪提前到 12 格撤。
 FAST_HOSTILE_FLEE_DIST = 12.0
-FAST_HOSTILE_PREFABS = (
-    "hound", "firehound", "icehound", "crawlinghorror", "terrorbeak",
-)
+# 名单在 domain_kb，小脑的禁区半径查的是同一份。
+FAST_HOSTILE_PREFABS = domain_kb.FAST_HOSTILE_PREFABS
 # 一次快读就掉这么多血，按贴脸处理，不等 hp 掉到红线。
 ACUTE_HP_DROP = 10
 HP_RED = 60
@@ -72,7 +73,7 @@ class ReflexShield:
                 "R0", "escape_home", {"hp_drop": drop},
                 "沙盒保命：突发掉血 -%s" % _fmt(drop),
             )
-        flee, why = _face(obs)
+        flee, why, threat_pos = _face(obs)
         if flee or (hp is not None and 0 < hp <= HP_RED):
             bits = []
             if flee:
@@ -80,6 +81,9 @@ class ReflexShield:
             if hp is not None and 0 < hp <= HP_RED:
                 bits.append("hp=%s≤%s" % (_fmt(hp), HP_RED))
             params = {"flee": True, "why": why} if flee else {}
+            if flee and threat_pos is not None:
+                # 小脑拿到威胁坐标才能先朝反方向拉距离，再安全回城。
+                params["threat_pos"] = threat_pos
             return ReflexAction("R0", "escape_home", params, "沙盒保命：" + "；".join(bits))
         san = _num(obs.get("sanity"))
         if san is not None and 0 <= san <= SANITY_RED:
@@ -177,16 +181,13 @@ def _phase(obs):
 
 
 def _known_hostile(unit):
-    """地上 flint/花/乌鸦巢的引擎 cls 也是 UnitCreature，不能按 cls 当怪物。"""
-    if not isinstance(unit, dict):
-        return False
-    if unit.get("hostile") is True:
-        return True
-    prefab = unit.get("prefab")
-    if not prefab:
-        return False
+    """引擎级通用判敌。地上 flint/花/被动生物由 domain_kb 白名单排除。
+
+    静态巢穴（spider_cocoon）不算活怪，这里返 False：认识它是为了绕开，
+    不是为了回家。
+    """
     import domain_kb
-    return bool(domain_kb.is_hostile(prefab))
+    return bool(domain_kb.is_hostile_unit(unit))
 
 
 def _in_sandbox(obs):
@@ -194,11 +195,21 @@ def _in_sandbox(obs):
 
 
 def _fast_hostile(unit):
-    """猎犬/火猎犬/冰猎犬/爬行暗影怪/尖牙暗影怪：跑得比 4.5 格反应快。"""
+    """猎犬/火猎犬/冰猎犬/爬行暗影怪/尖牙暗影怪：跑得比 4.5 格反应快。
+
+    手游 prefab 带 _build/_mob/_monster 后缀（hound_build / firehound_build），
+    去掉引擎后缀再比，否则高速怪按 4.5 格反应，来不及撤。
+    """
     if not isinstance(unit, dict):
         return False
     prefab = str(unit.get("prefab") or "").strip().lower()
-    return prefab in FAST_HOSTILE_PREFABS
+    if not prefab:
+        return False
+    if prefab in FAST_HOSTILE_PREFABS:
+        return True
+    import domain_kb
+    stem = domain_kb.engine_prefab(prefab)
+    return bool(stem) and stem in FAST_HOSTILE_PREFABS
 
 
 def _flee_limit(unit):
@@ -206,6 +217,7 @@ def _flee_limit(unit):
 
 
 def _face(obs):
+    """贴脸判定。返回 (flee, why, threat_pos)。威胁坐标缺 x/z 就是 None。"""
     for h in obs.get("hostiles") or []:
         if not isinstance(h, dict):
             continue
@@ -215,17 +227,29 @@ def _face(obs):
         # 无 prefab 的旧 mock 仍放行；带了名字就必须是真怪物或 hostile=True。
         if h.get("prefab") and not _known_hostile(h):
             continue
-        return True, "%s@%s" % (h.get("prefab"), d)
+        return True, "%s@%s" % (h.get("prefab"), d), _threat_pos(h)
     nearby = obs.get("nearby") or []
     if not isinstance(nearby, (list, tuple)):
-        return False, None
+        return False, None, None
     for u in nearby:
         if not _known_hostile(u):
             continue
         d = _num(u.get("dist"))
         if d is not None and d <= _flee_limit(u):
-            return True, "%s@%s" % (u.get("prefab"), d)
-    return False, None
+            return True, "%s@%s" % (u.get("prefab"), d), _threat_pos(u)
+    return False, None, None
+
+
+def _threat_pos(unit):
+    """威胁的世界坐标。只有 x 和 z 都在才给，缺一个就 None，绝不编 0。"""
+    if not isinstance(unit, dict):
+        return None
+    if unit.get("x") is None or unit.get("z") is None:
+        return None
+    try:
+        return [float(unit.get("x")), 0.0, float(unit.get("z"))]
+    except (TypeError, ValueError):
+        return None
 
 
 def _prefab(obj):

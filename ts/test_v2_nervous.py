@@ -14,6 +14,7 @@ os.environ["DS_COORDS_NO_PROBE"] = "1"
 
 import clock
 import cortex
+import domain_kb
 import hippocampus
 import muscle_memory
 import reflex_shield
@@ -458,10 +459,12 @@ class WaterlineTests(unittest.TestCase):
         text = waterline.format_brief(waterline.evaluate_waterlines(snap))
         self.assertEqual(text, "草12(顺) 枝40(满) 燧5(顺)")
         self.assertEqual(waterline.replenish_target("cutgrass"), 16)
-        self.assertEqual(waterline.replenish_target("twigs"), 16)
-        self.assertEqual(waterline.replenish_target("flint"), 6)
+        self.assertEqual(waterline.replenish_target("twigs"), 30)
+        self.assertEqual(waterline.replenish_target("flint"), 20)
         self.assertEqual(waterline.replenish_target("log"), 12)
         self.assertEqual(waterline.DEFAULT_WATERLINES["flint"]["safe"], 40)
+        self.assertEqual(waterline.DEFAULT_WATERLINES["twigs"]["safe"], 40)
+        self.assertEqual(waterline.DEFAULT_WATERLINES["cutgrass"]["safe"], 40)
         self.assertIn("燧<3", cortex.SYSTEM_PROMPT)
         self.assertNotIn("燧<8", cortex.SYSTEM_PROMPT)
 
@@ -1484,25 +1487,28 @@ class CerebellumTests(unittest.TestCase):
         walked_f = [(round(p[0], 1), round(p[1], 1)) for p in move_f.calls]
         self.assertNotIn((19.0, 0.0), walked_f)
 
-    def test_replenish_met_at_flint_target_not_twenty(self):
-        short = {"inventory": {"flint": 5, "cutgrass": 16, "twigs": 16}}
-        met = {"inventory": {"flint": 6, "cutgrass": 16, "twigs": 16}}
+    def test_replenish_met_at_flint_target_twenty_and_twigs_thirty(self):
+        short = {"inventory": {"flint": 19, "cutgrass": 16, "twigs": 29}}
+        met = {"inventory": {"flint": 20, "cutgrass": 16, "twigs": 30}}
         cb, _hip = _cb(_World(_sandbox()), {})
         self.assertFalse(cb._replenish_met(short, ["flint"]))
         self.assertTrue(cb._replenish_met(met, ["flint"]))
+        self.assertFalse(cb._replenish_met({"inventory": {"flint": 6}}, ["flint"]))
+        self.assertFalse(cb._replenish_met({"inventory": {"twigs": 29}}, ["twigs"]))
+        self.assertTrue(cb._replenish_met({"inventory": {"twigs": 30}}, ["twigs"]))
         self.assertFalse(cb._replenish_met({"inventory": {"cutgrass": 15}}, None))
         self.assertTrue(cb._replenish_met(
-            {"inventory": {"cutgrass": 16, "twigs": 16, "flint": 6}}, None,
+            {"inventory": {"cutgrass": 16, "twigs": 30, "flint": 20}}, None,
         ))
         world = _World(_sandbox(
-            inventory={"cutgrass": 20, "twigs": 20, "flint": 6, "axe": 1, "log": 0},
+            inventory={"cutgrass": 20, "twigs": 30, "flint": 20, "axe": 1, "log": 0},
             nearby=[],
             choppable_trees=[],
         ))
         cb_done, _hip_done = _cb(world, {}, now=1000.0)
         got = cb_done.explore_and_replenish(mode="replenish", focus=["flint"], max_steps=4)
         self.assertEqual(got.stop_reason, "DONE")
-        self.assertEqual(waterline.carried_count(world.snap, "flint"), 6)
+        self.assertEqual(waterline.carried_count(world.snap, "flint"), 20)
 
     def test_home_pitstop_deposit_junk_rest_and_wrong_scene(self):
         home = _World(_home(
@@ -3254,7 +3260,7 @@ class PlanAFastHostileReflexTests(unittest.TestCase):
         self.shield = reflex_shield.ReflexShield()
 
     def test_fast_hostiles_flee_at_twelve_units(self):
-        self.assertEqual(reflex_shield.FLEE_DIST, 4.5)
+        self.assertEqual(reflex_shield.FLEE_DIST, 8.0)
         self.assertEqual(reflex_shield.FAST_HOSTILE_FLEE_DIST, 12.0)
         self.assertEqual(reflex_shield.ACUTE_HP_DROP, 10)
         for prefab in ("hound", "firehound", "crawlinghorror"):
@@ -3478,7 +3484,8 @@ class PlanALiveSyncTests(unittest.TestCase):
         cb.sensory = world
         got = cb.goto_landmark({"x": 60.0, "z": 0.0}, sweep=False, max_steps=1)
         self.assertEqual(got.stop_reason, "REFLEX")
-        self.assertEqual(len(swipes), 1)
+        # 第 1 次 swipe 是被 R0 打断的那一步；之后是选项 A 的先反向拉距离脱战步。
+        self.assertGreaterEqual(len(swipes), 1)
         self.assertEqual(world.polls, 1)
         self.assertEqual(world.snap["nearby"][0]["prefab"], "hound")
         self.assertEqual(len(escape.calls), 1)
@@ -3709,6 +3716,1497 @@ class PlanAEventFlowTests(unittest.TestCase):
         self.assertEqual(len(compact), 6)
         self.assertEqual(compact[-1]["reason"], "hound@7")
         self.assertEqual(compact[0]["reason"], "hound@2")
+
+
+class TorchSheathNightRoamTests(unittest.TestCase):
+    """白天/黄昏造完火把立刻收回去 + 35% 续火 + 黑夜持火把开雾捡料。
+
+    三条线别混：续火红线 `_TORCH_RELIGHT=35`、夜探出门硬底线
+    `_NIGHT_ROAM_MIN_TORCH=55`、走完一步顺手的捡料线
+    `_NIGHT_SWEEP_MIN_TORCH=50`。夜探固件故意用 dur=80，落在两条夜探线之上。
+    """
+
+    def _equip_probe(self):
+        class _Equip(object):
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, prefab, snap=None, **kwargs):
+                self.calls.append(prefab)
+                if isinstance(snap, dict):
+                    snap["equipped"] = {"prefab": prefab, "dur": 100}
+                return _res(reason="换上 %s" % prefab)
+
+        return _Equip()
+
+    def _craft_torch_auto_equip(self):
+        def craft(snap=None, **kwargs):
+            inv = snap.setdefault("inventory", {})
+            inv["torch"] = int(inv.get("torch") or 0) + 1
+            snap.setdefault("inventory_items", []).append(
+                {"prefab": "torch", "dur": 100, "slot": 0},
+            )
+            # 手游制造完会自动把火把举到手上。
+            snap["equipped"] = {"prefab": "torch", "dur": 100}
+            return _res(reason="造火把", delta={"torch": 1})
+
+        return craft
+
+    def test_craft_gear_sheaths_auto_equipped_torch_by_day_and_dusk(self):
+        for phase, deg in (("day", 200.0), ("dusk", 60.0)):
+            world = _World(_sandbox(
+                inventory={
+                    "cutgrass": 8, "twigs": 8, "flint": 4, "log": 0, "torch": 0,
+                    "axe": 1, "goldenaxe": 1,
+                },
+                equipped={"prefab": "axe", "dur": 40},
+            ), phase=phase)
+            world.clock["deg_to_night"] = deg
+            equip = self._equip_probe()
+            cb, _hip = _cb(world, {
+                "craft_torch": _FnSkill(self._craft_torch_auto_equip(), "craft_torch"),
+                "equip": equip,
+            })
+            got = cb.craft_gear(["torch"])
+            self.assertTrue(got.ok, (phase, got.summary))
+            # 优先进阶斧，其次普通斧。
+            self.assertEqual(equip.calls, ["goldenaxe"], phase)
+            self.assertEqual(world.snap["equipped"]["prefab"], "goldenaxe", phase)
+            self.assertEqual(waterline.carried_count(world.snap, "torch"), 1, phase)
+
+        # 已经是 night 就绝不收：白烧耐久也比熄火挨查理强。
+        night_world = _World(_sandbox(
+            inventory={
+                "cutgrass": 8, "twigs": 8, "flint": 4, "log": 0, "torch": 0,
+                "axe": 1, "goldenaxe": 1,
+            },
+            equipped={"prefab": "axe", "dur": 40},
+        ), phase="night")
+        night_equip = self._equip_probe()
+        cb_night, _hip = _cb(night_world, {
+            "craft_torch": _FnSkill(self._craft_torch_auto_equip(), "craft_torch"),
+            "equip": night_equip,
+        })
+        # 只验收火把护栏，不在这里测守夜反射。
+        cb_night.reflex_shield = None
+        got_night = cb_night.craft_gear(["torch"])
+        self.assertTrue(got_night.ok, got_night.summary)
+        self.assertEqual(night_equip.calls, [])
+        self.assertEqual(night_world.snap["equipped"]["prefab"], "torch")
+
+        # 相位护栏本身：night / imminent_night 直接拒收，连 observe 都不该发。
+        guard = self._equip_probe()
+        cb_guard, _hip = _cb(_World(_sandbox()), {"equip": guard})
+        for phase in ("night", "imminent_night"):
+            obs = {
+                "scene_kind": "sandbox",
+                "clock": {"dial": True, "phase": phase, "deg_to_night": 0.0},
+                "equipped": {"prefab": "torch", "dur": 90},
+                "inventory": {"axe": 1, "torch": 1},
+            }
+            self.assertFalse(cb_guard._sheath_torch(obs, force_refresh=True), phase)
+        self.assertEqual(guard.calls, [])
+
+    def test_dusk_prep_torch_sheaths_torch_and_keeps_chopping(self):
+        def chop(snap=None, **kwargs):
+            trees = snap.get("choppable_trees") or []
+            if trees:
+                trees.pop(0)
+            inv = snap.setdefault("inventory", {})
+            inv["log"] = int(inv.get("log") or 0) + 1
+            return _res(reason="砍倒", delta={"log": 1})
+
+        world = _World(_sandbox(
+            choppable_trees=[_tree(1, 2, 0), _tree(2, 3, 0)],
+            inventory={
+                "cutgrass": 6, "twigs": 6, "flint": 4, "log": 0, "torch": 0,
+                "axe": 1, "goldenaxe": 1,
+            },
+            equipped={"prefab": "axe", "dur": 40},
+        ), phase="dusk")
+        world.clock["deg_to_night"] = 25.0
+        equip = self._equip_probe()
+        night = _FnSkill(name="night_hold")
+        wood = _FnSkill(chop, "woodcut")
+        cb, hip = _cb(world, {
+            "craft_torch": _FnSkill(self._craft_torch_auto_equip(), "craft_torch"),
+            "equip": equip, "woodcut": wood, "night_hold": night,
+        })
+        got = cb.harvest_forest(target_logs=20, max_trees=5)
+        self.assertNotEqual(got.stop_reason, "REFLEX", got.summary)
+        # 造完立刻切回斧头，继续砍下一棵；火把存包里等天黑。
+        self.assertEqual(equip.calls, ["goldenaxe"])
+        self.assertEqual(len(wood.calls), 2)
+        self.assertEqual(night.calls, [])
+        self.assertGreaterEqual(hip.stats.get("reflex_interrupts", 0), 1)
+        self.assertEqual(waterline.carried_count(world.snap, "torch"), 1)
+
+    def test_dawn_sheath_refreshes_equipped_when_fast_has_no_prefab(self):
+        class _DawnSens(object):
+            def __init__(self):
+                self.observes = 0
+
+            def read_fast(self):
+                # 真机 read_fast 的 equipped 恒为 None。
+                return {"scene_kind": "sandbox", "hp": 140, "equipped": None}
+
+            def observe(self, force=False, **kwargs):
+                self.observes += 1
+                return {
+                    "scene_kind": "sandbox", "hp": 140,
+                    "equipped": {"prefab": "torch", "dur": 100},
+                    "inventory": {"goldenaxe": 1, "axe": 1, "torch": 1},
+                }
+
+            def check_clock_only(self):
+                return {"dial": True, "phase": "day", "deg_to_night": 180.0}
+
+        sens = _DawnSens()
+        equip = self._equip_probe()
+        cb, _hip = _cb(_World(_sandbox()), {"equip": equip})
+        cb.sensory = sens
+        obs = {"scene_kind": "sandbox", "hp": 140, "inventory": {"goldenaxe": 1, "axe": 1}}
+        # 旧路径：read_fast 没 equipped、旧 obs 也没同步，会漏收。
+        self.assertFalse(cb._sheath_torch(obs, force_refresh=False))
+        self.assertEqual(equip.calls, [])
+        self.assertEqual(sens.observes, 0)
+        # 天亮收火把必须主动 observe(force=True) 拿到真实 equipped。
+        cb._sheath_torch_at_dawn(obs)
+        self.assertEqual(sens.observes, 1)
+        self.assertEqual(equip.calls, ["goldenaxe"])
+        self.assertEqual(obs["equipped"]["prefab"], "goldenaxe")
+
+    def test_torch_relight_threshold_is_35(self):
+        self.assertEqual(muscle_memory._TORCH_RELIGHT, 35)
+        self.assertEqual(SP.TORCH_LOW, 35)
+        # 34% 已经低于红线，36% 还算健康（旧 25% 会拖到更晚才动）。
+        self.assertTrue(muscle_memory._torch_fading(
+            {"equipped": {"prefab": "torch", "dur": 34}}))
+        self.assertFalse(muscle_memory._torch_fading(
+            {"equipped": {"prefab": "torch", "dur": 36}}))
+
+        crafted = []
+        equip = self._equip_probe()
+        night = SP.NightHoldSkill(
+            craft_fn=lambda name, snap=None: crafted.append(name) or {"ok": True},
+            equip_skill=equip, hold_s=0,
+        )
+        result = night.execute({
+            "equipped": {"prefab": "torch", "dur": 34},
+            "inventory": {"torch": 1, "cutgrass": 4, "twigs": 4},
+            "inventory_items": [{"prefab": "torch", "dur": 34, "slot": 0}],
+        })
+        self.assertTrue(result.ok, result)
+        self.assertEqual(crafted, ["torch"])
+        self.assertEqual(equip.calls, ["torch"])
+        self.assertEqual(result.delta.get("torch"), 1)
+
+        # 36% 不续不换，别在 35% 红线之上白造。
+        crafted_high = []
+        equip_high = self._equip_probe()
+        night_high = SP.NightHoldSkill(
+            craft_fn=lambda name, snap=None: crafted_high.append(name) or {"ok": True},
+            equip_skill=equip_high, hold_s=0,
+        )
+        high = night_high.execute({
+            "equipped": {"prefab": "torch", "dur": 36},
+            "inventory": {"torch": 1, "cutgrass": 4, "twigs": 4},
+            "inventory_items": [{"prefab": "torch", "dur": 36, "slot": 0}],
+        })
+        self.assertTrue(high.ok, high)
+        self.assertEqual(crafted_high, [])
+        self.assertEqual(equip_high.calls, [])
+
+    def test_night_roam_opens_fog_records_forest_and_sweeps(self):
+        snap = _sandbox(
+            hp=140, hunger=150, sanity=140, time_phase="night",
+            position=[0.0, 0.0, 0.0],
+            # dur=80 在 55% 出门线与 50% 捡料线之上，夜探才会放行。
+            equipped={"prefab": "torch", "dur": 80},
+            inventory={
+                "cutgrass": 12, "twigs": 12, "flint": 4, "axe": 1, "torch": 1, "log": 0,
+            },
+            choppable_trees=[_tree(1, 6, 0), _tree(2, 7, 1)],
+            nearby=[
+                _unit(21, "grass", 2, 0, 2.0),
+                _unit(22, "sapling", 3, 0, 2.2),
+                _unit(23, "flint", 4, 0, 2.4),
+            ],
+            bag_free_slots=8,
+        )
+        world = _World(snap, phase="night")
+        move = _Move(world)
+        night = _FnSkill(name="night_hold")
+        wood = _FnSkill(name="woodcut")
+        cb, hip = _cb(world, {"night_hold": night, "woodcut": wood}, move=move, now=3000.0)
+        cb.max_night_polls = 1
+        cb._night_hold(snap)
+        # 持火把推进了前沿。
+        self.assertTrue(move.calls)
+        self.assertNotEqual(snap["position"], [0.0, 0.0, 0.0])
+        # 树林登记进海马体与探图网格。
+        self.assertTrue(hip.forests)
+        self.assertGreaterEqual(int(hip.forests[0].get("trees") or 0), 2)
+        # 每次夜探最多顺手捡 1 件：草先捡，树枝被 max_picks=1 截在门外。
+        swept = (hip.stats.get("swept") or {})
+        self.assertEqual(swept.get("cutgrass"), 1)
+        self.assertEqual(swept.get("twigs"), 0)
+        self.assertEqual(waterline.carried_count(snap, "cutgrass"), 13)
+        self.assertEqual(waterline.carried_count(snap, "twigs"), 12)
+        self.assertIn("flint", waterline.sweep_targets(snap))
+        # 黑夜绝不砍树，也没有 R1 night_hold 递归。
+        self.assertEqual(wood.calls, [])
+        self.assertEqual(len(night.calls), 1)
+        self.assertEqual(hip.stats.get("reflex_interrupts", 0), 0)
+
+    def test_night_roam_aborts_on_hound_and_escapes(self):
+        import move_skill as MS
+
+        class _HoundNight(object):
+            def __init__(self):
+                self.snap = _sandbox(
+                    hp=140, hunger=150, sanity=140, time_phase="night",
+                    position=[0.0, 0.0, 0.0],
+                    equipped={"prefab": "torch", "dur": 80},
+                    inventory={
+                        "cutgrass": 12, "twigs": 12, "flint": 4,
+                        "axe": 1, "torch": 1, "log": 0,
+                    },
+                    nearby=[], hostiles=[], choppable_trees=[],
+                    bag_free_slots=8,
+                )
+                self.polls = 0
+
+            def read_fast(self):
+                return {
+                    "scene_kind": "sandbox", "hp": 140,
+                    "equipped": None, "in_world": True,
+                    "position": [0.0, 0.0, 0.0],
+                }
+
+            def read_nearby(self):
+                self.polls += 1
+                return [{
+                    "prefab": "hound", "cls": "UnitCreature",
+                    "dist": 10.0, "x": 11.0, "z": 0.0,
+                }]
+
+            def observe(self, force=False, **kwargs):
+                self.snap["clock"] = {"dial": True, "phase": "night", "deg_to_night": 0.0}
+                self.snap["time_phase"] = "night"
+                return self.snap
+
+            def check_clock_only(self):
+                return {"dial": True, "phase": "night", "deg_to_night": 0.0}
+
+            def invalidate(self):
+                pass
+
+        world = _HoundNight()
+        swipes = []
+        move = MS.MoveSkill(_Joy(), swipe_fn=lambda *a: swipes.append(a))
+        escape = _FnSkill(name="escape_home")
+        night = _FnSkill(name="night_hold")
+        cb, hip = _cb(
+            world, {"night_hold": night, "escape_home": escape},
+            move=move, now=3000.0,
+        )
+        cb.sensory = world
+        cb.max_night_polls = 3
+        cb._night_hold(world.snap)
+        # 走中猎犬进入 12 格 → R0 立刻中断摇杆，先反向拉距离再回家。
+        self.assertEqual(world.polls, 1)
+        self.assertGreaterEqual(len(swipes), 1)
+        self.assertEqual(len(escape.calls), 1)
+        self.assertGreaterEqual(hip.stats["escapes"], 1)
+        events = cb.drain_live_events()
+        self.assertEqual([row.get("type") for row in events], ["hostile_near"])
+        # 中断走的是 R0，不递归回守夜。
+        self.assertEqual(len(night.calls), 1)
+
+    def test_night_sweep_ignores_r1_night_hold_and_still_picks(self):
+        snap = _sandbox(
+            hp=140, hunger=150, sanity=140, time_phase="night",
+            position=[0.0, 0.0, 0.0],
+            equipped={"prefab": "torch", "dur": 80},
+            inventory={
+                "cutgrass": 5, "twigs": 5, "flint": 5, "axe": 1, "torch": 1, "log": 0,
+            },
+            nearby=[_unit(31, "grass", 1, 0, 1.0)],
+            bag_free_slots=6,
+        )
+        world = _World(snap, phase="night")
+        night = _FnSkill(name="night_hold")
+        cb, hip = _cb(world, {"night_hold": night}, move=_Move(world), now=6000.0)
+        got = cb.sweep_nearby(snap, radius=8.0, max_picks=1, allow_night=True)
+        # 夜里的 R1 night_hold 被忽略：捡得到，且不会递归回守夜。
+        self.assertEqual(got["picks"], 1)
+        self.assertIsNone(got["reflex"])
+        self.assertEqual(night.calls, [])
+        self.assertEqual(waterline.carried_count(snap, "cutgrass"), 6)
+        self.assertEqual((hip.stats.get("swept") or {}).get("cutgrass"), 1)
+
+    def test_night_roam_relights_at_34_and_escapes_without_material(self):
+        def _fade_world(mats):
+            class _Fade(object):
+                def __init__(self):
+                    self.snap = _sandbox(
+                        hp=140, hunger=150, sanity=140, time_phase="night",
+                        position=[0.0, 0.0, 0.0],
+                        equipped={"prefab": "torch", "dur": 80},
+                        inventory={
+                            "cutgrass": 4 if mats else 0,
+                            "twigs": 4 if mats else 0,
+                            "flint": 4, "axe": 1, "torch": 1, "log": 0,
+                        },
+                        nearby=[], choppable_trees=[], bag_free_slots=8,
+                    )
+
+                def read_fast(self):
+                    return {
+                        "scene_kind": "sandbox", "hp": 140,
+                        "equipped": None, "in_world": True,
+                        "position": [0.0, 0.0, 0.0],
+                    }
+
+                def observe(self, force=False, **kwargs):
+                    self.snap["clock"] = {
+                        "dial": True, "phase": "night", "deg_to_night": 0.0,
+                    }
+                    self.snap["time_phase"] = "night"
+                    return self.snap
+
+                def check_clock_only(self):
+                    return {"dial": True, "phase": "night", "deg_to_night": 0.0}
+
+                def invalidate(self):
+                    pass
+
+            return _Fade()
+
+        class _FadeMove(object):
+            """走一段火焰烧到 34%，模拟夜探途中掉耐久。"""
+
+            def __init__(self, world):
+                self.world = world
+                self.calls = []
+
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                z = target[2] if len(target) > 2 else target[1]
+                self.calls.append([float(target[0]), float(z)])
+                self.world.snap["position"] = [float(target[0]), 0.0, float(z)]
+                self.world.snap["equipped"] = {"prefab": "torch", "dur": 34}
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        def night_craft(snap=None, **kwargs):
+            snap["equipped"] = {"prefab": "torch", "dur": 100}
+            return _res(reason="续上火把", delta={"torch": 1})
+
+        # 有料：立刻续把，继续守夜不回家。
+        rich = _fade_world(mats=True)
+        rich_move = _FadeMove(rich)
+        rich_night = _FnSkill(night_craft, "night_hold")
+        rich_escape = _FnSkill(name="escape_home")
+        cb, _hip = _cb(
+            rich, {"night_hold": rich_night, "escape_home": rich_escape},
+            move=rich_move, now=4000.0,
+        )
+        cb.sensory = rich
+        cb.max_night_polls = 1
+        cb._night_hold(rich.snap)
+        self.assertTrue(rich_move.calls)
+        self.assertEqual(len(rich_night.calls), 2)
+        self.assertEqual(rich_escape.calls, [])
+        self.assertEqual(rich.snap["equipped"]["dur"], 100)
+
+        # 无料：不硬撑，直接回家。
+        dry = _fade_world(mats=False)
+        dry_move = _FadeMove(dry)
+        dry_night = _FnSkill(name="night_hold")
+
+        def dry_night_fn(snap=None, **kwargs):
+            # 入口那次举火把成功；夜探掉到 34% 再续就没料了。
+            if len(dry_night.calls) <= 1:
+                return _res(reason="举火把")
+            return _res(ok=False, code="NO_TORCH_MATERIAL", reason="没料续不上")
+
+        dry_night.fn = dry_night_fn
+        dry_escape = _FnSkill(name="escape_home")
+        cb_dry, hip_dry = _cb(
+            dry, {"night_hold": dry_night, "escape_home": dry_escape},
+            move=dry_move, now=4000.0,
+        )
+        cb_dry.sensory = dry
+        cb_dry.max_night_polls = 1
+        cb_dry._night_hold(dry.snap)
+        self.assertTrue(dry_move.calls)
+        self.assertEqual(len(dry_night.calls), 2)
+        self.assertEqual(len(dry_escape.calls), 1)
+        self.assertGreaterEqual(hip_dry.stats["escapes"], 1)
+
+    def test_night_roam_refuses_when_torch_unconfirmed_or_hp_low(self):
+        def _stay_world(**over):
+            snap = _sandbox(
+                hp=140, hunger=150, sanity=140, time_phase="night",
+                position=[0.0, 0.0, 0.0],
+                equipped={"prefab": "axe", "dur": 40},
+                inventory={
+                    "cutgrass": 12, "twigs": 12, "flint": 4,
+                    "axe": 1, "torch": 1, "log": 0,
+                },
+                nearby=[], choppable_trees=[], bag_free_slots=8,
+            )
+            snap.update(over)
+            return snap
+
+        cases = (
+            # 没确认手里真举着火把，绝不摸黑乱走。
+            ("axe", _stay_world()),
+            # 残血：原地保命。
+            ("low_hp", _stay_world(
+                hp=70, equipped={"prefab": "torch", "dur": 80})),
+            # 火把见底且没料续：不出门。
+            ("dry_torch", _stay_world(
+                equipped={"prefab": "torch", "dur": 34},
+                inventory={
+                    "cutgrass": 0, "twigs": 0, "flint": 4,
+                    "axe": 1, "torch": 1, "log": 0,
+                },
+            )),
+        )
+        for label, snap in cases:
+            world = _World(snap, phase="night")
+            move = _Move(world)
+            night = _FnSkill(name="night_hold")
+            escape = _FnSkill(name="escape_home")
+            cb, _hip = _cb(
+                world, {"night_hold": night, "escape_home": escape},
+                move=move, now=5000.0,
+            )
+            cb.max_night_polls = 2
+            cb._night_hold(snap)
+            self.assertFalse(cb._can_night_roam(snap), label)
+            self.assertEqual(move.calls, [], label)
+            self.assertEqual(escape.calls, [], label)
+            self.assertEqual(len(night.calls), 1, label)
+
+
+class WoodcutRealMachineDurTests(unittest.TestCase):
+    """第 9b 轮实机根因：read_fast 不带 equipped/inventory，耐久只能靠全量读判。
+
+    5 刀后不能把「读不到耐久」当成「耐久没掉」，否则所有 10~15 刀的大树都会在
+    第 5 刀被误判 NO_DURABILITY_DROP 拉黑 60 秒，木头永远是 0。
+    """
+
+    def _rig(self, dur_seq, fell_after_swings, equip_skill=None):
+        """dur_seq: 每次 read_full 读到的斧头耐久；fell_after_swings: 几刀砍倒。"""
+        state = {"swings": 0, "chops": 0, "log": 0, "reads": 0}
+
+        def tap(x, y=None):
+            if (x, y) == (1904, 660):
+                state["swings"] += 1
+                state["chops"] += 1
+            elif (x, y) == (1980, 845):
+                state["log"] += 1
+
+        def read_fast():
+            # 真机快门快照：没有 equipped，没有 axe_dur，也没有 nearby。
+            return {
+                "scene_kind": "sandbox", "in_world": True, "hp": 140,
+                "position": [1.0, 0.0, 1.0], "equipped": None,
+            }
+
+        def read_full():
+            idx = min(state["reads"], len(dur_seq) - 1)
+            state["reads"] += 1
+            standing = state["swings"] < fell_after_swings
+            trees = []
+            nearby = []
+            if standing:
+                trees = [{
+                    "unit_id": 5, "prefab": "evergreen", "actions": [5],
+                    "dist": 1.2, "x": 1.5, "z": 1.5,
+                }]
+            else:
+                nearby = [
+                    {"unit_id": 5, "prefab": "evergreen_stump", "actions": [11],
+                     "x": 1.5, "z": 1.5, "dist": 0.6},
+                    {"prefab": "log", "x": 1.6, "z": 1.6, "dist": 0.6},
+                ]
+            return {
+                "scene_kind": "sandbox", "position": [1.0, 0.0, 1.0],
+                "equipped": {"prefab": "axe", "dur": dur_seq[idx]},
+                "inventory": {"axe": 1, "log": state["log"]},
+                "choppable_trees": trees, "nearby": nearby,
+            }
+
+        skill = SP.WoodcutSkill(
+            tap_fn=tap, read_fast_fn=read_fast, read_full_fn=read_full,
+            equip_skill=equip_skill, swing_sleep=0,
+            btn_fn=lambda name: (1904, 660) if name == "chop" else (1980, 845),
+        )
+        return skill, state
+
+    def _snap(self, equipped="axe", axe_dur=100):
+        return {
+            "equipped": equipped,
+            "axe_dur": axe_dur,
+            "position": [1.0, 0.0, 1.0],
+            "inventory": {"axe": 1, "log": 0},
+            "choppable_trees": [{
+                "unit_id": 5, "prefab": "evergreen", "actions": [5],
+                "dist": 1.2, "x": 1.5, "z": 1.5,
+            }],
+        }
+
+    def test_big_tree_keeps_chopping_when_full_snapshot_shows_dur_drop(self):
+        skill, state = self._rig([95, 90], fell_after_swings=10)
+        result = skill.execute(self._snap())
+        # 第 1 批 5 刀后全量读看到 100 -> 95，继续砍第 2 批直到树倒捡木。
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        self.assertEqual(result.delta["log"], 1)
+        self.assertEqual(result.delta["swings"], 10)
+        self.assertEqual(result.delta["axe_dur"], -10)
+        self.assertNotIn(5, skill.blacklist)
+        self.assertEqual(state["chops"], 10)
+        self.assertEqual(state["log"], 1)
+
+    def test_full_snapshot_without_dur_drop_still_blacklists(self):
+        skill, state = self._rig([100, 100], fell_after_swings=999)
+        result = skill.execute(self._snap())
+        # 一刀没砍中：全量读也是 100 == 100 且树还在，照旧报没掉耐久。
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "NO_DURABILITY_DROP")
+        self.assertTrue(result.retryable)
+        self.assertIn(5, skill.blacklist)
+        self.assertEqual(state["chops"], 5)
+        self.assertEqual(state["log"], 0)
+        again = skill.execute(self._snap())
+        self.assertEqual(again.code, "NO_TARGET")
+
+    def test_equip_axe_refreshes_dur_start_from_full_snapshot(self):
+        equips = []
+
+        class _Equip(object):
+            def execute(self, prefab, snap=None, **kwargs):
+                equips.append(prefab)
+                # 造完铲子会自动装备铲子，切回来这根是耐 90 的，包里另一把只剩 12。
+                snap["equipped"] = {"prefab": prefab, "dur": 90}
+                return _res(reason="换上 %s" % prefab)
+
+        skill, _state = self._rig([90, 85, 85], fell_after_swings=5, equip_skill=_Equip())
+        result = skill.execute(
+            self._snap(equipped={"prefab": "shovel", "dur": 40}, axe_dur=12),
+        )
+        self.assertTrue(result.ok, result)
+        self.assertEqual(equips, ["axe"])
+        # dur_start 取手里这根 90，不是包里那把残斧的 12。
+        self.assertEqual(result.delta["axe_dur"], -5)
+
+
+class _StepMove(object):
+    """记录每一步的 max_steps / arrive，并在走完后把火把烧掉一截。"""
+
+    def __init__(self, world, dur_after=None):
+        self.world = world
+        self.dur_after = dur_after
+        self.calls = []
+
+    def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+        z = target[2] if len(target) > 2 else target[1]
+        self.calls.append({
+            "target": [float(target[0]), float(z)],
+            "arrive": arrive_dist,
+            "max_steps": max_steps,
+        })
+        self.world.snap["position"] = [float(target[0]), 0.0, float(z)]
+        if self.dur_after is not None:
+            self.world.snap["equipped"] = {"prefab": "torch", "dur": self.dur_after}
+        return {"ok": True, "arrived": True, "dist": 0.5}
+
+
+class NightRoamTorchFloorTests(unittest.TestCase):
+    """第 9b 轮实机：半残火把不许出门夜探，夜探只走单段短步，捡料前复查火把。"""
+
+    def _roam_rig(self, dur_after):
+        snap = _sandbox(
+            hp=140, hunger=150, sanity=140, time_phase="night",
+            position=[0.0, 0.0, 0.0],
+            equipped={"prefab": "torch", "dur": 80},
+            inventory={
+                "cutgrass": 12, "twigs": 12, "flint": 4,
+                "axe": 1, "torch": 1, "log": 0,
+            },
+            nearby=[
+                _unit(41, "grass", 1, 0, 1.0),
+                _unit(42, "sapling", 1, 1, 1.2),
+            ],
+            bag_free_slots=8,
+        )
+        world = _World(snap, phase="night")
+        move = _StepMove(world, dur_after=dur_after)
+        night = _FnSkill(name="night_hold")
+        cb, hip = _cb(world, {"night_hold": night}, move=move, now=8000.0)
+        swept = []
+        real_sweep = cb.sweep_nearby
+
+        def spy_sweep(obs, radius=8.0, max_picks=4, allow_night=False):
+            swept.append({"max_picks": max_picks, "allow_night": allow_night})
+            return real_sweep(
+                obs, radius=radius, max_picks=max_picks, allow_night=allow_night,
+            )
+
+        cb.sweep_nearby = spy_sweep
+        return cb, snap, move, swept, hip
+
+    def test_can_night_roam_hard_floor_blocks_half_dead_torch(self):
+        # 有满组草枝（mats_ok=True）也不能拿 46% 半残火把往外走。
+        snap = _sandbox(
+            hp=140, time_phase="night",
+            equipped={"prefab": "torch", "dur": 46},
+            inventory={
+                "cutgrass": 40, "twigs": 15, "flint": 4,
+                "axe": 1, "torch": 1, "log": 0,
+            },
+        )
+        world = _World(snap, phase="night")
+        cb, _hip = _cb(
+            world, {"night_hold": _FnSkill(name="night_hold")},
+            move=_Move(world), now=7000.0,
+        )
+        self.assertFalse(cb._can_night_roam(snap))
+        # 阈值 55 是硬底线，正好 55 也不放行，56 才走。
+        self.assertEqual(muscle_memory._NIGHT_ROAM_MIN_TORCH, 55)
+        self.assertEqual(muscle_memory._NIGHT_SWEEP_MIN_TORCH, 50)
+        snap["equipped"] = {"prefab": "torch", "dur": 55}
+        self.assertFalse(cb._can_night_roam(snap))
+        snap["equipped"] = {"prefab": "torch", "dur": 56}
+        self.assertTrue(cb._can_night_roam(snap))
+
+    def test_night_roam_uses_single_short_step_and_one_pick(self):
+        cb, snap, move, swept, hip = self._roam_rig(dur_after=75)
+        skill = _FnSkill(name="night_hold")
+        self.assertFalse(cb._night_roam_step(snap, skill))
+        # 单段短步：1 次尝试 3 步，不再 3 方向连走 45 秒不查火把。
+        self.assertEqual(len(move.calls), 1)
+        self.assertEqual(move.calls[0]["max_steps"], 3)
+        self.assertEqual(move.calls[0]["arrive"], 2.5)
+        # 火把还有 75%：最多顺手捡 1 件，且走 allow_night 通道。
+        self.assertEqual(len(swept), 1)
+        self.assertEqual(swept[0]["max_picks"], 1)
+        self.assertTrue(swept[0]["allow_night"])
+        self.assertEqual((hip.stats.get("swept") or {}).get("cutgrass"), 1)
+        self.assertEqual((hip.stats.get("swept") or {}).get("twigs"), 0)
+
+    def test_night_roam_skips_sweep_when_torch_drops_below_50(self):
+        cb, snap, move, swept, hip = self._roam_rig(dur_after=48)
+        skill = _FnSkill(name="night_hold")
+        self.assertFalse(cb._night_roam_step(snap, skill))
+        self.assertEqual(len(move.calls), 1)
+        self.assertEqual(move.calls[0]["max_steps"], 3)
+        # 走完一步烧到 48%（≤ 50）：别再停下来捡，先保住火把。
+        self.assertEqual(swept, [])
+        self.assertFalse(any((hip.stats.get("swept") or {}).values()))
+
+
+class _WoodWalk(object):
+    """砍树选树走位记录器。不连 adb，也不改世界坐标。"""
+
+    def __init__(self):
+        self.calls = []
+
+    def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+        z = target[2] if len(target) > 2 else target[1]
+        self.calls.append((round(float(target[0]), 2), round(float(z), 2)))
+        return {"ok": True, "arrived": True, "dist": 0.4}
+
+
+class PlanBSpiderWoodcutTests(unittest.TestCase):
+    """第 9c 轮实机：手游 prefab 带 _build/_cocoon，站蜘蛛网上砍树被啃死。
+
+    1) domain_kb 只做精确匹配，spider_build 漏判成 hostiles: []；
+    2) WoodcutSkill 25 秒连砍从不看血，被啃到 20 才切脊髓；
+    3) 砍到上限树还在就 TIMEOUT，丢下满地原木。
+    """
+
+    def test_mobile_prefab_suffixes_and_nest_helpers(self):
+        for name in ("spider_build", "hound_build", "firehound_build",
+                     "icehound_build", "crawlinghorror_build", "terrorbeak_build",
+                     "spider", "spider_warrior", "hound", "tentacle", "merm",
+                     "tallbird", "killerbee", "treeguard_build", "leif_build"):
+            self.assertTrue(domain_kb.is_hostile(name), name)
+        # 静态巢穴/掉落物/中立单位/地上资源都不许当移动怪，否则路过就回家。
+        for name in ("spider_cocoon", "spiderden", "spiderden_1", "spidergland",
+                     "spidereggsack", "spiderhat", "houndstooth", "houndmound",
+                     "tentaclespike", "mermhouse", "tallbirdegg", "tallbirdnest",
+                     "robin_build", "flint", "butterfly", "rabbit", "flower", ""):
+            self.assertFalse(domain_kb.is_hostile(name), name)
+        # 海象牙、熊獾皮、猎犬哨这类躺在地上的战利品不是活怪。
+        for name in ("walrus_tusk", "walrushat", "bearger_fur", "beargervest",
+                     "houndwhistle", "tentacleswhip", "deerclops_eyeball",
+                     "krampus_sack", "dragonflychest", "mermhead",
+                     "spider_hat", "tentacle_spike", "hound_tooth",
+                     "spider_gland", "COCOON_BUILD_SPIDERDEN"):
+            self.assertFalse(domain_kb.is_hostile(name), name)
+        for name in ("spider_cocoon", "spiderden", "spiderden_1", "spiderden_2",
+                     "spiderden_3", "SPIDERDEN_BUILD", "spider_cocoon_build",
+                     "wasphive", "houndmound", "mermhouse", "tallbirdnest"):
+            self.assertTrue(domain_kb.is_hostile_nest(name), name)
+        self.assertFalse(domain_kb.is_hostile_nest("spider_build"))
+        self.assertFalse(domain_kb.is_hostile_nest("flint"))
+        self.assertEqual(domain_kb.engine_prefab("spider_build"), "spider")
+        self.assertEqual(domain_kb.engine_prefab("SPIDER_MONSTER"), "spider")
+
+    def test_reflex_flees_mobile_variants_but_not_static_nest(self):
+        shield = reflex_shield.ReflexShield()
+        spider = _healthy(hp=140, hostiles=[], nearby=[{
+            "prefab": "spider_build", "cls": "UnitCreature",
+            "dist": 2.5, "x": 2.5, "z": 0.0,
+        }])
+        act = shield.evaluate(spider)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+
+        # hound_build 是高速怪：10 格就要撤，4.5 格来不及。
+        hound = {
+            "prefab": "hound_build", "cls": "UnitCreature",
+            "dist": 10.0, "x": 10.0, "z": 0.0,
+        }
+        self.assertEqual(reflex_shield._flee_limit(hound), 12.0)
+        act = shield.evaluate(_healthy(hp=140, hostiles=[], nearby=[hound]))
+        self.assertIsNotNone(act)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+        for name in ("firehound_build", "icehound_build",
+                     "crawlinghorror_build", "terrorbeak_build"):
+            self.assertEqual(reflex_shield._flee_limit({
+                "prefab": name, "cls": "UnitCreature", "dist": 10.0,
+            }), 12.0, name)
+
+        # 静态蜘蛛巢不是移动怪：站在 3.5 格不动，不触发逃跑。
+        cocoon = _healthy(hp=140, hostiles=[], nearby=[{
+            "prefab": "spider_cocoon", "cls": "UnitCreature",
+            "dist": 3.5, "x": 3.5, "z": 0.0,
+        }])
+        self.assertIsNone(shield.evaluate(cocoon))
+
+    def _skill(self, snap, state, read_fast, read_full, walk=None, equip=None):
+        def tap(x, y=None):
+            if (x, y) == (1904, 660):
+                state["swings"] += 1
+            elif (x, y) == (1980, 845):
+                state["log"] += 1
+
+        def fast():
+            return read_fast(state)
+
+        def full():
+            return read_full(state)
+
+        return SP.WoodcutSkill(
+            tap_fn=tap, read_fast_fn=fast, read_full_fn=full,
+            move_skill=walk, equip_skill=equip, swing_sleep=0,
+            btn_fn=lambda name: (1904, 660) if name == "chop" else (1980, 845),
+        )
+
+    def test_woodcut_skips_trees_near_nest_and_monster(self):
+        near_cocoon = _tree(1, 2, 0)
+        near_spider = _tree(2, -2, 0)
+        safe = _tree(3, 30, 0)
+        snap = {
+            "scene_kind": "sandbox",
+            "hp": 140,
+            "position": [0.0, 0.0, 0.0],
+            "equipped": {"prefab": "axe", "dur": 100},
+            "inventory": {"axe": 1, "log": 0},
+            "nearby": [
+                _unit(50, "spider_cocoon", 3, 0, 3.0),
+                _unit(51, "spider_build", -4, 0, 4.0),
+            ],
+            "choppable_trees": [near_cocoon, near_spider, safe],
+        }
+        state = {"swings": 0, "log": 0}
+
+        def read_fast(st):
+            return {
+                "scene_kind": "sandbox", "hp": 140,
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "tree_present": st["swings"] < 5,
+            }
+
+        def read_full(st):
+            fallen = st["swings"] >= 5
+            return {
+                "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0],
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "inventory": {"axe": 1, "log": st["log"]},
+                "choppable_trees": [] if fallen else [safe],
+                "nearby": [{"prefab": "log", "x": 30.4, "z": 0.0, "dist": 0.4}] if fallen else [],
+            }
+
+        walk = _WoodWalk()
+        skill = self._skill(snap, state, read_fast, read_full, walk=walk)
+        result = skill.execute(dict(snap))
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        self.assertEqual(result.delta["swings"], 5)
+        # 只朝 30 格外的安全树走，绝不站到蜘蛛巢/蜘蛛身上砍。
+        self.assertEqual(walk.calls[0], (30.0, 0.0))
+        self.assertNotIn((2.0, 0.0), walk.calls)
+        self.assertNotIn((-2.0, 0.0), walk.calls)
+        self.assertEqual(state["log"], 1)
+
+        # 周围每棵树都在巢穴 8 格内：不漫游、不乱砍，直接 NO_TARGET。
+        near_only = {
+            "scene_kind": "sandbox",
+            "hp": 140,
+            "position": [0.0, 0.0, 0.0],
+            "equipped": {"prefab": "axe", "dur": 100},
+            "inventory": {"axe": 1, "log": 0},
+            "nearby": [_unit(50, "spider_cocoon", 1, 0, 1.0)],
+            "choppable_trees": [_tree(1, 2, 0), _tree(2, -2, 0)],
+        }
+        state2 = {"swings": 0, "log": 0}
+        walk2 = _WoodWalk()
+        skill2 = self._skill(near_only, state2, read_fast, read_full, walk=walk2)
+        blocked = skill2.execute(dict(near_only))
+        self.assertFalse(blocked.ok)
+        self.assertEqual(blocked.code, "NO_TARGET")
+        self.assertEqual(state2["swings"], 0)
+        self.assertEqual(walk2.calls, [])
+
+    def test_woodcut_aborts_batch_on_hp_drop_or_low_hp(self):
+        target = _tree(1, 3, 0)
+        snap = {
+            "scene_kind": "sandbox",
+            "hp": 140,
+            "position": [0.0, 0.0, 0.0],
+            "equipped": {"prefab": "axe", "dur": 100},
+            "inventory": {"axe": 1, "log": 0},
+            "choppable_trees": [target],
+        }
+
+        def rig(hp_after_first_batch):
+            state = {"swings": 0, "log": 0}
+
+            def read_fast(st):
+                # 真机快读就是一张快门：hp + 斧头耐久，没有 nearby。
+                hp = 140 if st["swings"] <= 0 else hp_after_first_batch
+                return {
+                    "scene_kind": "sandbox", "hp": hp,
+                    "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                    "tree_present": True,
+                }
+
+            def read_full(st):
+                return {
+                    "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0],
+                    "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                    "inventory": {"axe": 1, "log": st["log"]},
+                    "choppable_trees": [target], "nearby": [],
+                }
+
+            return state, read_fast, read_full
+
+        # 第 1 批 5 刀后 140 → 125（掉 15）：立刻中断，不砍第 2 批。
+        state, read_fast, read_full = rig(125)
+        skill = self._skill(snap, state, read_fast, read_full, walk=_WoodWalk())
+        result = skill.execute(dict(snap))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "UNDER_ATTACK")
+        self.assertFalse(result.retryable)
+        self.assertEqual(result.delta["swings"], 5)
+        self.assertEqual(state["swings"], 5)
+        self.assertEqual(result.delta["hp"], 125.0)
+        self.assertEqual(result.delta["hp_drop"], 15.0)
+        self.assertIn("hp=125", result.reason)
+
+        # 掉到 55（≤60）：同样是 UNDER_ATTACK。
+        state, read_fast, read_full = rig(55)
+        skill = self._skill(snap, state, read_fast, read_full, walk=_WoodWalk())
+        result = skill.execute(dict(snap))
+        self.assertEqual(result.code, "UNDER_ATTACK")
+        self.assertEqual(state["swings"], 5)
+        self.assertEqual(result.delta["hp_drop"], 85.0)
+
+        # 只掉 5 点、还在 60 以上：不能误报，继续砍到树倒。
+        state = {"swings": 0, "log": 0}
+
+        def read_fast_small(st):
+            hp = 140 if st["swings"] <= 0 else 135
+            return {
+                "scene_kind": "sandbox", "hp": hp,
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "tree_present": st["swings"] < 10,
+            }
+
+        def read_full_small(st):
+            fallen = st["swings"] >= 10
+            return {
+                "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0],
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "inventory": {"axe": 1, "log": st["log"]},
+                "choppable_trees": [] if fallen else [target],
+                "nearby": [{"prefab": "log", "x": 3.4, "z": 0.0, "dist": 0.4}] if fallen else [],
+            }
+
+        skill = self._skill(snap, state, read_fast_small, read_full_small, walk=_WoodWalk())
+        result = skill.execute(dict(snap))
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        self.assertEqual(result.delta["swings"], 10)
+
+    def test_harvest_forest_under_attack_escapes_home_without_second_tree(self):
+        trees = [_tree(1, 2, 0), _tree(2, 3, 0), _tree(3, 4, 0)]
+        # 刷新后的整份快照只报当前血 125，不会报「这一次掉了 15」。
+        world = _World(_sandbox(
+            hp=125,
+            choppable_trees=trees,
+            inventory={"axe": 1, "log": 0, "twigs": 10, "flint": 10, "cutgrass": 10},
+        ))
+        calls = []
+
+        def wood_fn(snap=None, **kwargs):
+            calls.append(1)
+            return _res(
+                False, "UNDER_ATTACK", "砍树途中掉血/低血(hp=125)，立刻中断保命",
+                delta={"swings": 5, "hp": 125, "hp_drop": 15},
+            )
+
+        wood = _FnSkill(wood_fn, "woodcut")
+        escape = _FnSkill(name="escape_home")
+        cb, hip = _cb(world, {"woodcut": wood, "escape_home": escape})
+        got = cb.harvest_forest(target_logs=40, max_trees=5)
+        # 只砍了 1 次：收到 UNDER_ATTACK 立刻交回脊髓，绝不再试砍第二棵树。
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(wood.calls), 1)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.stop_reason, "REFLEX")
+        self.assertIsNotNone(got.reflex)
+        self.assertEqual(got.reflex.rule_id, "R0")
+        self.assertEqual(got.reflex.action, "escape_home")
+        # 快照没有 hp_drop，靠 delta 的 -15 补上才触发「突发掉血」。
+        self.assertEqual(got.reflex.params.get("hp_drop"), 15)
+        self.assertEqual(len(escape.calls), 1)
+        self.assertGreaterEqual(hip.stats.get("reflex_interrupts", 0), 1)
+        self.assertIn("掉血", got.summary)
+        self.assertEqual(got.delta["trees"], 0)
+
+        # 刷新后已经 55 血：低血也当场撤，仍只砍一次。
+        low = _World(_sandbox(
+            hp=55,
+            choppable_trees=list(trees),
+            inventory={"axe": 1, "log": 0, "twigs": 10, "flint": 10, "cutgrass": 10},
+        ))
+        escape_low = _FnSkill(name="escape_home")
+        cb_low, _hip_low = _cb(
+            low, {"woodcut": _FnSkill(wood_fn, "woodcut"), "escape_home": escape_low},
+        )
+        got_low = cb_low.harvest_forest(target_logs=40, max_trees=5)
+        self.assertEqual(got_low.stop_reason, "REFLEX")
+        self.assertEqual(got_low.reflex.action, "escape_home")
+        self.assertEqual(len(escape_low.calls), 1)
+        self.assertIn("hp=55", got_low.reflex.reason)
+
+    def test_woodcut_max_batches_picks_ground_logs_then_timeout(self):
+        target = _tree(1, 3, 0)
+        snap = {
+            "scene_kind": "sandbox",
+            "hp": 140,
+            "position": [0.0, 0.0, 0.0],
+            "equipped": {"prefab": "axe", "dur": 100},
+            "inventory": {"axe": 1, "shovel": 1, "log": 0},
+            "choppable_trees": [target],
+        }
+        stump = {"prefab": "evergreen_stump", "actions": [11], "x": 3.0, "z": 0.0, "dist": 0.5}
+
+        class _Equip(object):
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, prefab, snap=None, **kwargs):
+                self.calls.append(prefab)
+                return _res(reason="换上 %s" % prefab)
+
+        def read_fast_of(st):
+            return {
+                "scene_kind": "sandbox", "hp": 140,
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "tree_present": True,
+            }
+
+        # 树一直不倒，但旁边已经倒了一棵：先把地上原木捡了再说。
+        state = {"swings": 0, "log": 0}
+
+        def read_full_with_logs(st):
+            return {
+                "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0],
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "inventory": {"axe": 1, "shovel": 1, "log": st["log"]},
+                "choppable_trees": [target],
+                "nearby": [stump, {"prefab": "log", "x": 3.4, "z": 0.0, "dist": 0.4}],
+            }
+
+        equip = _Equip()
+        walk = _WoodWalk()
+        skill = self._skill(snap, state, read_fast_of, read_full_with_logs,
+                            walk=walk, equip=equip)
+        result = skill.execute(dict(snap))
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        self.assertEqual(result.delta["swings"], 25)
+        self.assertEqual(result.delta["log"], 1)
+        # 没倒的目标树不挖根，跳过挖桩直接捡木。
+        self.assertNotIn("stumps_dug", result.delta)
+        self.assertEqual(equip.calls, [])
+        self.assertEqual(state["log"], 1)
+
+        # 地上一个 log 都没有：维持原来的 TIMEOUT 返回，不再是假 OK。
+        state2 = {"swings": 0, "log": 0}
+
+        def read_full_no_logs(st):
+            return {
+                "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0],
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "inventory": {"axe": 1, "shovel": 1, "log": st["log"]},
+                "choppable_trees": [target],
+                "nearby": [stump],
+            }
+
+        skill2 = self._skill(snap, state2, read_fast_of, read_full_no_logs,
+                             walk=_WoodWalk(), equip=_Equip())
+        timeout = skill2.execute(dict(snap))
+        self.assertFalse(timeout.ok)
+        self.assertEqual(timeout.code, "TIMEOUT")
+        self.assertTrue(timeout.retryable)
+        self.assertEqual(timeout.delta.get("swings"), 25)
+        self.assertNotIn("log", timeout.delta)
+        self.assertEqual(state2["log"], 0)
+
+    def test_waterline_flint_twenty_twigs_thirty_safe_forty(self):
+        self.assertEqual(waterline.replenish_target("flint"), 20)
+        self.assertEqual(waterline.replenish_target("twigs"), 30)
+        self.assertEqual(waterline.replenish_target("cutgrass"), 16)
+        self.assertEqual(waterline.DEFAULT_WATERLINES["flint"]["safe"], 40)
+        self.assertEqual(waterline.DEFAULT_WATERLINES["twigs"]["safe"], 40)
+        self.assertEqual(waterline.DEFAULT_WATERLINES["cutgrass"]["safe"], 40)
+        # 顺手捡仍按满组 40 停：到 30 枝、20 燧石还是 SWEEP，不是 FULL。
+        partial = {"inventory": {"flint": 20, "twigs": 30, "cutgrass": 40}}
+        wl = waterline.evaluate_waterlines(partial)
+        self.assertEqual(wl["flint"]["status"], "SWEEP")
+        self.assertEqual(wl["twigs"]["status"], "SWEEP")
+        self.assertEqual(wl["cutgrass"]["status"], "FULL")
+
+
+class ProactiveHostileAvoidanceTests(unittest.TestCase):
+    """三层主动避险：引擎级识别 / 10 格全局禁区 / 8 格预警先跑开再回家。
+
+    第 1 层不再给每种怪补一个名字：UnitCreature + action 6 就是会咬人的活怪，
+    UnitCampItem + action 6 就是会刷怪的巢穴。第 2 层所有走位统一绕开 10 格禁区。
+    第 3 层遇到贴脸先朝威胁合斥力反方向拉 15 格脱战，再走 escape_home。
+    """
+
+    def _known(self, prefab, dist, cls="UnitCreature", actions=(6, 12), x=None):
+        unit = {
+            "cls": cls, "prefab": prefab, "actions": list(actions),
+            "dist": dist, "x": float(dist if x is None else x), "z": 0.0,
+        }
+        return unit
+
+    def _snap_from(self, nearby, hp=140, position=None):
+        import perception
+        rows = [dict(u) for u in nearby]
+
+        class GS:
+            def read_states(self, allow_discover=False, units=False, inventory=False):
+                return {
+                    "health": hp, "hunger": 160, "sanity": 140,
+                    "position": list(position or [0.0, 0.0, 0.0]),
+                    "in_world": True, "scene_kind": "sandbox",
+                    "nearby": rows if units else None,
+                    "inventory": {} if inventory else None,
+                }
+
+        perc = perception.Perception(gs_mod=GS(), clock_fn=lambda: None)
+        return perc.read_full(force=True)
+
+    def test_engine_level_unknown_creature_is_hostile(self):
+        unit = self._known("new_season_monster_build", 7.5)
+        # 已知表里没有这个 prefab，纯靠引擎类名 + 攻击动作码认出来。
+        self.assertFalse(domain_kb.is_hostile("new_season_monster_build"))
+        self.assertTrue(domain_kb.is_hostile_unit(unit))
+        self.assertFalse(domain_kb.is_hostile_nest_unit(unit))
+
+        snap = self._snap_from([unit])
+        self.assertEqual(snap["scene_kind"], "sandbox")
+        self.assertEqual([u["prefab"] for u in snap["hostiles"]],
+                         ["new_season_monster_build"])
+        self.assertEqual(snap["hostile_nests"], [])
+
+        act = reflex_shield.ReflexShield().evaluate(snap)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+        self.assertTrue(act.params.get("flee"))
+        self.assertEqual(act.params.get("threat_pos"), [7.5, 0.0, 0.0])
+
+    def test_engine_level_unknown_nest_is_not_a_monster(self):
+        nest = self._known(
+            "unknown_den_build", 3.5, cls="UnitCampItem", actions=(6, 22),
+        )
+        self.assertTrue(domain_kb.is_hostile_nest_unit(nest))
+        self.assertFalse(domain_kb.is_hostile_unit(nest))
+
+        snap = self._snap_from([nest])
+        self.assertEqual(snap["hostiles"], [])
+        self.assertEqual([u["prefab"] for u in snap["hostile_nests"]],
+                         ["unknown_den_build"])
+        # 静态巢穴只影响走位，绝不触发逃回家。
+        self.assertIsNone(reflex_shield.ReflexShield().evaluate(snap))
+
+    def test_passive_creatures_and_friendly_camps_are_never_hostile(self):
+        # 带 action 6 也不行：兔子/蜜蜂/牛/猪人不主动咬人。
+        for prefab in ("rabbit_build", "beefalo_build", "bee_build", "pigman_build"):
+            unit = self._known(prefab, 2.0)
+            self.assertFalse(domain_kb.is_hostile_unit(unit), prefab)
+        # 乌鸦连攻击动作都没有，别按引擎类名误判。
+        crow = {"cls": "UnitCreature", "prefab": "crow_build", "actions": [],
+                "dist": 2.0, "x": 2.0, "z": 0.0}
+        self.assertFalse(domain_kb.is_hostile_unit(crow))
+
+        for prefab in ("pighouse", "home_stock", "campfire"):
+            unit = self._known(prefab, 4.0, cls="UnitCampItem", actions=(6,))
+            self.assertFalse(domain_kb.is_hostile_nest_unit(unit), prefab)
+        # 反过来，真巢穴仍要认出来。
+        self.assertTrue(domain_kb.is_hostile_nest_unit(
+            self._known("spider_cocoon", 4.0, cls="UnitCampItem", actions=(6,))))
+
+        snap = self._snap_from([
+            self._known("rabbit_build", 1.5),
+            self._known("bee_build", 2.5),
+            self._known("pighouse", 3.0, cls="UnitCampItem", actions=(6,)),
+        ])
+        self.assertEqual(snap["hostiles"], [])
+        self.assertEqual(snap["hostile_nests"], [])
+        summary = sensory.nearby_summary(snap)
+        self.assertEqual(summary["hostiles"]["count"], 0)
+        self.assertEqual(summary["nests"]["count"], 0)
+
+    def test_passive_prefab_variants_are_never_hostile(self):
+        # 实机真实快照：蝴蝶/知更鸟/兔子都带 action 6，但是被动生物，不逃回家。
+        for prefab, actions in (
+            ("butterfly_basic", (6, 45, 61, 125)),
+            ("robin_build", (61, 125, 6)),
+            ("rabbit_build", (61, 6, 259, 125)),
+        ):
+            unit = self._known(prefab, 2.0, actions=actions)
+            self.assertFalse(domain_kb.is_hostile_unit(unit), prefab)
+
+        # 下划线变体走被动名字前缀：rabbit_winter、beefalo_domesticated。
+        for prefab in ("rabbit_winter", "beefalo_domesticated"):
+            unit = self._known(prefab, 3.0, actions=(6,))
+            self.assertFalse(domain_kb.is_hostile_unit(unit), prefab)
+
+        # 反过来，killerbee 不以 bee_ 开头、pigguard 不以 pigman_ 开头，仍算敌怪。
+        for prefab in ("killerbee_basic", "pigguard_build"):
+            unit = self._known(prefab, 6.0, actions=(6, 12))
+            self.assertTrue(domain_kb.is_hostile_unit(unit), prefab)
+
+        # 快照层面也不该把这些变体收进 hostiles。
+        snap = self._snap_from([
+            self._known("butterfly_basic", 1.5, actions=(6, 45, 61, 125)),
+            self._known("robin_build", 2.5, actions=(61, 125, 6)),
+            self._known("rabbit_build", 3.0, actions=(61, 6, 259, 125)),
+        ])
+        self.assertEqual(snap["hostiles"], [])
+
+    def test_collect_danger_zones_radii_and_geometry(self):
+        snap = {
+            "nearby": [
+                self._known("spider_build", 12.0),
+                self._known("spider_cocoon", 20.0, cls="UnitCampItem", actions=(6,)),
+            ],
+            "hostiles": [self._known("hound_build", 30.0)],
+            "hostile_nests": [],
+        }
+        zones = SP.collect_danger_zones(snap)
+        radii = sorted((round(x), round(z), round(r)) for x, z, r in zones)
+        self.assertEqual(radii, [
+            (12, 0, 10.0), (20, 0, 10.0), (30, 0, 14.0),
+        ])
+        one = [(12.0, 0.0, 10.0)]
+        self.assertTrue(SP.point_in_danger((12.0, 9.9), one))
+        self.assertFalse(SP.point_in_danger((-40.0, 0.0), one))
+        # 起点已在圆内、终点更远：这是逃跑方向，不许判成撞危险。
+        self.assertFalse(SP.segment_hits_danger((12.0, 0.0), (40.0, 0.0), one))
+        # 从圆外横穿圆心：必须拦。
+        self.assertTrue(SP.segment_hits_danger((-10.0, 0.0), (40.0, 0.0), one))
+        # 多圆叠加时同样成立：贴着边绕开的短段不拦，横穿就拦。
+        self.assertTrue(SP.segment_hits_danger((-10.0, 0.0), (40.0, 0.0), zones))
+        self.assertFalse(SP.segment_hits_danger((-10.0, 40.0), (40.0, 40.0), zones))
+
+    def test_sweep_nearby_skips_loot_inside_nest_zone(self):
+        nest = self._known("spider_cocoon", 18.0, cls="UnitCampItem", actions=(6,))
+        near_log = _unit(1, "log", 14, 0, 14.0)
+        near_flint = _unit(2, "flint", 16, 0, 15.0)
+        safe_log = _unit(3, "log", 4, 0, 4.0)
+        safe_flint = _unit(4, "flint", -6, 0, 6.0)
+        snap = _sandbox(
+            position=[0.0, 0.0, 0.0],
+            nearby=[nest, near_log, near_flint, safe_log, safe_flint],
+        )
+        world = _World(snap)
+        move = _Move(world)
+        cb, _hip = _cb(world, {}, move=move, now=5000.0)
+        got = cb.sweep_nearby(snap, radius=20.0, max_picks=4)
+        self.assertEqual(got["picks"], 2)
+        self.assertGreaterEqual(got["swept"].get("log", 0), 1)
+        self.assertGreaterEqual(got["swept"].get("flint", 0), 1)
+        walked = {(round(p[0], 1), round(p[1], 1)) for p in move.calls}
+        # 巢穴 10 格内的圆木/燧石一律不捡，绝不为了捡木踩蜘蛛网。
+        self.assertNotIn((14.0, 0.0), walked)
+        self.assertNotIn((16.0, 0.0), walked)
+        self.assertIn((4.0, 0.0), walked)
+
+        # 会跑的蜘蛛同样画禁区：离它 4 格的圆木也不捡。
+        spider = self._known("spider_build", 30.0, x=30.0)
+        snap2 = _sandbox(
+            position=[0.0, 0.0, 0.0],
+            nearby=[spider, _unit(5, "log", 34, 0, 34.0), safe_log],
+        )
+        world2 = _World(snap2)
+        move2 = _Move(world2)
+        cb2, _hip2 = _cb(world2, {}, move=move2, now=5000.0)
+        got2 = cb2.sweep_nearby(snap2, radius=40.0, max_picks=4)
+        self.assertEqual(got2["picks"], 1)
+        walked2 = {(round(p[0], 1), round(p[1], 1)) for p in move2.calls}
+        self.assertNotIn((34.0, 0.0), walked2)
+        self.assertIn((4.0, 0.0), walked2)
+
+    def test_next_frontier_avoids_nest_zone_and_crossing(self):
+        nest = self._known("spider_cocoon", 10.0, cls="UnitCampItem", actions=(6,),
+                           x=10.0)
+        nest["z"] = 6.0
+        zones = SP.collect_danger_zones({"nearby": [nest]})
+        self.assertTrue(zones)
+        ex = SP.MapExplorer(cell_size=10.0)
+        dest = ex.next_frontier([0.0, 0.0, 0.0], danger_zones=zones, max_ring=2)
+        self.assertIsNotNone(dest)
+        self.assertFalse(SP.point_in_danger(dest, zones))
+        self.assertFalse(SP.segment_hits_danger((0.0, 0.0), dest, zones))
+        # 直线穿过禁区的格子 (20, 0) 不能被选。
+        self.assertNotEqual([round(v, 3) for v in dest], [20.0, 0.0, 0.0])
+        # 不传 danger_zones 时行为 100% 不变：最近格 (10, 0) 照旧。
+        legacy = SP.MapExplorer(cell_size=10.0)
+        self.assertEqual(legacy.next_frontier([0.0, 0.0, 0.0], max_ring=2),
+                         [10.0, 0.0, 0.0])
+
+    def test_step_frontier_walks_around_nest(self):
+        nest = self._known("spider_cocoon", 20.0, cls="UnitCampItem", actions=(6,),
+                           x=20.0)
+        snap = _sandbox(position=[0.0, 0.0, 0.0], nearby=[nest])
+        world = _World(snap)
+        move = _Move(world)
+        cb, _hip = _cb(world, {}, move=move, now=5000.0,
+                       explorer=SP.MapExplorer(cell_size=16.0))
+        self.assertTrue(cb._step_frontier(snap, max_attempts=1, max_steps=2))
+        self.assertTrue(move.calls)
+        self.assertNotEqual(move.calls[0], [16.0, 0.0])
+        zones = SP.collect_danger_zones(snap)
+        self.assertFalse(
+            SP.point_in_danger(move.calls[0], zones)
+            or SP.segment_hits_danger((0.0, 0.0), move.calls[0], zones)
+        )
+
+    def test_gather_nearest_skips_resources_in_nest_zone(self):
+        nest = self._known("spider_cocoon", 14.0, cls="UnitCampItem", actions=(6,),
+                           x=14.0)
+        near = _unit(1, "flint", 14, 0, 3.0)
+        safe = _unit(2, "flint", -7, 0, 7.0)
+        snap = _sandbox(position=[0.0, 0.0, 0.0], nearby=[nest, near, safe])
+        skill = SP.GatherSkill("gather_flint", "flint", now_fn=lambda: 5000.0)
+        self.assertEqual(skill._nearest(snap, 5000.0)["id"], 2)
+        # 没有敌怪/巢穴时仍选最近的那个，旧行为不变。
+        no_nest = _sandbox(position=[0.0, 0.0, 0.0], nearby=[near, safe])
+        self.assertEqual(skill._nearest(no_nest, 5000.0)["id"], 1)
+
+    def test_goto_landmark_detours_around_nest(self):
+        nest = self._known("spider_cocoon", 16.0, cls="UnitCampItem", actions=(6,),
+                           x=16.0)
+        snap = _sandbox(position=[0.0, 0.0, 0.0], nearby=[nest])
+        world = _World(snap)
+        move = _Move(world)
+        cb, _hip = _cb(world, {}, move=move, now=5000.0)
+        got = cb.goto_landmark({"x": 60.0, "z": 0.0}, sweep=False, max_steps=1)
+        self.assertEqual(got.steps, 1)
+        self.assertTrue(move.calls)
+        # 原直线落点 (16, 0) 正好是巢穴圆心，必须偏转出去。
+        self.assertNotEqual(move.calls[0], [16.0, 0.0])
+        zones = SP.collect_danger_zones(snap)
+        self.assertFalse(SP.point_in_danger(move.calls[0], zones))
+        self.assertFalse(SP.segment_hits_danger((0.0, 0.0), move.calls[0], zones))
+
+    def test_reflex_flee_line_raised_to_eight_units(self):
+        self.assertEqual(reflex_shield.FLEE_DIST, 8.0)
+        self.assertEqual(reflex_shield.FAST_HOSTILE_FLEE_DIST, 12.0)
+        shield = reflex_shield.ReflexShield()
+        near = _healthy(nearby=[self._known("spider", 7.5)])
+        act = shield.evaluate(near)
+        self.assertIsNotNone(act)
+        self.assertEqual((act.rule_id, act.action), ("R0", "escape_home"))
+        self.assertTrue(act.params.get("flee"))
+        self.assertEqual(act.params.get("threat_pos"), [7.5, 0.0, 0.0])
+        # 8 格外不再触发；高速怪仍按 12 格提前撤。
+        self.assertIsNone(shield.evaluate(_healthy(nearby=[self._known("spider", 10.0)])))
+        fast = shield.evaluate(_healthy(nearby=[self._known("hound_build", 11.0)]))
+        self.assertIsNotNone(fast)
+        self.assertEqual(fast.action, "escape_home")
+
+    def test_escape_runs_away_before_going_home(self):
+        events = []
+
+        class _OrderMove(object):
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                events.append(("move", list(target)))
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        class _OrderEscape(object):
+            def escape_home(self, snap=None, **kwargs):
+                events.append(("escape_home", snap))
+                return _res(reason="回家")
+
+        act = {
+            "rule_id": "R0", "action": "escape_home",
+            "params": {"flee": True, "why": "spider@2.5",
+                       "threat_pos": [-70.0, 0.0, 58.0]},
+        }
+        world = _World(_sandbox(position=[-66.0, 0.0, 58.0]))
+        cb, _hip = _cb(world, {"escape_home": _OrderEscape()},
+                       move=_OrderMove(), now=5000.0)
+        cb._escape(world.snap, act=act)
+        # 严格顺序：先 move 拉开距离，再 escape_home。
+        self.assertEqual([row[0] for row in events], ["move", "escape_home"])
+        target = events[0][1]
+        # 威胁在西边 (-70)，人 (-66) 必须朝东 (+X) 跑，且要跑出去。
+        self.assertGreater(target[0], -66.0)
+        self.assertAlmostEqual(target[0], -51.0, places=1)
+        self.assertEqual(world.snap["position"][0], target[0])
+
+        # _run_reflex 必须把 act 传进 _escape，否则参数丢了就不跑了。
+        events[:] = []
+        world2 = _World(_sandbox(position=[-66.0, 0.0, 58.0]))
+        cb2, _hip2 = _cb(world2, {"escape_home": _OrderEscape()},
+                         move=_OrderMove(), now=5000.0)
+        cb2._run_reflex(dict(act), world2.snap)
+        self.assertEqual([row[0] for row in events], ["move", "escape_home"])
+        self.assertGreater(events[0][1][0], -66.0)
+
+
+def _paint_bag_x(arr, color=(238, 231, 206), t=6):
+    """在右上白叉区画一个米白叉。t 是笔画粗细，跟真机那个叉差不多。"""
+    h, w = arr.shape[:2]
+    y0, y1 = int(h * 0.035), int(h * 0.095)
+    x0, x1 = int(w * 0.905), int(w * 0.942)
+    hh, ww = max(1, y1 - y0), max(1, x1 - x0)
+    n = max(hh, ww)
+    half = max(0, int(t) // 2)
+    for i in range(n):
+        fy = y0 + int(round(i * (hh - 1) / float(max(1, n - 1))))
+        fa = x0 + int(round(i * (ww - 1) / float(max(1, n - 1))))
+        fb = x0 + int(round((ww - 1) - i * (ww - 1) / float(max(1, n - 1))))
+        for fx in (fa, fb):
+            arr[max(0, fy - half):fy + half + 1, max(0, fx - half):fx + half + 1] = color
+    return arr
+
+
+def _bag_panel_frame(with_bar=True, with_x=True, h=1080, w=2400):
+    """合成背包面板：深棕顶栏 + 右上米白叉。灰底既不算深棕也不算米白。"""
+    import numpy as np
+    arr = np.full((h, w, 3), (88, 88, 92), dtype=np.uint8)
+    if with_bar:
+        arr[int(h * 0.025):int(h * 0.105), int(w * 0.765):int(w * 0.885)] = (74, 55, 33)
+    if with_x:
+        _paint_bag_x(arr)
+    return arr
+
+
+def _world_frame(kind="grass", h=1080, w=2400):
+    """合成世界画面：纯黑、草地、右上小地图。"""
+    import numpy as np
+    if kind == "black":
+        return np.zeros((h, w, 3), dtype=np.uint8)
+    arr = np.full((h, w, 3), (58, 104, 52), dtype=np.uint8)
+    if kind == "minimap":
+        y0, y1 = int(h * 0.02), int(h * 0.11)
+        x0, x1 = int(w * 0.74), int(w * 0.95)
+        arr[y0:y1, x0:x1] = (70, 95, 60)
+        # 小地图里几块棕色地形，只占顶栏区三成左右（真机是 0.17~0.34）。
+        arr[y0:y0 + (y1 - y0) // 3, x0:x1] = (86, 62, 40)
+    return arr
+
+
+class BagCloseXTests(unittest.TestCase):
+    """背包「深棕顶栏 + 右上米白叉」要认得，别把世界画面当面板。"""
+
+    def test_bag_panel_close_x(self):
+        arr = _bag_panel_frame()
+        # 米白叉不是红叉，红叉检测必须还是 False，不能靠放宽红色阈值蒙过去。
+        self.assertFalse(clock.has_red_close_x(arr))
+        self.assertTrue(clock.has_bag_close_x(arr))
+        self.assertTrue(clock.has_close_x(arr))
+
+    def test_bag_needs_both_bar_and_x(self):
+        # 只有顶栏没有叉 / 只有叉没有顶栏，都不算背包面板。
+        self.assertFalse(clock.has_bag_close_x(_bag_panel_frame(with_x=False)))
+        self.assertFalse(clock.has_bag_close_x(_bag_panel_frame(with_bar=False)))
+        self.assertFalse(clock.has_close_x(_bag_panel_frame(with_bar=False)))
+
+    def test_world_screen_is_not_bag(self):
+        for kind in ("black", "grass", "minimap"):
+            arr = _world_frame(kind)
+            self.assertFalse(clock.has_bag_close_x(arr), kind)
+            self.assertFalse(clock.has_close_x(arr), kind)
+
+    def test_red_close_x_still_works(self):
+        import numpy as np
+        arr = _world_frame("grass")
+        cx, cy = int(2400 * 0.9187), int(1080 * 0.0509)
+        arr[cy - 20:cy + 21, cx - 20:cx + 21] = (220, 30, 30)
+        self.assertTrue(clock.has_red_close_x(arr))
+        self.assertFalse(clock.has_bag_close_x(arr))
+        self.assertTrue(clock.has_close_x(arr))
+        self.assertFalse(clock.has_close_x(np.zeros((4, 4, 3), dtype=np.uint8)))
+
+    def test_bag_close_x_input_guards(self):
+        import numpy as np
+        self.assertFalse(clock.has_bag_close_x(None))
+        self.assertFalse(clock.has_bag_close_x(np.zeros((4, 4, 3), dtype=np.uint8)))
+        self.assertFalse(clock.has_bag_close_x(np.zeros((1080, 2400), dtype=np.uint8)))
+        # RGBA 也要能吃（_rgb 只留前三通道）。
+        rgba = np.dstack([_bag_panel_frame(), np.full((1080, 2400, 1), 255, np.uint8)])
+        self.assertTrue(clock.has_bag_close_x(rgba))
+
+    def test_bag_close_x_on_real_shots(self):
+        """真机 2400x1080：背包开着米白 0.1210/深棕 1.0000，世界 0.0000/0.17~0.34。"""
+        shots = (
+            ("/tmp/run11-stuck.png", True),
+            ("/tmp/run11-home.png", False),
+            ("/tmp/run9b-check.png", False),
+            ("/tmp/run9c-exit.png", False),
+        )
+        if not all(os.path.exists(path) for path, _want in shots):
+            self.skipTest("背包/世界截图不在本机")
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("没有 pillow")
+        import numpy as np
+        for path, want in shots:
+            arr = np.asarray(Image.open(path))
+            self.assertEqual(clock.has_bag_close_x(arr), want, path)
+            self.assertEqual(clock.has_close_x(arr), want, path)
 
 
 if __name__ == "__main__":

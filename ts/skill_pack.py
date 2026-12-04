@@ -5,6 +5,7 @@
 负理智食物（生绿蘑菇）拒绝下口。
 """
 import inspect
+import math
 import time
 
 import skill_base as SB
@@ -14,11 +15,21 @@ INTERACT_BTN = (1980, 845)
 AXE_NAMES = ("axe", "goldenaxe")
 SHOVEL_NAMES = ("shovel", "goldenshovel")
 SHOVEL_PREFER = ("goldenshovel", "shovel")
-TORCH_LOW = 25
+# 火把低耐久红线 35%：换装约 6 秒，火焰每秒掉约 1.3%，35% 还留 ~26 秒安全余量。
+TORCH_LOW = 35
 TORCH_BAG_GAP = 30
 # 守夜紧急：快捷栏火把高于这个值就 1-tap，别为了背包里的满耐久走 6 秒换装。
 FAST_HOTBAR_MIN = 10
 BLACKLIST_S = 60.0
+# 全局禁区半径：敌怪 10 格、敌怪巢穴 10 格、高速追击怪 14 格。
+# 探图/顺手捡料/采集/赶路统一绕开，绝不为了捡木踩蜘蛛网。
+DANGER_AVOID_RADIUS = 10.0
+FAST_DANGER_AVOID_RADIUS = 14.0
+# 选树时看这个半径内有没有敌怪/敌怪巢穴。已对齐 10 格全局禁区。
+WOOD_DANGER_RADIUS = 10.0
+# 砍树途中痛觉红线：hp 掉到 60 以下、一次掉 10 点、或已经死了，立刻中断保命。
+WOOD_HP_RED = 60.0
+WOOD_HP_DROP = 10.0
 
 
 def _res(ok, code, reason, retryable, delta=None, t0=None, next_panel=None):
@@ -53,6 +64,24 @@ def _dur(obj):
             except (TypeError, ValueError):
                 return None
     return None
+
+
+def _num_val(value):
+    """安全转 float。None / bool / 非数字一律 None，别让日志里的空值炸掉砍树循环。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _hp_of(snap):
+    """快照里的血量。hp 优先，没有再看 health。读不到就是 None。"""
+    if not isinstance(snap, dict):
+        return None
+    hp = _num_val(snap.get("hp"))
+    return hp if hp is not None else _num_val(snap.get("health"))
 
 
 def _inv(snap):
@@ -317,6 +346,129 @@ def _uid(unit):
     if unit.get("id") is not None:
         return unit["id"]
     return (unit.get("prefab"), unit.get("x"), unit.get("z"))
+
+
+def _is_danger_unit(unit):
+    """砍树要绕开的单位：移动怪或敌怪巢穴。静态巢穴不算怪，但一样不能站上面砍树。"""
+    import domain_kb as D
+    return bool(D.is_hostile_unit(unit) or D.is_hostile_nest_unit(unit))
+
+
+def _is_fast_danger(unit):
+    """高速追击怪：一秒钟能咬你三口，禁区半径要再放大 4 格。"""
+    if not isinstance(unit, dict):
+        return False
+    import domain_kb as D
+    stem = D.engine_prefab(unit.get("prefab") or unit.get("name"))
+    return bool(stem) and stem in D.FAST_HOSTILE_PREFABS
+
+
+def _zone_rows(snap):
+    if not isinstance(snap, dict):
+        return []
+    rows = []
+    for key in ("nearby", "hostiles", "hostile_nests"):
+        raw = snap.get(key)
+        if isinstance(raw, (list, tuple)):
+            rows.extend(raw)
+    return rows
+
+
+def collect_danger_zones(snap, radius=DANGER_AVOID_RADIUS):
+    """视线内所有敌怪/敌怪巢穴的禁走圆 [(x, z, r), ...]。纯几何，无副作用。
+
+    只统计真给了 x/z 的单位：没有坐标就画不出圆，不猜位置。
+    高速追击怪用更大的 FAST_DANGER_AVOID_RADIUS。
+    """
+    try:
+        base = float(radius)
+    except (TypeError, ValueError):
+        base = DANGER_AVOID_RADIUS
+    if base <= 0:
+        base = DANGER_AVOID_RADIUS
+    import domain_kb as D
+    zones = []
+    seen = set()
+    for unit in _zone_rows(snap):
+        if not isinstance(unit, dict):
+            continue
+        nest = D.is_hostile_nest_unit(unit)
+        if not (nest or D.is_hostile_unit(unit)):
+            continue
+        xyz = _xyz(unit)
+        if xyz is None:
+            continue
+        x = float(xyz[0])
+        z = float(xyz[2])
+        r = base if nest or not _is_fast_danger(unit) else FAST_DANGER_AVOID_RADIUS
+        key = (round(x, 2), round(z, 2), round(r, 2))
+        if key in seen:
+            continue
+        seen.add(key)
+        zones.append((x, z, r))
+    return zones
+
+
+def point_in_danger(pt_xz, zones):
+    """点 (x, z) 是否落在任一危险圆内（含边界）。"""
+    if not zones:
+        return False
+    pt = _as_xz(pt_xz)
+    if pt is None:
+        return False
+    px, pz = pt
+    for zone in zones:
+        try:
+            zx, zz, r = float(zone[0]), float(zone[1]), float(zone[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if math.hypot(px - zx, pz - zz) <= r + 1e-9:
+            return True
+    return False
+
+
+def _seg_point_dist(ax, az, bx, bz, px, pz):
+    """点到线段的最短距离。"""
+    dx = bx - ax
+    dz = bz - az
+    span = dx * dx + dz * dz
+    if span <= 1e-12:
+        return math.hypot(px - ax, pz - az)
+    t = ((px - ax) * dx + (pz - az) * dz) / span
+    t = max(0.0, min(1.0, t))
+    return math.hypot(px - (ax + dx * t), pz - (az + dz * t))
+
+
+def segment_hits_danger(cur_xz, dst_xz, zones):
+    """直线 cur -> dst 是否穿过危险圆。
+
+    正在逃离时（起点已在圆内、终点离圆心严格更远）不算撞危险，
+    否则「先反向狂奔脱战」会被自己的禁区判定拦死。
+    """
+    if not zones:
+        return False
+    dst = _as_xz(dst_xz)
+    if dst is None:
+        return False
+    cur = _as_xz(cur_xz)
+    bx, bz = dst
+    for zone in zones:
+        try:
+            zx, zz, r = float(zone[0]), float(zone[1]), float(zone[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if cur is None:
+            if math.hypot(bx - zx, bz - zz) <= r + 1e-9:
+                return True
+            continue
+        ax, az = cur
+        d_cur = math.hypot(ax - zx, az - zz)
+        d_dst = math.hypot(bx - zx, bz - zz)
+        if d_cur <= r + 1e-9 and d_dst > d_cur + 1e-9:
+            continue
+        if _seg_point_dist(ax, az, bx, bz, zx, zz) <= r + 1e-9:
+            return True
+    return False
 
 
 _PRESENCE_KEYS = ("tree_present", "target_present", "choppable_trees", "nearby")
@@ -639,7 +791,7 @@ class EquipSkill:
     def _torch_needs_fresh(self, snap, hot=None, prefer_fast_hotbar=False):
         """快捷栏火把太残、背包另有一把高出 ≥30，才放弃 1-tap 去背包。
 
-        默认阈值 25，给旧单测「快捷栏 20 vs 背包 100 必须走背包」。
+        默认阈值 TORCH_LOW(35)，快捷栏残血、背包另有高出 ≥30 的才走背包慢换装。
         守夜传入 prefer_fast_hotbar 时，耐久 > 10 就直接秒举，≤10 才慢速换装。
         """
         if hot is None:
@@ -917,11 +1069,15 @@ class MapExplorer:
         if cell is not None:
             self.blocked.add(cell)
 
-    def next_frontier(self, cur_pos, walls=None, now=None, max_ring=4):
+    def next_frontier(self, cur_pos, walls=None, now=None, max_ring=4,
+                      danger_zones=None):
+        """最近未探索格。danger_zones 非空时跳过落点/直线穿过禁区的格。"""
         c0 = self.cell_of(cur_pos)
         if c0 is None:
             return None
-        best = self._nearest_open(cur_pos, c0, walls, now, max_ring)
+        best = self._nearest_open(
+            cur_pos, c0, walls, now, max_ring, danger_zones=danger_zones,
+        )
         if best is not None:
             return best
         # 四圈全探索完才清 visited。只剩当前格、或全被墙挡住，清了也没用。
@@ -929,9 +1085,12 @@ class MapExplorer:
             return None
         self.visited.clear()
         self.visited.add(c0)
-        return self._nearest_open(cur_pos, c0, walls, now, max_ring)
+        return self._nearest_open(
+            cur_pos, c0, walls, now, max_ring, danger_zones=danger_zones,
+        )
 
-    def _nearest_open(self, cur_pos, c0, walls, now, max_ring):
+    def _nearest_open(self, cur_pos, c0, walls, now, max_ring,
+                      danger_zones=None):
         try:
             rings = int(max_ring or 4)
         except (TypeError, ValueError):
@@ -951,6 +1110,12 @@ class MapExplorer:
                     continue
                 center = self.center_of(cell)
                 if self._wall_blocks(walls, cur_xz, center, now):
+                    continue
+                if danger_zones and (
+                    point_in_danger(center, danger_zones)
+                    or segment_hits_danger(cur_xz, center, danger_zones)
+                ):
+                    # 落点在禁区里，或这直线上要穿过蜘蛛巢。换下一格。
                     continue
                 dist = _xz_dist(cur_xyz, center)
                 if dist is None:
@@ -1033,6 +1198,8 @@ class WoodcutSkill:
         self._roam_idx = 0
         self._forest_anchor = None
         self._roam_offsets = WOOD_ROAM_OFFSETS
+        # 本次 execute 因敌怪/巢穴跳过几棵树。全跳光就不再漫游，直接 NO_TARGET。
+        self._danger_skipped = 0
 
     def execute(self, snap=None, **kwargs):
         t0 = time.time()
@@ -1043,6 +1210,7 @@ class WoodcutSkill:
                 snap = None
         snap = snap or {}
         now = self.now_fn()
+        self._danger_skipped = 0
         trees = self._candidates(snap, now)
         self.explorer.mark_pos(snap.get("position"), len(trees))
         if len(trees) >= 2:
@@ -1050,12 +1218,20 @@ class WoodcutSkill:
             if anchor is not None:
                 self._forest_anchor = list(anchor)
         if not trees:
+            if self._danger_skipped:
+                # 活树都在敌怪/蜘蛛巢半径里。别为了找树往巢里走。
+                return _res(
+                    False, "NO_TARGET",
+                    "活树都在敌怪/巢穴 %s 格内，不站蜘蛛网上砍树" % WOOD_DANGER_RADIUS,
+                    True, t0=t0,
+                )
             roamed = self._roam_for_forest(snap, now, t0)
             if roamed is not None:
                 return roamed
             return _res(False, "NO_TARGET", "附近没有可砍的活树", True, t0=t0)
         trees.sort(key=lambda u: float(u.get("dist", 1e9)))
         eq = snap.get("equipped")
+        dur_after_equip = None
         if eq is not None and not _is_axe(eq):
             equip = self.equip_skill or EquipSkill(
                 tap_fn=self.tap_fn, read_fast_fn=self.read_fast_fn,
@@ -1064,6 +1240,15 @@ class WoodcutSkill:
             got = equip.execute("axe", snap=snap)
             if not getattr(got, "ok", False):
                 return got
+            # 造完铲子会自动把铲子举到手上，再切回斧头时旧 snap 的 axe_dur 可能是
+            # 包里另一把斧头的。能全量读就刷一次，让 dur_start 跟着手里这根真斧头走。
+            fresh = self._full()
+            if isinstance(fresh, dict):
+                dur_after_equip = _axe_dur(fresh)
+                if dur_after_equip is not None:
+                    for key in ("equipped", "equipped_dur", "axe_dur"):
+                        if key in fresh:
+                            snap[key] = fresh[key]
         pos = snap.get("position")
         pos_fn = _live_pos(self.read_fast_fn, pos)
         cur_xz = _as_xz(pos)
@@ -1098,10 +1283,13 @@ class WoodcutSkill:
             return _res(False, "NO_TARGET", "附近没有可砍的活树", True, t0=t0)
         # 已验证的砍伐键优先。没有再问 btn_fn，最后才用常量。不截屏。
         chop_at = self._locate_once("chop", CHOP_BTN)
-        dur_start = _axe_dur(snap)
+        dur_start = dur_after_equip if dur_after_equip is not None else _axe_dur(snap)
         dur_now = dur_start
+        hp_start = _hp_of(snap)
         swings = 0
         tree_up = True
+        full_timeout = None
+        timed_out = False
         for _batch in range(self.max_batches):
             for _ in range(self.batch_swings):
                 _tap(self.tap_fn, chop_at)
@@ -1109,18 +1297,41 @@ class WoodcutSkill:
                 if self.swing_sleep:
                     time.sleep(self.swing_sleep)
             fast = self._fast() or {}
+            # 25 秒连砍期间手机没有脊髓插队：每批 5 刀先看一次血，
+            # 被蜘蛛从 140 啃到 20 才切脊髓就是这一步漏的。
+            hp_now = _hp_of(fast)
+            if hp_now is not None and (
+                hp_now <= 0
+                or hp_now <= WOOD_HP_RED
+                or (hp_start is not None and hp_start - hp_now >= WOOD_HP_DROP)
+            ):
+                hp_drop = max(0.0, (hp_start - hp_now) if hp_start is not None else 0.0)
+                return _res(
+                    False, "UNDER_ATTACK",
+                    "砍树途中掉血/低血(hp=%s)，立刻中断保命" % hp_now,
+                    False,
+                    delta={"swings": swings, "hp": hp_now, "hp_drop": hp_drop},
+                    t0=t0,
+                )
             dur_after = _axe_dur(fast)
             if dur_after is None:
                 dur_after = dur_now
             tree_up = _tree_up(fast, target)
             unchanged = dur_after == dur_now
-            # 实机快读默认没有 nearby。耐久没掉时用全量读确认树是不是已经倒了，
-            # 倒了就去捡木，不要把刚砍倒的树拉黑。
+            # 实机快读默认没有 nearby，也没有 equipped / inventory_items。
+            # 耐久“没掉”可能只是读不到，不能当成没砍中：全量读一次确认树倒没倒、
+            # 斧头耐久是不是真降了。否则连砍 5 刀的大树会被误拉黑 60 秒。
             if unchanged and tree_up and not _fast_has_presence(fast):
-                judged = _target_still_up(self._full() or {}, target)
+                full_chk = self._full() or {}
+                if _axe_dur(fast) is None:
+                    real_dur = _axe_dur(full_chk)
+                    if real_dur is not None:
+                        dur_after = real_dur
+                        unchanged = dur_after == dur_now
+                judged = _target_still_up(full_chk, target)
                 if judged is False:
                     tree_up = False
-                elif judged is None:
+                elif judged is None and unchanged:
                     dur_now = dur_after
                     continue
             if unchanged and tree_up:
@@ -1138,15 +1349,23 @@ class WoodcutSkill:
                 break
         else:
             if tree_up:
-                return _res(False, "TIMEOUT", "砍到上限树还在", True,
-                            delta={"swings": swings}, t0=t0)
-        full = self._full() or {}
+                # 手游点「砍伐」会自动切相邻树：目标树还立着，周围已经倒一地原木。
+                # 先看地上有没有能捡的木头，有就捡走，别空手 TIMEOUT 丢一地原木。
+                full_timeout = self._full() or {}
+                if not self._nearby_logs(full_timeout, xyz, pos):
+                    return _res(False, "TIMEOUT", "砍到上限树还在", True,
+                                delta={"swings": swings}, t0=t0)
+                timed_out = True
+        full = full_timeout if isinstance(full_timeout, dict) else (self._full() or {})
         before = _log_of(full)
         if before is None:
             before = _log_of(snap) or 0
-        stumps_dug = self._dig_fresh_stump(snap, full, xyz, pos, pos_fn)
-        if stumps_dug:
-            full = self._full() or full
+        stumps_dug = 0
+        # 砍到上限还没倒的树不挖根，先把已经倒下的原木捡了。
+        if not timed_out:
+            stumps_dug = self._dig_fresh_stump(snap, full, xyz, pos, pos_fn)
+            if stumps_dug:
+                full = self._full() or full
         logs = self._nearby_logs(full, xyz, pos)
         interact_at = self._locate_once("interact", INTERACT_BTN) if logs else None
         for lg in logs:
@@ -1169,6 +1388,18 @@ class WoodcutSkill:
         delta = {"log": delta_log, "axe_dur": axe_delta, "swings": swings}
         if stumps_dug > 0:
             delta["stumps_dug"] = stumps_dug
+        if timed_out:
+            # 目标树还在，但地上的原木真捡到了才算成功；捡不到仍是 TIMEOUT。
+            if delta_log > 0:
+                return _res(
+                    True, "OK",
+                    "砍到上限目标树还在，先把地上原木捡了 +%s" % delta_log,
+                    False,
+                    delta=delta,
+                    t0=t0,
+                )
+            return _res(False, "TIMEOUT", "砍到上限树还在", True,
+                        delta={"swings": swings}, t0=t0)
         reason = "砍倒并捡木 +%s" % delta_log if delta_log > 0 else "树倒了但背包圆木没有增加"
         if stumps_dug > 0 and delta_log > 0:
             reason = "砍倒挖根并捡木 +%s" % delta_log
@@ -1333,6 +1564,37 @@ class WoodcutSkill:
             return dest, i
         return None
 
+    def _near_danger(self, snap, tree_xyz, radius=WOOD_DANGER_RADIUS):
+        """这棵树 radius 格内有没有敌怪或敌怪巢穴。有就不去砍，绝不站蜘蛛网上。
+
+        移动怪（spider_build / hound_build）和静态巢穴（spider_cocoon / spiderden）
+        都算危险。地上资源、鸟、兔、蝴蝶、花由 domain_kb 判成中立，不会误跳。
+        """
+        if tree_xyz is None:
+            return False
+        try:
+            limit = float(radius)
+        except (TypeError, ValueError):
+            limit = WOOD_DANGER_RADIUS
+        rows = []
+        for key in ("nearby", "hostiles"):
+            raw = (snap or {}).get(key) if isinstance(snap, dict) else None
+            if isinstance(raw, (list, tuple)):
+                rows.extend(raw)
+        for u in rows:
+            if not isinstance(u, dict):
+                continue
+            if not _is_danger_unit(u):
+                continue
+            uz = _xyz(u)
+            dist = _xz_dist(tree_xyz, uz) if uz else None
+            if dist is None:
+                # 只有离人的距离时按它近似：走到树边就停在那儿。
+                dist = _num_val(u.get("dist"))
+            if dist is not None and dist <= limit:
+                return True
+        return False
+
     def _candidates(self, snap, now):
         import domain_kb as D
         raw = snap.get("choppable_trees")
@@ -1351,6 +1613,9 @@ class WoodcutSkill:
             xyz = _xyz(u)
             cur = _as_xz(snap.get("position"))
             if xyz and self.walls.is_blocked(cur, xyz, now):
+                continue
+            if xyz and self._near_danger(snap, xyz):
+                self._danger_skipped += 1
                 continue
             out.append(u)
         return out
@@ -2489,7 +2754,10 @@ class GatherSkill:
         tried = set()
         probe = pos
         for _attempt in range(3):
-            dest = self._pick_resource_dest(probe, cur, cur_xz, now, tried)
+            dest = self._pick_resource_dest(
+                probe, cur, cur_xz, now, tried,
+                danger_zones=collect_danger_zones(snap),
+            )
             if dest is None:
                 return None
             key = _dest_key(dest)
@@ -2547,19 +2815,24 @@ class GatherSkill:
                 )
         return None
 
-    def _pick_resource_dest(self, pos, cur, cur_xz, now, tried):
+    def _pick_resource_dest(self, pos, cur, cur_xz, now, tried,
+                            danger_zones=None):
         explorer = getattr(self, "explorer", None)
         if explorer is not None:
             for _ in range(8):
-                dest = explorer.next_frontier(pos, self.walls, now)
+                dest = explorer.next_frontier(
+                    pos, self.walls, now, danger_zones=danger_zones,
+                )
                 if dest is None:
                     break
                 if _dest_key(dest) not in tried:
                     return dest
                 explorer.mark_blocked(dest)
-        return self._fallback_roam_dest(cur, cur_xz, now, tried)
+        return self._fallback_roam_dest(
+            cur, cur_xz, now, tried, danger_zones=danger_zones,
+        )
 
-    def _fallback_roam_dest(self, cur, cur_xz, now, tried):
+    def _fallback_roam_dest(self, cur, cur_xz, now, tried, danger_zones=None):
         offsets = WOOD_ROAM_OFFSETS
         n = len(offsets)
         if n <= 0 or cur is None:
@@ -2573,12 +2846,19 @@ class GatherSkill:
                 continue
             if self.walls.is_blocked(cur_xz, dest, now):
                 continue
+            if danger_zones and (
+                point_in_danger(dest, danger_zones)
+                or segment_hits_danger(cur_xz, dest, danger_zones)
+            ):
+                continue
             self._roam_idx = (i + 1) % n
             return dest
         return None
 
     def _nearest(self, snap, now):
         cur = _as_xz(snap.get("position"))
+        # 敌怪/巢穴 10 格禁区：宁可空手回去，也不钻进蜘蛛网里采。
+        zones = collect_danger_zones(snap)
         rows = []
         for u in snap.get("nearby") or []:
             if not isinstance(u, dict) or not _gather_ok(self.prefab, u):
@@ -2587,6 +2867,11 @@ class GatherSkill:
                 continue
             xyz = _xyz(u)
             if xyz and self.walls.is_blocked(cur, xyz, now):
+                continue
+            if xyz and zones and (
+                point_in_danger(xyz, zones)
+                or segment_hits_danger(cur, xyz, zones)
+            ):
                 continue
             try:
                 dist = float(u.get("dist", 1e9))

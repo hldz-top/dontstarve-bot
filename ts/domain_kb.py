@@ -389,12 +389,213 @@ def is_diggable_stump(unit):
     return False
 
 
-def is_hostile(prefab):
-    p = str(prefab or "")
+# 真机 threats 表里出现过的等级。表外等级不当敌怪。
+_THREAT_LEVELS = ("critical", "high", "boss", "medium", "listed")
+# 手游 prefab 带引擎后缀：spider_build、hound_build、firehound_build。
+# 精确匹配漏判，去掉后缀再查一次表。
+ENGINE_SUFFIXES = ("_build", "_basic", "_mob", "_monster", "_enemy", "_npc")
+# 名字里带这些词就不是移动怪：掉落物 / 静态巢穴 / 装饰。路过不回家。
+HOSTILE_FORBID_KEYS = (
+    "spiderden", "spider_cocoon", "spidergland", "spidereggsack", "spiderhat",
+    "houndstooth", "houndmound",
+    "tentaclespike", "tentaclespots",
+    "mermhouse",
+    "tallbirdegg", "tallbirdnest",
+)
+# 手游敌怪前缀。鸟/兔/蝴蝶/花/地上资源都不在这里。
+HOSTILE_PREFIXES = (
+    "spider", "hound", "firehound", "icehound", "crawlinghorror", "terrorbeak",
+    "leif", "treeguard", "tentacle", "merm", "tallbird", "killerbee", "walrus",
+    "bishop", "knight", "rook", "krampus", "deerclops", "bearger", "dragonfly",
+    "moose",
+)
+# 前缀对上之后再看尾巴：战利品、装备、蓝图、建筑不是活怪。
+# 没有这一层，walrus_tusk / bearger_fur / houndwhistle 躺在地上也会被当成怪。
+LOOT_TAIL_KEYS = (
+    "_bait", "_fur", "_tusk", "_eyeball", "_hat", "_head", "_tooth", "whistle",
+    "sack", "vest", "hard", "chest", "furnace", "_health", "hole", "whip",
+    "blueprint", "gem", "_silk", "_meat", "_gland", "_horn",
+)
+# 高速追击怪。实测约 10 单位/秒，预警线和禁区半径都要比普通怪提前。
+# 唯一事实来源：脊髓的逃跑距离和小脑的禁区半径都查这一份。
+FAST_HOSTILE_PREFABS = (
+    "hound", "firehound", "icehound", "crawlinghorror", "terrorbeak",
+)
+# 敌怪巢穴/危险刷新点。认识它们是为了绕开，不是为了逃跑。
+NEST_KEYS = (
+    "spider_cocoon", "spiderden", "wasphive", "houndmound", "mermhouse",
+    "tallbirdnest",
+)
+# 引擎通用攻击动作码。UnitCreature 带这个码就是能咬人的活怪，
+# UnitCampItem 带这个码就是会刷怪的巢穴，不用等人工补 prefab 白名单。
+ATTACK_ACTION_ID = 6
+# 带攻击动作但绝不还手的被动生物。表外没有的仍按引擎码判敌。
+PASSIVE_CREATURES = frozenset({
+    "crow", "robin", "robin_winter", "canary", "puffin", "butterfly", "rabbit",
+    "beefalo", "babybeefalo", "pigman", "bunnyman", "chester", "hutch", "perd",
+    "catcoon", "mole", "koalefant_summer", "koalefant_winter", "glommer",
+    "mandrake", "smallbird", "teenbird", "lightninggoat", "penguin", "bee",
+})
+# 地上资源/可采集物的引擎 cls 也可能是 UnitCreature 且带 action 6。
+PASSIVE_RESOURCES = frozenset({
+    "flint", "flowers", "flower", "goldnugget", "gold_nugget", "grass",
+    "grass1", "cutgrass", "sapling", "twigs", "log", "rocks", "rock", "rock1",
+    "rock2", "pinecone", "acorn", "berrybush", "carrot", "mushrooms", "seeds",
+})
+# 己方/友好建筑前缀。UnitCampItem 带攻击码也不是敌怪巢穴。
+FRIENDLY_CAMP_PREFIXES = (
+    "home_", "pighouse", "rabbithouse", "campfire", "firepit", "researchlab",
+    "treasurechest", "tent", "siestahut", "beebox", "birdcage", "cookpot",
+    "icebox", "wall_", "multiplayer_portal",
+)
+
+
+def engine_prefab(prefab):
+    """小写并剥掉手游引擎后缀：spider_build → spider，SPIDERDEN_BUILD → spiderden。"""
+    low = str(prefab or "").strip().lower()
+    changed = True
+    while changed:
+        changed = False
+        for suffix in ENGINE_SUFFIXES:
+            if low.endswith(suffix) and len(low) > len(suffix):
+                low = low[: -len(suffix)]
+                changed = True
+    return low
+
+
+def _threat_row(prefab):
+    """先按原样精确查，再按去掉引擎后缀的名字查。都查不到返回 None。"""
+    raw = str(prefab or "")
+    low = engine_prefab(raw)
     for row in entities().get("threats") or []:
-        if row.get("prefab") == p:
-            return row.get("level") in ("critical", "high", "boss", "medium", "listed")
-    return False
+        name = str(row.get("prefab") or "")
+        if name == raw:
+            return row
+    if not low:
+        return None
+    for row in entities().get("threats") or []:
+        if engine_prefab(row.get("prefab")) == low:
+            return row
+    return None
+
+
+def is_hostile(prefab):
+    """真怪物。地上资源、鸟、兔、蝴蝶、花、静态巢穴一律 False。"""
+    if not prefab:
+        return False
+    row = _threat_row(prefab)
+    if row is not None:
+        return row.get("level") in _THREAT_LEVELS
+    low = engine_prefab(prefab)
+    if not low:
+        return False
+    # 前后缀都去掉下划线再比，spider_cocoon 和 spidercocoon 两种写法都认。
+    flat = low.replace("_", "")
+    if any(key.replace("_", "") in flat for key in HOSTILE_FORBID_KEYS):
+        return False
+    if not any(low.startswith(prefix) for prefix in HOSTILE_PREFIXES):
+        return False
+    # 名字对上了但尾巴是战利品/装备/蓝图/建筑：躺在地上的资源，不是活怪。
+    return not any(key.replace("_", "") in flat for key in LOOT_TAIL_KEYS)
+
+
+def is_hostile_nest(prefab):
+    """敌怪巢穴/刷新点：蜘蛛巢、黄蜂巢、猎犬丘、鱼人屋、高鸟窝。
+
+    大小写不敏感，_build 后缀也一并去掉。认识它们是为了绕开，不是为了逃跑。
+    """
+    low = engine_prefab(prefab)
+    if not low:
+        return False
+    return any(key in low for key in NEST_KEYS)
+
+
+def _unit_actions(unit):
+    """把 unit["actions"] 收成整数集合。缺失或不是列表就给空集合。"""
+    if not isinstance(unit, dict):
+        return set()
+    raw = unit.get("actions")
+    if not isinstance(raw, (list, tuple)):
+        return set()
+    out = set()
+    for act in raw:
+        try:
+            out.add(int(act))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _flat_hit(stem, keys):
+    """去下划线比较。spider_cocoon 与 spidercocoon 两种写法都认。"""
+    flat = str(stem or "").replace("_", "")
+    return any(str(key).replace("_", "") in flat for key in keys)
+
+
+# 被动名字的下划线变体前缀：butterfly_basic、rabbit_winter、beefalo_domesticated。
+# 只认「名字 + _」，所以 killerbee 不以 bee_ 开头、pigguard 不以 pigman_ 开头，仍是敌怪。
+_PASSIVE_PREFIXES = tuple(
+    p + "_" for p in sorted(PASSIVE_CREATURES | PASSIVE_RESOURCES)
+)
+
+
+def _is_passive_stem(stem):
+    """stem 精确命中被动表，或带被动名字的下划线变体前缀。"""
+    if not stem:
+        return False
+    if stem in PASSIVE_CREATURES or stem in PASSIVE_RESOURCES:
+        return True
+    return any(stem.startswith(prefix) for prefix in _PASSIVE_PREFIXES)
+
+
+def is_hostile_unit(unit):
+    """引擎级通用敌怪识别。已知表查不到的新怪，靠 cls+攻击动作码兜底。
+
+    只认 UnitCreature + action 6，且先排除被动生物、地上资源、战利品/建筑，
+    绝不把兔子、蜜蜂、乌鸦、燧石判成敌人。
+    """
+    if not isinstance(unit, dict):
+        return False
+    if unit.get("hostile") is True:
+        return True
+    prefab = unit.get("prefab") or unit.get("name")
+    if is_hostile(prefab):
+        return True
+    # 静态巢穴不是活怪，是否敌对交给 is_hostile_nest_unit。
+    if is_hostile_nest(prefab):
+        return False
+    if str(unit.get("cls") or "") != "UnitCreature":
+        return False
+    if ATTACK_ACTION_ID not in _unit_actions(unit):
+        return False
+    stem = engine_prefab(prefab)
+    if not stem:
+        # 引擎明确说这是个会还手的 UnitCreature，名字没读出来也先当敌人。
+        return True
+    if _is_passive_stem(stem):
+        return False
+    if _flat_hit(stem, HOSTILE_FORBID_KEYS) or _flat_hit(stem, LOOT_TAIL_KEYS):
+        return False
+    return True
+
+
+def is_hostile_nest_unit(unit):
+    """引擎级通用敌怪巢穴识别：UnitCampItem + action 6，排除己方/友好建筑。"""
+    if not isinstance(unit, dict):
+        return False
+    prefab = unit.get("prefab") or unit.get("name")
+    if is_hostile_nest(prefab):
+        return True
+    if str(unit.get("cls") or "") != "UnitCampItem":
+        return False
+    if ATTACK_ACTION_ID not in _unit_actions(unit):
+        return False
+    stem = engine_prefab(prefab)
+    if not stem:
+        # 名字没读出来就没法排除己方建筑。引擎已明确说这是会刷怪的营地物件，
+        # 先按巢穴绕开，宁可多绕 10 格也不站上去。
+        return True
+    return not any(stem.startswith(prefix) for prefix in FRIENDLY_CAMP_PREFIXES)
 
 
 def _nm(opt):

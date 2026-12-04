@@ -8,10 +8,10 @@ FULL 已满常备 1 组：停采，不占第 2 格。
 
 DEFAULT_WATERLINES = {
     # replenish_target：专程补货退出线。safe 仍是满组停采线。
-    # 燧石地面稀，low=3 才紧急专补；3~39 顺手采，满 40 停。
+    # 树枝补到 30、燧石补到 20 才收手（用户明确要求），3~39 路过顺手采，满 40 停。
     "cutgrass": {"low": 10, "safe": 40, "stack": 40, "replenish_target": 16, "cn": "干草"},
-    "twigs": {"low": 10, "safe": 40, "stack": 40, "replenish_target": 16, "cn": "树枝"},
-    "flint": {"low": 3, "safe": 40, "stack": 40, "replenish_target": 6, "cn": "燧石"},
+    "twigs": {"low": 10, "safe": 40, "stack": 40, "replenish_target": 30, "cn": "树枝"},
+    "flint": {"low": 3, "safe": 40, "stack": 40, "replenish_target": 20, "cn": "燧石"},
 }
 
 # 不许当杂物存仓。基础三件套 + 工具 + 加速装 + 安全口粮。

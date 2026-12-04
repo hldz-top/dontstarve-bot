@@ -34,13 +34,26 @@ _SEGMENT = 16.0
 _ARRIVE_LANDMARK = 6.0
 _BLACKLIST_S = 60.0
 _NIGHT_HP = 60
-_TORCH_RELIGHT = 25
+# 续火把红线 35%：一次换装约 6 秒，火焰每秒掉约 1.3%，35% 还留 ~26 秒。
+# 等到 25% 再换，换装期间就有熄火挨查理的风险。
+_TORCH_RELIGHT = 35
+# 夜探出门硬底线 55%：火焰每秒掉约 1.3%，55% 只剩 ~42 秒。手里那根 36%~46%
+# 的半残火把只能撑 27~34 秒，3 方向 × 6 步的一段前沿都走不完就要熄火。
+_NIGHT_ROAM_MIN_TORCH = 55
+# 走完一段前沿后手里还 >50% 才顺手捡 1 件；捡料时火把也在烧，一步一停。
+_NIGHT_SWEEP_MIN_TORCH = 50
 # 一次快读掉这么多血就按“被咬中”处理，走一半也要停。
 _ACUTE_HP_DROP = 10
 # 走路时每 2 步、且距上次 ≥3 秒，才全量刷一次 nearby。
 _NEARBY_POLL_EVERY = 2
 _NEARBY_POLL_S = 3.0
 _LIVE_EVENT_CAP = 50
+# 第 3 层脱战：10 格内见到敌怪/巢穴就先反向拉 15 格脱离蛛网与仇恨，再回城。
+_FLEE_NEAR_RADIUS = 10.0
+_THREAT_NEAR_RADIUS = 14.0
+_FLEE_JUMP = 15.0
+# 赶路撞进禁区时的绕行角度：先缓后急、先右后左。
+_DETOUR_ANGLES = (60.0, -60.0, 90.0, -90.0)
 
 
 @dataclass
@@ -277,6 +290,96 @@ def _approach(pos, target, step):
     return [pos[0] + dx * scale, 0.0, pos[2] + dz * scale]
 
 
+def _danger_points(obs):
+    """obs 里所有带世界坐标的敌怪/敌怪巢穴 [(x, z), ...]。缺坐标的不猜。"""
+    import domain_kb as D
+    out = []
+    for source in ("nearby", "hostiles", "hostile_nests"):
+        rows = obs.get(source) if isinstance(obs, dict) else None
+        if not isinstance(rows, (list, tuple)):
+            continue
+        for unit in rows:
+            if not isinstance(unit, dict):
+                continue
+            if not (D.is_hostile_unit(unit) or D.is_hostile_nest_unit(unit)):
+                continue
+            xz = skill_pack._as_xz(skill_pack._xyz(unit))
+            if xz is not None and xz not in out:
+                out.append(xz)
+    return out
+
+
+def _danger_near(obs, limit=10.0):
+    """视野里 limit 格内有没有敌怪/敌怪巢穴。只有 dist、没有坐标的也算。"""
+    import domain_kb as D
+    if not isinstance(obs, dict):
+        return False
+    try:
+        limit = float(limit)
+    except (TypeError, ValueError):
+        limit = _FLEE_NEAR_RADIUS
+    for source in ("nearby", "hostiles", "hostile_nests"):
+        rows = obs.get(source)
+        if not isinstance(rows, (list, tuple)):
+            continue
+        for unit in rows:
+            if not isinstance(unit, dict):
+                continue
+            if not (D.is_hostile_unit(unit) or D.is_hostile_nest_unit(unit)):
+                continue
+            dist = _unit_dist(obs, unit)
+            # 读不到距离就按「可能贴脸」处理，回城前多跑一段不亏。
+            if dist is None or dist <= limit + 1e-6:
+                return True
+    return False
+
+
+def _wall_blocked(walls, cur, dest, now):
+    if walls is None or not hasattr(walls, "is_blocked"):
+        return False
+    try:
+        return bool(walls.is_blocked(skill_pack._as_xz(cur), dest, now))
+    except Exception:
+        return False
+
+
+def _rotate_about(cur, dest, deg):
+    """把 cur->dest 这个向量绕 cur 转 deg 度，长度不变。"""
+    xz = skill_pack._as_xz(cur)
+    if xz is None or not dest:
+        return None
+    try:
+        dx = float(dest[0]) - xz[0]
+        dz = float(dest[2]) - xz[1]
+        rad = math.radians(float(deg))
+    except (TypeError, ValueError, IndexError):
+        return None
+    if math.hypot(dx, dz) < 1e-6:
+        return None
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+    return [xz[0] + dx * cos_a - dz * sin_a, 0.0, xz[1] + dx * sin_a + dz * cos_a]
+
+
+def _detour_dest(cur, dest, zones, walls, now):
+    """禁区挡路时的绕行点。左右 ±60°/±90° 里挑第一个不撞危险也不撞墙的。"""
+    if not zones or not dest:
+        return None
+    cur_xz = skill_pack._as_xz(cur)
+    for deg in _DETOUR_ANGLES:
+        cand = _rotate_about(cur, dest, deg)
+        if cand is None:
+            continue
+        if skill_pack.point_in_danger(cand, zones):
+            continue
+        if skill_pack.segment_hits_danger(cur_xz, cand, zones):
+            continue
+        if _wall_blocked(walls, cur, cand, now):
+            continue
+        return cand
+    return None
+
+
 def _stat(obs, name):
     if not isinstance(obs, dict):
         return None
@@ -327,6 +430,8 @@ class Cerebellum(object):
         self._last_nearby_poll_ts = 0.0
         self._live_dead_noted = False
         self._walk_abort = None
+        # 夜探中标记：走一半的中断复查只放 R0，绝不从 _walk 里递归回 _night_hold。
+        self._night_roam_active = False
         try:
             self.night_poll_s = float(night_poll_s or 0.0)
         except (TypeError, ValueError):
@@ -374,8 +479,12 @@ class Cerebellum(object):
         except TypeError:
             return MacroResult(False, "BLOCKED", "宏参数不匹配 %s" % name)
 
-    def sweep_nearby(self, obs, radius=8.0, max_picks=4):
-        """路过顺手采。满组 40 立刻停，不占第 2 格；墙后和 8 格外不绕。"""
+    def sweep_nearby(self, obs, radius=8.0, max_picks=4, allow_night=False):
+        """路过顺手采。满组 40 立刻停，不占第 2 格；墙后和 8 格外不绕。
+
+        allow_night=True 只给黑夜持火把探图用：拾取前只认 R0，命中 R1（例如
+        night_hold）一律忽略，免得顺手采在夜里递归进守夜。
+        """
         if not isinstance(obs, dict):
             obs = {}
         wanted = set(waterline.sweep_targets(obs))
@@ -393,6 +502,8 @@ class Cerebellum(object):
             limit = 4
         now = self._now()
         cur = skill_pack._as_xz(obs.get("position"))
+        # 敌怪/巢穴 10 格禁区。绝不为了捡木/草踩进蜘蛛网。
+        zones = skill_pack.collect_danger_zones(obs)
         rows = []
         for unit in obs.get("nearby") or []:
             if not isinstance(unit, dict):
@@ -406,6 +517,11 @@ class Cerebellum(object):
             if not pref:
                 continue
             xyz = skill_pack._xyz(unit)
+            if xyz and zones and (
+                skill_pack.point_in_danger(xyz, zones)
+                or skill_pack.segment_hits_danger(cur, xyz, zones)
+            ):
+                continue
             if xyz and self.walls is not None and hasattr(self.walls, "is_blocked"):
                 try:
                     if self.walls.is_blocked(cur, xyz, now):
@@ -419,12 +535,18 @@ class Cerebellum(object):
         reflex = None
         aborted = False
         abort_reason = ""
+        night_mode = bool(allow_night)
         for _dist, pref, unit, xyz in rows:
             if picks >= limit or pref not in wanted or _at_safe(obs, pref):
                 if _at_safe(obs, pref):
                     wanted.discard(pref)
                 continue
-            reflex = self._check_reflex(obs, clock_only=True)
+            # 夜里顺手采只认 R0。night_hold 这类 R1 在这里必须忽略，
+            # 否则一次拾取就会递归回守夜，走不动也捡不到。
+            reflex = (
+                self._check_r0_only(obs) if night_mode
+                else self._check_reflex(obs, clock_only=True)
+            )
             if reflex is not None:
                 break
             if not self._reach(obs, unit, xyz, arrive=1.2):
@@ -545,6 +667,16 @@ class Cerebellum(object):
                 )
             wood = _skill(self.registry, "woodcut")
             result = _call(wood, "execute", snap=obs)
+            if _code(result) == "UNDER_ATTACK":
+                # 5×5 连砍期间被啃掉一截血：先把这次掉血同步进观测，再当场跑脊髓。
+                # 命中就撤回家园/停手，绝不再去试砍第二棵树。
+                obs = self._sync_attack(result, obs)
+                reflex = self._check_reflex(obs, clock_only=True)
+                return self._harvest_stop(
+                    False, _reflex_stop(reflex) if reflex is not None else "REFLEX",
+                    _reflex_text(reflex) or _reason(result),
+                    chopped, log_gain, stumps, obs, reflex=reflex,
+                )
             if self._chop_succeeded(result):
                 fails = 0
                 chopped += 1
@@ -709,6 +841,23 @@ class Cerebellum(object):
                     delta={"dist": round(dist, 2)}, steps=steps,
                 )
             dest = _approach(pos, target, _SEGMENT)
+            # 直线撞进敌怪/巢穴禁区就绕。左右各 ±60°/±90° 找一个干净落点，
+            # 一个都没有就安全停下，绝不从蜘蛛巢正中间走过去。
+            zones = skill_pack.collect_danger_zones(obs)
+            if zones and (
+                skill_pack.point_in_danger(dest, zones)
+                or skill_pack.segment_hits_danger(
+                    skill_pack._as_xz(obs.get("position")), dest, zones)
+            ):
+                detour = _detour_dest(
+                    obs.get("position"), dest, zones, self.walls, self._now(),
+                )
+                if detour is None:
+                    return self._finish(
+                        "goto_landmark", False, "BLOCKED",
+                        "去地标的路被敌怪/巢穴禁区堵住，安全停下", steps=steps,
+                    )
+                dest = detour
             walked = self._walk(obs, dest, arrive=1.6, max_steps=6)
             steps += 1
             abort = self._pop_walk_abort()
@@ -763,6 +912,9 @@ class Cerebellum(object):
                 )
             made[name] = made.get(name, 0) + 1
             obs = self._observe(force=True) or obs
+            if name == "torch" and _phase_of(obs) not in ("night", "imminent_night"):
+                # 手游制造完会自动装备火把。白天/黄昏造完立刻切回斧头，别空烧耐久。
+                self._sheath_torch(obs, force_refresh=False)
         return self._finish("craft_gear", True, "DONE", "制造完成", delta={"crafted": made})
 
     def home_pitstop(self, deposit_logs=True, clear_junk=True, rest=True, max_rest_polls=25):
@@ -846,6 +998,24 @@ class Cerebellum(object):
             delta=_delta(got),
         )
 
+    def _check_r0_only(self, obs=None):
+        """只放行 R0。夜里顺手采/夜探只保命，不重入 R1 守夜或 R2 关面板。"""
+        if not isinstance(obs, dict):
+            obs = {}
+        shield = self.reflex_shield
+        if shield is None or not hasattr(shield, "evaluate"):
+            return None
+        try:
+            act = shield.evaluate(obs)
+        except Exception:
+            return None
+        if act is None or _reflex_rule(act) != "R0":
+            return None
+        self._run_reflex(act, obs)
+        if self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
+            self.hippocampus.add_stat("reflex_interrupts", 1)
+        return act
+
     def _check_reflex(self, obs=None, clock_only=False):
         """每一步、每一棵树、每一次顺手采之前。命中就执行反射并交还调用方。"""
         if not isinstance(obs, dict):
@@ -871,6 +1041,9 @@ class Cerebellum(object):
             ok = self._craft_one("torch", obs)
             if ok:
                 self._adopt(obs, force=True)
+                # 手游造完火把会自动举到手上白烧。白天/黄昏立刻换回斧头，
+                # 100% 火把存包里等天黑。
+                self._sheath_torch(obs, force_refresh=False)
                 if self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
                     self.hippocampus.add_stat("reflex_interrupts", 1)
                 return None
@@ -892,7 +1065,7 @@ class Cerebellum(object):
             # 幽灵界面没有回家按钮，点了只会空耗。停手等人工处理。
             return
         if action == "escape_home":
-            self._escape(obs)
+            self._escape(obs, act=act)
             return
         if action == "eat_recovery":
             skill = _skill(self.registry, "eat_recovery")
@@ -919,6 +1092,8 @@ class Cerebellum(object):
         if action == "prep_torch":
             if self._craft_one("torch", obs):
                 self._adopt(obs, force=True)
+                # prep_torch 只在 day/dusk 触发，造完立刻切回斧头继续干活。
+                self._sheath_torch(obs, force_refresh=False)
             return
         if action == "night_hold":
             self._night_hold(obs)
@@ -929,10 +1104,33 @@ class Cerebellum(object):
         if _code(got) == "NO_TORCH_MATERIAL":
             self._escape(obs)
             return
+        if not isinstance(obs, dict):
+            obs = {}
+        if (
+            _ok(got)
+            and self.move_skill is not None
+            and obs.get("scene_kind") == "sandbox"
+            and _equipped_prefab(obs) != "torch"
+        ):
+            # 进夜前那份 obs 还写着斧头。真机 read_fast 的 equipped 恒为 None，
+            # 这里不全量刷一次就永远不敢出门夜探。
+            self._adopt(obs, force=True)
         for _i in range(self.max_night_polls):
             if self._night_poll_abort(obs, skill, poll_idx=_i):
                 return
-            if self.night_poll_s > 0:
+            # 手里是上一轮剩的半残火把就先续满再出门，别拿 42% 硬走一段前沿。
+            if self._pre_roam_relight(obs, skill):
+                return
+            roamed = False
+            if self._can_night_roam(obs):
+                roamed = True
+                before = skill_pack._as_xz(obs.get("position"))
+                if self._night_roam_step(obs, skill):
+                    return
+                # 前沿走不动时别空转：真机 force observe 一次就是一次全量截图。
+                if before == skill_pack._as_xz(obs.get("position")) and self.night_poll_s > 0:
+                    time.sleep(self.night_poll_s)
+            if not roamed and self.night_poll_s > 0:
                 time.sleep(self.night_poll_s)
             clock = self._clock_only()
             if not isinstance(clock, dict):
@@ -946,7 +1144,144 @@ class Cerebellum(object):
                 self._sheath_torch_at_dawn(obs)
                 return
 
-    def _escape(self, obs):
+    def _can_night_roam(self, obs):
+        """夜探前置全过才出门：手里真举着健康火把、有余量、血厚、没有 R0。
+
+        离线 dummy mock 常常没改 equipped（还是斧头），这里返回 False，
+        守夜退回原来的原地巡检，旧单测行为不变。
+        """
+        if not isinstance(obs, dict):
+            return False
+        if self.move_skill is None or self.explorer is None:
+            return False
+        if obs.get("scene_kind") != "sandbox":
+            return False
+        if _equipped_prefab(obs) != "torch":
+            return False
+        if _torch_fading(obs):
+            return False
+        hand_dur = _hand_torch_dur(obs)
+        bag_dur = _best_bag_torch_dur(obs)
+        mats_ok = (
+            waterline.carried_count(obs, "cutgrass") >= 2
+            and waterline.carried_count(obs, "twigs") >= 2
+        )
+        if hand_dur is not None:
+            # 硬底线：手里那根 ≤55% 就绝不出门，哪怕随时能续料。半残火把只够
+            # 三十秒上下，一段前沿没走完就要熄火挨查理。
+            if hand_dur <= _NIGHT_ROAM_MIN_TORCH:
+                return False
+        elif not (mats_ok or (bag_dur is not None and bag_dur > _TORCH_RELIGHT)):
+            # 离线 mock 常常不写耐久。这时仍要有续料或满一把备用才敢出门。
+            return False
+        hp = _num(obs.get("hp", obs.get("health")))
+        if hp is not None and hp <= _NIGHT_HP + 20:
+            return False
+        if self._walk_abort_reason(obs) is not None:
+            return False
+        return True
+
+    def _night_roam_step(self, obs, skill):
+        """黑夜持火把走一段前沿：开雾、登记树林、顺手捡料。True 表示收摊回上层。
+
+        单段短步（1 次尝试、最多 3 步，约 7~9 秒）。绝不 3 方向连走 45 秒不查火把：
+        半残火把在路上烧到 0% 就是熄火挨查理。
+        """
+        self._night_roam_active = True
+        try:
+            self._step_frontier(obs, max_attempts=1, max_steps=3)
+            abort = self._pop_walk_abort()
+            if abort is not None:
+                # R0 已经在 _walk 里跑过（回家/死亡停手），这里只收摊。
+                self._sync_explorer()
+                return True
+            self._sync_explorer()
+            self._adopt(obs, force=True)
+            if self._check_r0_only(obs) is not None:
+                return True
+            scene = obs.get("scene_kind")
+            if scene and scene != "sandbox":
+                # 一刷发现已经不在沙盒（被撤离或回城），别再捡也别再记。
+                return True
+            # 开雾顺手记树林。黑夜只登记，绝不砍树。
+            trees = obs.get("choppable_trees") or []
+            n_trees = len(trees) if isinstance(trees, list) else 0
+            if self.hippocampus is not None and hasattr(self.hippocampus, "record_forest"):
+                self.hippocampus.record_forest(obs.get("position"), n_trees, now=self._now())
+            if self.explorer is not None:
+                self.explorer.mark_pos(obs.get("position"), n_trees)
+            self._sync_explorer()
+            if _torch_fading(obs):
+                if self._relight_night_torch(obs, skill):
+                    return True
+            free = _free_slots(obs)
+            hand_dur = _hand_torch_dur(obs)
+            # 走完这一步火把可能只剩半格。还得 >50% 才敢停下来捡 1 件：
+            # 每次夜探最多顺手 1 件，捡完立刻复查火把与时钟，别边走边烧到灭。
+            if (
+                (hand_dur is None or hand_dur > _NIGHT_SWEEP_MIN_TORCH)
+                and not _torch_fading(obs)
+                and _equipped_prefab(obs) == "torch"
+                and (free is None or free > 2)
+            ):
+                got = self.sweep_nearby(obs, radius=8.0, max_picks=1, allow_night=True)
+                if _got_stop(got) is not None:
+                    return True
+                fresh = got.get("obs") if isinstance(got, dict) else None
+                if isinstance(fresh, dict) and fresh:
+                    obs = fresh
+                if _torch_fading(obs) and self._relight_night_torch(obs, skill):
+                    return True
+            return False
+        finally:
+            self._night_roam_active = False
+
+    def _pre_roam_relight(self, obs, skill):
+        """出门前主动把半残火把续满。True 表示没料可续、已经收摊回家。
+
+        刚进夜时手上常是上一轮剩的 40% 上下残把，硬走出去一段前沿就烧完了。
+        ≤55% 且包里有料/有满把备用时，掉到 45% 以下就先换一根满血再判断能不能夜探。
+        """
+        if self.move_skill is None or not isinstance(obs, dict):
+            return False
+        if obs.get("scene_kind") != "sandbox":
+            return False
+        if _equipped_prefab(obs) != "torch":
+            return False
+        hand_dur = _hand_torch_dur(obs)
+        if hand_dur is None or hand_dur > _NIGHT_ROAM_MIN_TORCH:
+            return False
+        mats_ok = (
+            waterline.carried_count(obs, "cutgrass") >= 2
+            and waterline.carried_count(obs, "twigs") >= 2
+        )
+        bag_dur = _best_bag_torch_dur(obs)
+        spare_ok = bag_dur is not None and bag_dur > _NIGHT_ROAM_MIN_TORCH
+        if not mats_ok and not spare_ok:
+            return False
+        if hand_dur > _TORCH_RELIGHT + 10:
+            return False
+        return self._relight_night_torch(obs, skill)
+
+    def _relight_night_torch(self, obs, skill):
+        """夜探途中火把见底：现场续造/换把。没料就撤。True 表示该收摊。"""
+        got = _call(skill, "execute", snap=obs)
+        if _code(got) == "NO_TORCH_MATERIAL":
+            self._escape(obs)
+            return True
+        self._adopt(obs, force=True)
+        return False
+
+    def _escape(self, obs, act=None):
+        """选项 A：先反向狂奔脱战，再安全回城。
+
+        贴脸被咬时直接读条回家，读条那几秒还在蜘蛛网里挨咬。先朝威胁合斥力
+        反方向拉开约 15 格，脱离蛛网与仇恨，再走 escape_home。
+        act=None 的旧调用方行为不变，只在视野里真有近敌时才多跑一段。
+        """
+        params = _reflex_params(act)
+        if params.get("flee") or _danger_near(obs, _FLEE_NEAR_RADIUS):
+            self._flee_from_danger(obs, act)
         skill = _skill(self.registry, "escape_home")
         if skill is not None and hasattr(skill, "escape_home"):
             _call(skill, "escape_home", snap=obs)
@@ -955,6 +1290,80 @@ class Cerebellum(object):
         if self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
             self.hippocampus.add_stat("escapes", 1)
         self._invalidate()
+
+    def _flee_from_danger(self, obs, act=None):
+        """朝威胁合斥力反方向拉开 ~15 格。绝不传 abort_fn，别被同一条 R0 自我打断。"""
+        if self.move_skill is None or not isinstance(obs, dict):
+            return None
+        if obs.get("scene_kind") != "sandbox":
+            return None
+        hp = _num(obs.get("hp", obs.get("health")))
+        if hp is not None and hp <= 0:
+            return None
+        cur = skill_pack._as_xz(obs.get("position"))
+        if cur is None:
+            return None
+        threats = self._threat_points(obs, act)
+        if not threats:
+            return None
+        rx = 0.0
+        rz = 0.0
+        for tx, tz in threats:
+            scale = max(math.hypot(cur[0] - tx, cur[1] - tz), 0.5)
+            rx += (cur[0] - tx) / scale
+            rz += (cur[1] - tz) / scale
+        norm = math.hypot(rx, rz)
+        if norm > 1e-6:
+            dest = [
+                cur[0] + (rx / norm) * _FLEE_JUMP, 0.0,
+                cur[1] + (rz / norm) * _FLEE_JUMP,
+            ]
+        else:
+            # 被围在正中间、合斥力抵消：8 个方向里挑离最近威胁最远且不撞墙的。
+            dest = self._flee_spread_dest(cur, threats)
+        if dest is None:
+            return None
+        walked = skill_pack._walk(
+            self.move_skill, obs.get("position"), dest, arrive=2.0,
+            pos_fn=lambda: self._live_position(obs, obs.get("position")),
+            max_steps=3,
+        )
+        self._land(obs, walked, dest)
+        return dest
+
+    def _threat_points(self, obs, act=None):
+        """近距威胁坐标 [(x, z), ...]。反射给的 threat_pos + 视野 14 格内的敌人。"""
+        pts = []
+        params = _reflex_params(act)
+        given = skill_pack._as_xz(params.get("threat_pos"))
+        if given is not None:
+            pts.append(given)
+        cur = skill_pack._as_xz(obs.get("position")) if isinstance(obs, dict) else None
+        for tx, tz in _danger_points(obs):
+            if cur is not None and math.hypot(cur[0] - tx, cur[1] - tz) > _THREAT_NEAR_RADIUS:
+                continue
+            if (tx, tz) not in pts:
+                pts.append((tx, tz))
+        return pts
+
+    def _flee_spread_dest(self, cur, threats):
+        """合斥力为 0 时的兜底：8 个方向里选离最近威胁最远、且不撞墙的 15 格落点。"""
+        now = self._now()
+        best = None
+        best_score = None
+        for i in range(8):
+            angle = math.radians(45.0 * i)
+            dest = [
+                cur[0] + math.cos(angle) * _FLEE_JUMP, 0.0,
+                cur[1] + math.sin(angle) * _FLEE_JUMP,
+            ]
+            if _wall_blocked(self.walls, cur, dest, now):
+                continue
+            near = min(math.hypot(dest[0] - tx, dest[2] - tz) for tx, tz in threats)
+            if best_score is None or near > best_score + 1e-9:
+                best_score = near
+                best = dest
+        return best
 
     def _try_recraft_axe(self, obs):
         twigs = waterline.carried_count(obs, "twigs")
@@ -1013,6 +1422,36 @@ class Cerebellum(object):
                 self.hippocampus.add_stat("stumps_dug", dug)
         return gain, dug
 
+    def _sync_attack(self, result, obs):
+        """砍树途中掉血：把 WoodcutSkill 的 hp/hp_drop 补进观测，再强制刷新一次。
+
+        真机快照只报当前血量、不报这一次掉了多少，所以 delta 里的 hp_drop
+        要显式补回去，否则脊髓看不到「突发掉血」，砍树宏会一直砍到死。
+        """
+        delta = _delta(result)
+        hp = _num(delta.get("hp"))
+        drop = _num(delta.get("hp_drop"))
+        if isinstance(obs, dict):
+            if hp is not None:
+                obs["hp"] = hp
+            if drop is not None and drop > 0:
+                obs["hp_drop"] = drop
+        fresh = None
+        try:
+            fresh = self._observe(force=True)
+        except Exception:
+            fresh = None
+        if isinstance(fresh, dict) and fresh:
+            obs = fresh
+        if not isinstance(obs, dict):
+            obs = {}
+        if hp is not None and _num(obs.get("hp", obs.get("health"))) is None:
+            obs["hp"] = hp
+        have = _num(obs.get("hp_drop"))
+        if drop is not None and drop >= _ACUTE_HP_DROP and (have is None or have < drop):
+            obs["hp_drop"] = drop
+        return obs
+
     def _explore_done(self, obs, mode, focus):
         trees = obs.get("choppable_trees") or []
         n_trees = len(trees) if isinstance(trees, list) else 0
@@ -1037,56 +1476,76 @@ class Cerebellum(object):
                 return False
         return True
 
-    def _sheath_torch_at_dawn(self, obs):
-        """天亮了还举着火把，包里有斧就切回去，省火把耐久。失败静默。"""
+    def _sheath_torch(self, obs, force_refresh=False):
+        """非夜晚把火把收回包里换上斧头。失败静默，绝不抛异常。
+
+        force_refresh=True 用于天亮那一刻：真机 read_fast 的 equipped 恒为 None，
+        旧 obs 又可能还没同步到 torch，两边都没给非空装备时全量刷一次再判断。
+        夜里或临夜一律拒收——收火把等于喂查理。
+        """
         try:
-            fast = None
-            sens = self.sensory
-            reader = getattr(sens, "read_fast", None) if sens is not None else None
-            if callable(reader):
-                try:
-                    got = reader()
-                except Exception:
-                    got = None
-                if isinstance(got, dict):
-                    fast = got
-            hands = []
-            for snap in (fast, obs):
-                pref = _equipped_prefab(snap)
-                if pref:
-                    hands.append(pref)
+            if not isinstance(obs, dict):
+                obs = {}
+            if _phase_of(obs) in ("night", "imminent_night"):
+                return False
+            fast = self._read_fast()
+            hands = [_equipped_prefab(snap) for snap in (fast, obs)]
+            if force_refresh and not any(hands):
+                self._adopt(obs, force=True)
+                fast = self._read_fast()
+                hands = [_equipped_prefab(snap) for snap in (fast, obs)]
             if "torch" not in hands:
-                return
-            axe_name = None
+                return False
+            axe_name = ""
             for name in ("goldenaxe", "axe"):
-                if waterline.carried_count(obs, name) > 0 or waterline.carried_count(fast, name) > 0:
+                if (
+                    waterline.carried_count(obs, name) > 0
+                    or waterline.carried_count(fast, name) > 0
+                ):
                     axe_name = name
                     break
             if not axe_name:
-                return
-            reg = self.registry
-            getter = getattr(reg, "get", None) if reg is not None else None
-            if not callable(getter):
-                return
-            skill = getter("equip")
+                return False
+            skill = _skill(self.registry, "equip")
             if skill is None or not hasattr(skill, "execute"):
-                return
-            skill.execute(axe_name, snap=obs if isinstance(obs, dict) else None)
+                return False
+            skill.execute(axe_name, snap=obs)
+            return True
         except Exception:
-            return
+            return False
 
-    def _step_frontier(self, obs):
-        """撞海崖当场标封锁并换向，同一步最多 3 个方向。"""
+    def _sheath_torch_at_dawn(self, obs):
+        """天亮了还举着火把，包里有斧就切回去，省火把耐久。失败静默。"""
+        return self._sheath_torch(obs, force_refresh=True)
+
+    def _step_frontier(self, obs, max_attempts=3, max_steps=6):
+        """撞海崖当场标封锁并换向，同一步最多 max_attempts 个方向。
+
+        白天默认 3 次尝试 × 6 步；黑夜夜探传 (1, 3) 只走一段短步，
+        走完立刻回去复查火把耐久。
+        """
         now = self._now()
         moved = False
-        for _attempt in range(3):
+        try:
+            attempts = max(1, int(max_attempts))
+        except (TypeError, ValueError):
+            attempts = 3
+        try:
+            steps = max(1, int(max_steps))
+        except (TypeError, ValueError):
+            steps = 6
+        for _attempt in range(attempts):
             if self.explorer is None:
                 return False
             pos = obs.get("position")
-            dest = self.explorer.next_frontier(pos, self.walls, now)
+            # 白天探图、专程补货、黑夜持火把夜探全部走同一条路：自动绕开敌怪与巢穴。
+            zones = skill_pack.collect_danger_zones(obs)
+            dest = self.explorer.next_frontier(
+                pos, self.walls, now, danger_zones=zones,
+            )
             if dest is None:
                 return moved
-            walked = self._walk(obs, dest, arrive=2.5, max_steps=6)
+            walked = self._walk(obs, dest, arrive=2.5, max_steps=steps)
             if _walk_aborted(walked):
                 # 脊髓截断：摇杆已停，_walk 已经跑过反射。标志留给调用方收。
                 return False
@@ -1177,6 +1636,9 @@ class Cerebellum(object):
 
     def _walk_abort_reflex(self, obs):
         try:
+            if getattr(self, "_night_roam_active", False):
+                # 夜探中断只补 R0。血/痛觉一次性标记清掉后不能再评估成 R1 守夜。
+                return self._check_r0_only(obs)
             return self._check_reflex(obs, clock_only=True)
         except Exception:
             return None
@@ -1401,6 +1863,10 @@ class Cerebellum(object):
         if isinstance(hostiles, list):
             obs["hostiles"] = hostiles
             merged = True
+        nests = fresh.get("hostile_nests")
+        if isinstance(nests, list):
+            obs["hostile_nests"] = nests
+            merged = True
         return merged
 
     def _read_nearby(self):
@@ -1433,6 +1899,7 @@ class Cerebellum(object):
         return {
             "nearby": snap.get("nearby"),
             "hostiles": snap.get("hostiles"),
+            "hostile_nests": snap.get("hostile_nests"),
         }
 
     def _read_fast(self):
@@ -1571,6 +2038,50 @@ def _equipped_prefab(snap):
     if isinstance(eq, dict):
         return str(eq.get("prefab") or eq.get("name") or "")
     return ""
+
+
+def _phase_of(snap):
+    """当前相位：clock.phase 优先，其次 time_phase。"""
+    if not isinstance(snap, dict):
+        return ""
+    clock = snap.get("clock")
+    if isinstance(clock, dict) and clock.get("phase"):
+        return str(clock.get("phase"))
+    return str(snap.get("time_phase") or "")
+
+
+def _hand_torch_dur(snap):
+    """手里那根火把的已知耐久。不是火把或读不到就 None。"""
+    if not isinstance(snap, dict):
+        return None
+    eq = snap.get("equipped")
+    if isinstance(eq, dict):
+        if str(eq.get("prefab") or eq.get("name") or "") != "torch":
+            return None
+        for key in ("dur", "durability", "left", "useLeft", "uses"):
+            if eq.get(key) is not None:
+                return _num(eq.get(key))
+        return _num(snap.get("equipped_dur"))
+    if eq == "torch":
+        return _num(snap.get("equipped_dur"))
+    return None
+
+
+def _best_bag_torch_dur(snap):
+    """背包里（不含手上）耐久最高的备用火把。没有就 None。"""
+    items = snap.get("inventory_items") if isinstance(snap, dict) else None
+    if not isinstance(items, list):
+        return None
+    best = None
+    for it in items:
+        if not isinstance(it, dict) or str(it.get("prefab") or "") != "torch":
+            continue
+        dur = _num(it.get("dur", it.get("durability")))
+        if dur is None:
+            continue
+        if best is None or dur > best:
+            best = dur
+    return best
 
 
 def _torch_fading(fast):
