@@ -194,11 +194,21 @@ def _in_sandbox(obs):
 
 
 def _fast_hostile(unit):
-    """猎犬/火猎犬/冰猎犬/爬行暗影怪/尖牙暗影怪：跑得比 4.5 格反应快。"""
+    """猎犬/火猎犬/冰猎犬/爬行暗影怪/尖牙暗影怪：跑得比 4.5 格反应快。
+
+    手游 prefab 带 _build/_mob/_monster 后缀（hound_build / firehound_build），
+    去掉引擎后缀再比，否则高速怪按 4.5 格反应，来不及撤。
+    """
     if not isinstance(unit, dict):
         return False
     prefab = str(unit.get("prefab") or "").strip().lower()
-    return prefab in FAST_HOSTILE_PREFABS
+    if not prefab:
+        return False
+    if prefab in FAST_HOSTILE_PREFABS:
+        return True
+    import domain_kb
+    stem = domain_kb.engine_prefab(prefab)
+    return bool(stem) and stem in FAST_HOSTILE_PREFABS
 
 
 def _flee_limit(unit):

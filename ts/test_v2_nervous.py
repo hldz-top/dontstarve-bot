@@ -14,6 +14,7 @@ os.environ["DS_COORDS_NO_PROBE"] = "1"
 
 import clock
 import cortex
+import domain_kb
 import hippocampus
 import muscle_memory
 import reflex_shield
@@ -458,10 +459,12 @@ class WaterlineTests(unittest.TestCase):
         text = waterline.format_brief(waterline.evaluate_waterlines(snap))
         self.assertEqual(text, "草12(顺) 枝40(满) 燧5(顺)")
         self.assertEqual(waterline.replenish_target("cutgrass"), 16)
-        self.assertEqual(waterline.replenish_target("twigs"), 16)
-        self.assertEqual(waterline.replenish_target("flint"), 6)
+        self.assertEqual(waterline.replenish_target("twigs"), 30)
+        self.assertEqual(waterline.replenish_target("flint"), 20)
         self.assertEqual(waterline.replenish_target("log"), 12)
         self.assertEqual(waterline.DEFAULT_WATERLINES["flint"]["safe"], 40)
+        self.assertEqual(waterline.DEFAULT_WATERLINES["twigs"]["safe"], 40)
+        self.assertEqual(waterline.DEFAULT_WATERLINES["cutgrass"]["safe"], 40)
         self.assertIn("燧<3", cortex.SYSTEM_PROMPT)
         self.assertNotIn("燧<8", cortex.SYSTEM_PROMPT)
 
@@ -1484,25 +1487,28 @@ class CerebellumTests(unittest.TestCase):
         walked_f = [(round(p[0], 1), round(p[1], 1)) for p in move_f.calls]
         self.assertNotIn((19.0, 0.0), walked_f)
 
-    def test_replenish_met_at_flint_target_not_twenty(self):
-        short = {"inventory": {"flint": 5, "cutgrass": 16, "twigs": 16}}
-        met = {"inventory": {"flint": 6, "cutgrass": 16, "twigs": 16}}
+    def test_replenish_met_at_flint_target_twenty_and_twigs_thirty(self):
+        short = {"inventory": {"flint": 19, "cutgrass": 16, "twigs": 29}}
+        met = {"inventory": {"flint": 20, "cutgrass": 16, "twigs": 30}}
         cb, _hip = _cb(_World(_sandbox()), {})
         self.assertFalse(cb._replenish_met(short, ["flint"]))
         self.assertTrue(cb._replenish_met(met, ["flint"]))
+        self.assertFalse(cb._replenish_met({"inventory": {"flint": 6}}, ["flint"]))
+        self.assertFalse(cb._replenish_met({"inventory": {"twigs": 29}}, ["twigs"]))
+        self.assertTrue(cb._replenish_met({"inventory": {"twigs": 30}}, ["twigs"]))
         self.assertFalse(cb._replenish_met({"inventory": {"cutgrass": 15}}, None))
         self.assertTrue(cb._replenish_met(
-            {"inventory": {"cutgrass": 16, "twigs": 16, "flint": 6}}, None,
+            {"inventory": {"cutgrass": 16, "twigs": 30, "flint": 20}}, None,
         ))
         world = _World(_sandbox(
-            inventory={"cutgrass": 20, "twigs": 20, "flint": 6, "axe": 1, "log": 0},
+            inventory={"cutgrass": 20, "twigs": 30, "flint": 20, "axe": 1, "log": 0},
             nearby=[],
             choppable_trees=[],
         ))
         cb_done, _hip_done = _cb(world, {}, now=1000.0)
         got = cb_done.explore_and_replenish(mode="replenish", focus=["flint"], max_steps=4)
         self.assertEqual(got.stop_reason, "DONE")
-        self.assertEqual(waterline.carried_count(world.snap, "flint"), 6)
+        self.assertEqual(waterline.carried_count(world.snap, "flint"), 20)
 
     def test_home_pitstop_deposit_junk_rest_and_wrong_scene(self):
         home = _World(_home(
@@ -4403,6 +4409,394 @@ class NightRoamTorchFloorTests(unittest.TestCase):
         self.assertFalse(any((hip.stats.get("swept") or {}).values()))
 
 
+class _WoodWalk(object):
+    """砍树选树走位记录器。不连 adb，也不改世界坐标。"""
+
+    def __init__(self):
+        self.calls = []
+
+    def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+        z = target[2] if len(target) > 2 else target[1]
+        self.calls.append((round(float(target[0]), 2), round(float(z), 2)))
+        return {"ok": True, "arrived": True, "dist": 0.4}
+
+
+class PlanBSpiderWoodcutTests(unittest.TestCase):
+    """第 9c 轮实机：手游 prefab 带 _build/_cocoon，站蜘蛛网上砍树被啃死。
+
+    1) domain_kb 只做精确匹配，spider_build 漏判成 hostiles: []；
+    2) WoodcutSkill 25 秒连砍从不看血，被啃到 20 才切脊髓；
+    3) 砍到上限树还在就 TIMEOUT，丢下满地原木。
+    """
+
+    def test_mobile_prefab_suffixes_and_nest_helpers(self):
+        for name in ("spider_build", "hound_build", "firehound_build",
+                     "icehound_build", "crawlinghorror_build", "terrorbeak_build",
+                     "spider", "spider_warrior", "hound", "tentacle", "merm",
+                     "tallbird", "killerbee", "treeguard_build", "leif_build"):
+            self.assertTrue(domain_kb.is_hostile(name), name)
+        # 静态巢穴/掉落物/中立单位/地上资源都不许当移动怪，否则路过就回家。
+        for name in ("spider_cocoon", "spiderden", "spiderden_1", "spidergland",
+                     "spidereggsack", "spiderhat", "houndstooth", "houndmound",
+                     "tentaclespike", "mermhouse", "tallbirdegg", "tallbirdnest",
+                     "robin_build", "flint", "butterfly", "rabbit", "flower", ""):
+            self.assertFalse(domain_kb.is_hostile(name), name)
+        # 海象牙、熊獾皮、猎犬哨这类躺在地上的战利品不是活怪。
+        for name in ("walrus_tusk", "walrushat", "bearger_fur", "beargervest",
+                     "houndwhistle", "tentacleswhip", "deerclops_eyeball",
+                     "krampus_sack", "dragonflychest", "mermhead",
+                     "spider_hat", "tentacle_spike", "hound_tooth",
+                     "spider_gland", "COCOON_BUILD_SPIDERDEN"):
+            self.assertFalse(domain_kb.is_hostile(name), name)
+        for name in ("spider_cocoon", "spiderden", "spiderden_1", "spiderden_2",
+                     "spiderden_3", "SPIDERDEN_BUILD", "spider_cocoon_build",
+                     "wasphive", "houndmound", "mermhouse", "tallbirdnest"):
+            self.assertTrue(domain_kb.is_hostile_nest(name), name)
+        self.assertFalse(domain_kb.is_hostile_nest("spider_build"))
+        self.assertFalse(domain_kb.is_hostile_nest("flint"))
+        self.assertEqual(domain_kb.engine_prefab("spider_build"), "spider")
+        self.assertEqual(domain_kb.engine_prefab("SPIDER_MONSTER"), "spider")
+
+    def test_reflex_flees_mobile_variants_but_not_static_nest(self):
+        shield = reflex_shield.ReflexShield()
+        spider = _healthy(hp=140, hostiles=[], nearby=[{
+            "prefab": "spider_build", "cls": "UnitCreature",
+            "dist": 2.5, "x": 2.5, "z": 0.0,
+        }])
+        act = shield.evaluate(spider)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+
+        # hound_build 是高速怪：10 格就要撤，4.5 格来不及。
+        hound = {
+            "prefab": "hound_build", "cls": "UnitCreature",
+            "dist": 10.0, "x": 10.0, "z": 0.0,
+        }
+        self.assertEqual(reflex_shield._flee_limit(hound), 12.0)
+        act = shield.evaluate(_healthy(hp=140, hostiles=[], nearby=[hound]))
+        self.assertIsNotNone(act)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+        for name in ("firehound_build", "icehound_build",
+                     "crawlinghorror_build", "terrorbeak_build"):
+            self.assertEqual(reflex_shield._flee_limit({
+                "prefab": name, "cls": "UnitCreature", "dist": 10.0,
+            }), 12.0, name)
+
+        # 静态蜘蛛巢不是移动怪：站在 3.5 格不动，不触发逃跑。
+        cocoon = _healthy(hp=140, hostiles=[], nearby=[{
+            "prefab": "spider_cocoon", "cls": "UnitCreature",
+            "dist": 3.5, "x": 3.5, "z": 0.0,
+        }])
+        self.assertIsNone(shield.evaluate(cocoon))
+
+    def _skill(self, snap, state, read_fast, read_full, walk=None, equip=None):
+        def tap(x, y=None):
+            if (x, y) == (1904, 660):
+                state["swings"] += 1
+            elif (x, y) == (1980, 845):
+                state["log"] += 1
+
+        def fast():
+            return read_fast(state)
+
+        def full():
+            return read_full(state)
+
+        return SP.WoodcutSkill(
+            tap_fn=tap, read_fast_fn=fast, read_full_fn=full,
+            move_skill=walk, equip_skill=equip, swing_sleep=0,
+            btn_fn=lambda name: (1904, 660) if name == "chop" else (1980, 845),
+        )
+
+    def test_woodcut_skips_trees_near_nest_and_monster(self):
+        near_cocoon = _tree(1, 2, 0)
+        near_spider = _tree(2, -2, 0)
+        safe = _tree(3, 30, 0)
+        snap = {
+            "scene_kind": "sandbox",
+            "hp": 140,
+            "position": [0.0, 0.0, 0.0],
+            "equipped": {"prefab": "axe", "dur": 100},
+            "inventory": {"axe": 1, "log": 0},
+            "nearby": [
+                _unit(50, "spider_cocoon", 3, 0, 3.0),
+                _unit(51, "spider_build", -4, 0, 4.0),
+            ],
+            "choppable_trees": [near_cocoon, near_spider, safe],
+        }
+        state = {"swings": 0, "log": 0}
+
+        def read_fast(st):
+            return {
+                "scene_kind": "sandbox", "hp": 140,
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "tree_present": st["swings"] < 5,
+            }
+
+        def read_full(st):
+            fallen = st["swings"] >= 5
+            return {
+                "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0],
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "inventory": {"axe": 1, "log": st["log"]},
+                "choppable_trees": [] if fallen else [safe],
+                "nearby": [{"prefab": "log", "x": 30.4, "z": 0.0, "dist": 0.4}] if fallen else [],
+            }
+
+        walk = _WoodWalk()
+        skill = self._skill(snap, state, read_fast, read_full, walk=walk)
+        result = skill.execute(dict(snap))
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        self.assertEqual(result.delta["swings"], 5)
+        # 只朝 30 格外的安全树走，绝不站到蜘蛛巢/蜘蛛身上砍。
+        self.assertEqual(walk.calls[0], (30.0, 0.0))
+        self.assertNotIn((2.0, 0.0), walk.calls)
+        self.assertNotIn((-2.0, 0.0), walk.calls)
+        self.assertEqual(state["log"], 1)
+
+        # 周围每棵树都在巢穴 8 格内：不漫游、不乱砍，直接 NO_TARGET。
+        near_only = {
+            "scene_kind": "sandbox",
+            "hp": 140,
+            "position": [0.0, 0.0, 0.0],
+            "equipped": {"prefab": "axe", "dur": 100},
+            "inventory": {"axe": 1, "log": 0},
+            "nearby": [_unit(50, "spider_cocoon", 1, 0, 1.0)],
+            "choppable_trees": [_tree(1, 2, 0), _tree(2, -2, 0)],
+        }
+        state2 = {"swings": 0, "log": 0}
+        walk2 = _WoodWalk()
+        skill2 = self._skill(near_only, state2, read_fast, read_full, walk=walk2)
+        blocked = skill2.execute(dict(near_only))
+        self.assertFalse(blocked.ok)
+        self.assertEqual(blocked.code, "NO_TARGET")
+        self.assertEqual(state2["swings"], 0)
+        self.assertEqual(walk2.calls, [])
+
+    def test_woodcut_aborts_batch_on_hp_drop_or_low_hp(self):
+        target = _tree(1, 3, 0)
+        snap = {
+            "scene_kind": "sandbox",
+            "hp": 140,
+            "position": [0.0, 0.0, 0.0],
+            "equipped": {"prefab": "axe", "dur": 100},
+            "inventory": {"axe": 1, "log": 0},
+            "choppable_trees": [target],
+        }
+
+        def rig(hp_after_first_batch):
+            state = {"swings": 0, "log": 0}
+
+            def read_fast(st):
+                # 真机快读就是一张快门：hp + 斧头耐久，没有 nearby。
+                hp = 140 if st["swings"] <= 0 else hp_after_first_batch
+                return {
+                    "scene_kind": "sandbox", "hp": hp,
+                    "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                    "tree_present": True,
+                }
+
+            def read_full(st):
+                return {
+                    "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0],
+                    "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                    "inventory": {"axe": 1, "log": st["log"]},
+                    "choppable_trees": [target], "nearby": [],
+                }
+
+            return state, read_fast, read_full
+
+        # 第 1 批 5 刀后 140 → 125（掉 15）：立刻中断，不砍第 2 批。
+        state, read_fast, read_full = rig(125)
+        skill = self._skill(snap, state, read_fast, read_full, walk=_WoodWalk())
+        result = skill.execute(dict(snap))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "UNDER_ATTACK")
+        self.assertFalse(result.retryable)
+        self.assertEqual(result.delta["swings"], 5)
+        self.assertEqual(state["swings"], 5)
+        self.assertEqual(result.delta["hp"], 125.0)
+        self.assertEqual(result.delta["hp_drop"], 15.0)
+        self.assertIn("hp=125", result.reason)
+
+        # 掉到 55（≤60）：同样是 UNDER_ATTACK。
+        state, read_fast, read_full = rig(55)
+        skill = self._skill(snap, state, read_fast, read_full, walk=_WoodWalk())
+        result = skill.execute(dict(snap))
+        self.assertEqual(result.code, "UNDER_ATTACK")
+        self.assertEqual(state["swings"], 5)
+        self.assertEqual(result.delta["hp_drop"], 85.0)
+
+        # 只掉 5 点、还在 60 以上：不能误报，继续砍到树倒。
+        state = {"swings": 0, "log": 0}
+
+        def read_fast_small(st):
+            hp = 140 if st["swings"] <= 0 else 135
+            return {
+                "scene_kind": "sandbox", "hp": hp,
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "tree_present": st["swings"] < 10,
+            }
+
+        def read_full_small(st):
+            fallen = st["swings"] >= 10
+            return {
+                "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0],
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "inventory": {"axe": 1, "log": st["log"]},
+                "choppable_trees": [] if fallen else [target],
+                "nearby": [{"prefab": "log", "x": 3.4, "z": 0.0, "dist": 0.4}] if fallen else [],
+            }
+
+        skill = self._skill(snap, state, read_fast_small, read_full_small, walk=_WoodWalk())
+        result = skill.execute(dict(snap))
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        self.assertEqual(result.delta["swings"], 10)
+
+    def test_harvest_forest_under_attack_escapes_home_without_second_tree(self):
+        trees = [_tree(1, 2, 0), _tree(2, 3, 0), _tree(3, 4, 0)]
+        # 刷新后的整份快照只报当前血 125，不会报「这一次掉了 15」。
+        world = _World(_sandbox(
+            hp=125,
+            choppable_trees=trees,
+            inventory={"axe": 1, "log": 0, "twigs": 10, "flint": 10, "cutgrass": 10},
+        ))
+        calls = []
+
+        def wood_fn(snap=None, **kwargs):
+            calls.append(1)
+            return _res(
+                False, "UNDER_ATTACK", "砍树途中掉血/低血(hp=125)，立刻中断保命",
+                delta={"swings": 5, "hp": 125, "hp_drop": 15},
+            )
+
+        wood = _FnSkill(wood_fn, "woodcut")
+        escape = _FnSkill(name="escape_home")
+        cb, hip = _cb(world, {"woodcut": wood, "escape_home": escape})
+        got = cb.harvest_forest(target_logs=40, max_trees=5)
+        # 只砍了 1 次：收到 UNDER_ATTACK 立刻交回脊髓，绝不再试砍第二棵树。
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(wood.calls), 1)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.stop_reason, "REFLEX")
+        self.assertIsNotNone(got.reflex)
+        self.assertEqual(got.reflex.rule_id, "R0")
+        self.assertEqual(got.reflex.action, "escape_home")
+        # 快照没有 hp_drop，靠 delta 的 -15 补上才触发「突发掉血」。
+        self.assertEqual(got.reflex.params.get("hp_drop"), 15)
+        self.assertEqual(len(escape.calls), 1)
+        self.assertGreaterEqual(hip.stats.get("reflex_interrupts", 0), 1)
+        self.assertIn("掉血", got.summary)
+        self.assertEqual(got.delta["trees"], 0)
+
+        # 刷新后已经 55 血：低血也当场撤，仍只砍一次。
+        low = _World(_sandbox(
+            hp=55,
+            choppable_trees=list(trees),
+            inventory={"axe": 1, "log": 0, "twigs": 10, "flint": 10, "cutgrass": 10},
+        ))
+        escape_low = _FnSkill(name="escape_home")
+        cb_low, _hip_low = _cb(
+            low, {"woodcut": _FnSkill(wood_fn, "woodcut"), "escape_home": escape_low},
+        )
+        got_low = cb_low.harvest_forest(target_logs=40, max_trees=5)
+        self.assertEqual(got_low.stop_reason, "REFLEX")
+        self.assertEqual(got_low.reflex.action, "escape_home")
+        self.assertEqual(len(escape_low.calls), 1)
+        self.assertIn("hp=55", got_low.reflex.reason)
+
+    def test_woodcut_max_batches_picks_ground_logs_then_timeout(self):
+        target = _tree(1, 3, 0)
+        snap = {
+            "scene_kind": "sandbox",
+            "hp": 140,
+            "position": [0.0, 0.0, 0.0],
+            "equipped": {"prefab": "axe", "dur": 100},
+            "inventory": {"axe": 1, "shovel": 1, "log": 0},
+            "choppable_trees": [target],
+        }
+        stump = {"prefab": "evergreen_stump", "actions": [11], "x": 3.0, "z": 0.0, "dist": 0.5}
+
+        class _Equip(object):
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, prefab, snap=None, **kwargs):
+                self.calls.append(prefab)
+                return _res(reason="换上 %s" % prefab)
+
+        def read_fast_of(st):
+            return {
+                "scene_kind": "sandbox", "hp": 140,
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "tree_present": True,
+            }
+
+        # 树一直不倒，但旁边已经倒了一棵：先把地上原木捡了再说。
+        state = {"swings": 0, "log": 0}
+
+        def read_full_with_logs(st):
+            return {
+                "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0],
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "inventory": {"axe": 1, "shovel": 1, "log": st["log"]},
+                "choppable_trees": [target],
+                "nearby": [stump, {"prefab": "log", "x": 3.4, "z": 0.0, "dist": 0.4}],
+            }
+
+        equip = _Equip()
+        walk = _WoodWalk()
+        skill = self._skill(snap, state, read_fast_of, read_full_with_logs,
+                            walk=walk, equip=equip)
+        result = skill.execute(dict(snap))
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        self.assertEqual(result.delta["swings"], 25)
+        self.assertEqual(result.delta["log"], 1)
+        # 没倒的目标树不挖根，跳过挖桩直接捡木。
+        self.assertNotIn("stumps_dug", result.delta)
+        self.assertEqual(equip.calls, [])
+        self.assertEqual(state["log"], 1)
+
+        # 地上一个 log 都没有：维持原来的 TIMEOUT 返回，不再是假 OK。
+        state2 = {"swings": 0, "log": 0}
+
+        def read_full_no_logs(st):
+            return {
+                "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0],
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "inventory": {"axe": 1, "shovel": 1, "log": st["log"]},
+                "choppable_trees": [target],
+                "nearby": [stump],
+            }
+
+        skill2 = self._skill(snap, state2, read_fast_of, read_full_no_logs,
+                             walk=_WoodWalk(), equip=_Equip())
+        timeout = skill2.execute(dict(snap))
+        self.assertFalse(timeout.ok)
+        self.assertEqual(timeout.code, "TIMEOUT")
+        self.assertTrue(timeout.retryable)
+        self.assertEqual(timeout.delta.get("swings"), 25)
+        self.assertNotIn("log", timeout.delta)
+        self.assertEqual(state2["log"], 0)
+
+    def test_waterline_flint_twenty_twigs_thirty_safe_forty(self):
+        self.assertEqual(waterline.replenish_target("flint"), 20)
+        self.assertEqual(waterline.replenish_target("twigs"), 30)
+        self.assertEqual(waterline.replenish_target("cutgrass"), 16)
+        self.assertEqual(waterline.DEFAULT_WATERLINES["flint"]["safe"], 40)
+        self.assertEqual(waterline.DEFAULT_WATERLINES["twigs"]["safe"], 40)
+        self.assertEqual(waterline.DEFAULT_WATERLINES["cutgrass"]["safe"], 40)
+        # 顺手捡仍按满组 40 停：到 30 枝、20 燧石还是 SWEEP，不是 FULL。
+        partial = {"inventory": {"flint": 20, "twigs": 30, "cutgrass": 40}}
+        wl = waterline.evaluate_waterlines(partial)
+        self.assertEqual(wl["flint"]["status"], "SWEEP")
+        self.assertEqual(wl["twigs"]["status"], "SWEEP")
+        self.assertEqual(wl["cutgrass"]["status"], "FULL")
 
 
 if __name__ == "__main__":

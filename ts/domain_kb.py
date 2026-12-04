@@ -389,12 +389,98 @@ def is_diggable_stump(unit):
     return False
 
 
-def is_hostile(prefab):
-    p = str(prefab or "")
+# 真机 threats 表里出现过的等级。表外等级不当敌怪。
+_THREAT_LEVELS = ("critical", "high", "boss", "medium", "listed")
+# 手游 prefab 带引擎后缀：spider_build、hound_build、firehound_build。
+# 精确匹配漏判，去掉后缀再查一次表。
+ENGINE_SUFFIXES = ("_build", "_mob", "_monster", "_enemy", "_npc")
+# 名字里带这些词就不是移动怪：掉落物 / 静态巢穴 / 装饰。路过不回家。
+HOSTILE_FORBID_KEYS = (
+    "spiderden", "spider_cocoon", "spidergland", "spidereggsack", "spiderhat",
+    "houndstooth", "houndmound",
+    "tentaclespike", "tentaclespots",
+    "mermhouse",
+    "tallbirdegg", "tallbirdnest",
+)
+# 手游敌怪前缀。鸟/兔/蝴蝶/花/地上资源都不在这里。
+HOSTILE_PREFIXES = (
+    "spider", "hound", "firehound", "icehound", "crawlinghorror", "terrorbeak",
+    "leif", "treeguard", "tentacle", "merm", "tallbird", "killerbee", "walrus",
+    "bishop", "knight", "rook", "krampus", "deerclops", "bearger", "dragonfly",
+    "moose",
+)
+# 前缀对上之后再看尾巴：战利品、装备、蓝图、建筑不是活怪。
+# 没有这一层，walrus_tusk / bearger_fur / houndwhistle 躺在地上也会被当成怪。
+LOOT_TAIL_KEYS = (
+    "_bait", "_fur", "_tusk", "_eyeball", "_hat", "_head", "_tooth", "whistle",
+    "sack", "vest", "hard", "chest", "furnace", "_health", "hole", "whip",
+    "blueprint", "gem", "_silk", "_meat", "_gland", "_horn",
+)
+# 敌怪巢穴/危险刷新点。认识它们是为了绕开，不是为了逃跑。
+NEST_KEYS = (
+    "spider_cocoon", "spiderden", "wasphive", "houndmound", "mermhouse",
+    "tallbirdnest",
+)
+
+
+def engine_prefab(prefab):
+    """小写并剥掉手游引擎后缀：spider_build → spider，SPIDERDEN_BUILD → spiderden。"""
+    low = str(prefab or "").strip().lower()
+    changed = True
+    while changed:
+        changed = False
+        for suffix in ENGINE_SUFFIXES:
+            if low.endswith(suffix) and len(low) > len(suffix):
+                low = low[: -len(suffix)]
+                changed = True
+    return low
+
+
+def _threat_row(prefab):
+    """先按原样精确查，再按去掉引擎后缀的名字查。都查不到返回 None。"""
+    raw = str(prefab or "")
+    low = engine_prefab(raw)
     for row in entities().get("threats") or []:
-        if row.get("prefab") == p:
-            return row.get("level") in ("critical", "high", "boss", "medium", "listed")
-    return False
+        name = str(row.get("prefab") or "")
+        if name == raw:
+            return row
+    if not low:
+        return None
+    for row in entities().get("threats") or []:
+        if engine_prefab(row.get("prefab")) == low:
+            return row
+    return None
+
+
+def is_hostile(prefab):
+    """真怪物。地上资源、鸟、兔、蝴蝶、花、静态巢穴一律 False。"""
+    if not prefab:
+        return False
+    row = _threat_row(prefab)
+    if row is not None:
+        return row.get("level") in _THREAT_LEVELS
+    low = engine_prefab(prefab)
+    if not low:
+        return False
+    # 前后缀都去掉下划线再比，spider_cocoon 和 spidercocoon 两种写法都认。
+    flat = low.replace("_", "")
+    if any(key.replace("_", "") in flat for key in HOSTILE_FORBID_KEYS):
+        return False
+    if not any(low.startswith(prefix) for prefix in HOSTILE_PREFIXES):
+        return False
+    # 名字对上了但尾巴是战利品/装备/蓝图/建筑：躺在地上的资源，不是活怪。
+    return not any(key.replace("_", "") in flat for key in LOOT_TAIL_KEYS)
+
+
+def is_hostile_nest(prefab):
+    """敌怪巢穴/刷新点：蜘蛛巢、黄蜂巢、猎犬丘、鱼人屋、高鸟窝。
+
+    大小写不敏感，_build 后缀也一并去掉。认识它们是为了绕开，不是为了逃跑。
+    """
+    low = engine_prefab(prefab)
+    if not low:
+        return False
+    return any(key in low for key in NEST_KEYS)
 
 
 def _nm(opt):

@@ -20,6 +20,11 @@ TORCH_BAG_GAP = 30
 # 守夜紧急：快捷栏火把高于这个值就 1-tap，别为了背包里的满耐久走 6 秒换装。
 FAST_HOTBAR_MIN = 10
 BLACKLIST_S = 60.0
+# 选树时看这个半径内有没有敌怪/敌怪巢穴。8 格是蜘蛛网外的安全距离。
+WOOD_DANGER_RADIUS = 8.0
+# 砍树途中痛觉红线：hp 掉到 60 以下、一次掉 10 点、或已经死了，立刻中断保命。
+WOOD_HP_RED = 60.0
+WOOD_HP_DROP = 10.0
 
 
 def _res(ok, code, reason, retryable, delta=None, t0=None, next_panel=None):
@@ -54,6 +59,24 @@ def _dur(obj):
             except (TypeError, ValueError):
                 return None
     return None
+
+
+def _num_val(value):
+    """安全转 float。None / bool / 非数字一律 None，别让日志里的空值炸掉砍树循环。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _hp_of(snap):
+    """快照里的血量。hp 优先，没有再看 health。读不到就是 None。"""
+    if not isinstance(snap, dict):
+        return None
+    hp = _num_val(snap.get("hp"))
+    return hp if hp is not None else _num_val(snap.get("health"))
 
 
 def _inv(snap):
@@ -318,6 +341,19 @@ def _uid(unit):
     if unit.get("id") is not None:
         return unit["id"]
     return (unit.get("prefab"), unit.get("x"), unit.get("z"))
+
+
+def _is_danger_unit(unit):
+    """砍树要绕开的单位：移动怪或敌怪巢穴。静态巢穴不算怪，但一样不能站上面砍树。"""
+    if not isinstance(unit, dict):
+        return False
+    if unit.get("hostile") is True:
+        return True
+    prefab = unit.get("prefab") or unit.get("name")
+    if not prefab:
+        return False
+    import domain_kb as D
+    return bool(D.is_hostile(prefab) or D.is_hostile_nest(prefab))
 
 
 _PRESENCE_KEYS = ("tree_present", "target_present", "choppable_trees", "nearby")
@@ -1034,6 +1070,8 @@ class WoodcutSkill:
         self._roam_idx = 0
         self._forest_anchor = None
         self._roam_offsets = WOOD_ROAM_OFFSETS
+        # 本次 execute 因敌怪/巢穴跳过几棵树。全跳光就不再漫游，直接 NO_TARGET。
+        self._danger_skipped = 0
 
     def execute(self, snap=None, **kwargs):
         t0 = time.time()
@@ -1044,6 +1082,7 @@ class WoodcutSkill:
                 snap = None
         snap = snap or {}
         now = self.now_fn()
+        self._danger_skipped = 0
         trees = self._candidates(snap, now)
         self.explorer.mark_pos(snap.get("position"), len(trees))
         if len(trees) >= 2:
@@ -1051,6 +1090,13 @@ class WoodcutSkill:
             if anchor is not None:
                 self._forest_anchor = list(anchor)
         if not trees:
+            if self._danger_skipped:
+                # 活树都在敌怪/蜘蛛巢半径里。别为了找树往巢里走。
+                return _res(
+                    False, "NO_TARGET",
+                    "活树都在敌怪/巢穴 %s 格内，不站蜘蛛网上砍树" % WOOD_DANGER_RADIUS,
+                    True, t0=t0,
+                )
             roamed = self._roam_for_forest(snap, now, t0)
             if roamed is not None:
                 return roamed
@@ -1111,8 +1157,11 @@ class WoodcutSkill:
         chop_at = self._locate_once("chop", CHOP_BTN)
         dur_start = dur_after_equip if dur_after_equip is not None else _axe_dur(snap)
         dur_now = dur_start
+        hp_start = _hp_of(snap)
         swings = 0
         tree_up = True
+        full_timeout = None
+        timed_out = False
         for _batch in range(self.max_batches):
             for _ in range(self.batch_swings):
                 _tap(self.tap_fn, chop_at)
@@ -1120,6 +1169,22 @@ class WoodcutSkill:
                 if self.swing_sleep:
                     time.sleep(self.swing_sleep)
             fast = self._fast() or {}
+            # 25 秒连砍期间手机没有脊髓插队：每批 5 刀先看一次血，
+            # 被蜘蛛从 140 啃到 20 才切脊髓就是这一步漏的。
+            hp_now = _hp_of(fast)
+            if hp_now is not None and (
+                hp_now <= 0
+                or hp_now <= WOOD_HP_RED
+                or (hp_start is not None and hp_start - hp_now >= WOOD_HP_DROP)
+            ):
+                hp_drop = max(0.0, (hp_start - hp_now) if hp_start is not None else 0.0)
+                return _res(
+                    False, "UNDER_ATTACK",
+                    "砍树途中掉血/低血(hp=%s)，立刻中断保命" % hp_now,
+                    False,
+                    delta={"swings": swings, "hp": hp_now, "hp_drop": hp_drop},
+                    t0=t0,
+                )
             dur_after = _axe_dur(fast)
             if dur_after is None:
                 dur_after = dur_now
@@ -1156,15 +1221,23 @@ class WoodcutSkill:
                 break
         else:
             if tree_up:
-                return _res(False, "TIMEOUT", "砍到上限树还在", True,
-                            delta={"swings": swings}, t0=t0)
-        full = self._full() or {}
+                # 手游点「砍伐」会自动切相邻树：目标树还立着，周围已经倒一地原木。
+                # 先看地上有没有能捡的木头，有就捡走，别空手 TIMEOUT 丢一地原木。
+                full_timeout = self._full() or {}
+                if not self._nearby_logs(full_timeout, xyz, pos):
+                    return _res(False, "TIMEOUT", "砍到上限树还在", True,
+                                delta={"swings": swings}, t0=t0)
+                timed_out = True
+        full = full_timeout if isinstance(full_timeout, dict) else (self._full() or {})
         before = _log_of(full)
         if before is None:
             before = _log_of(snap) or 0
-        stumps_dug = self._dig_fresh_stump(snap, full, xyz, pos, pos_fn)
-        if stumps_dug:
-            full = self._full() or full
+        stumps_dug = 0
+        # 砍到上限还没倒的树不挖根，先把已经倒下的原木捡了。
+        if not timed_out:
+            stumps_dug = self._dig_fresh_stump(snap, full, xyz, pos, pos_fn)
+            if stumps_dug:
+                full = self._full() or full
         logs = self._nearby_logs(full, xyz, pos)
         interact_at = self._locate_once("interact", INTERACT_BTN) if logs else None
         for lg in logs:
@@ -1187,6 +1260,18 @@ class WoodcutSkill:
         delta = {"log": delta_log, "axe_dur": axe_delta, "swings": swings}
         if stumps_dug > 0:
             delta["stumps_dug"] = stumps_dug
+        if timed_out:
+            # 目标树还在，但地上的原木真捡到了才算成功；捡不到仍是 TIMEOUT。
+            if delta_log > 0:
+                return _res(
+                    True, "OK",
+                    "砍到上限目标树还在，先把地上原木捡了 +%s" % delta_log,
+                    False,
+                    delta=delta,
+                    t0=t0,
+                )
+            return _res(False, "TIMEOUT", "砍到上限树还在", True,
+                        delta={"swings": swings}, t0=t0)
         reason = "砍倒并捡木 +%s" % delta_log if delta_log > 0 else "树倒了但背包圆木没有增加"
         if stumps_dug > 0 and delta_log > 0:
             reason = "砍倒挖根并捡木 +%s" % delta_log
@@ -1351,6 +1436,37 @@ class WoodcutSkill:
             return dest, i
         return None
 
+    def _near_danger(self, snap, tree_xyz, radius=WOOD_DANGER_RADIUS):
+        """这棵树 radius 格内有没有敌怪或敌怪巢穴。有就不去砍，绝不站蜘蛛网上。
+
+        移动怪（spider_build / hound_build）和静态巢穴（spider_cocoon / spiderden）
+        都算危险。地上资源、鸟、兔、蝴蝶、花由 domain_kb 判成中立，不会误跳。
+        """
+        if tree_xyz is None:
+            return False
+        try:
+            limit = float(radius)
+        except (TypeError, ValueError):
+            limit = WOOD_DANGER_RADIUS
+        rows = []
+        for key in ("nearby", "hostiles"):
+            raw = (snap or {}).get(key) if isinstance(snap, dict) else None
+            if isinstance(raw, (list, tuple)):
+                rows.extend(raw)
+        for u in rows:
+            if not isinstance(u, dict):
+                continue
+            if not _is_danger_unit(u):
+                continue
+            uz = _xyz(u)
+            dist = _xz_dist(tree_xyz, uz) if uz else None
+            if dist is None:
+                # 只有离人的距离时按它近似：走到树边就停在那儿。
+                dist = _num_val(u.get("dist"))
+            if dist is not None and dist <= limit:
+                return True
+        return False
+
     def _candidates(self, snap, now):
         import domain_kb as D
         raw = snap.get("choppable_trees")
@@ -1369,6 +1485,9 @@ class WoodcutSkill:
             xyz = _xyz(u)
             cur = _as_xz(snap.get("position"))
             if xyz and self.walls.is_blocked(cur, xyz, now):
+                continue
+            if xyz and self._near_danger(snap, xyz):
+                self._danger_skipped += 1
                 continue
             out.append(u)
         return out

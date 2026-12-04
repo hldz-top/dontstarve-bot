@@ -564,6 +564,16 @@ class Cerebellum(object):
                 )
             wood = _skill(self.registry, "woodcut")
             result = _call(wood, "execute", snap=obs)
+            if _code(result) == "UNDER_ATTACK":
+                # 5×5 连砍期间被啃掉一截血：先把这次掉血同步进观测，再当场跑脊髓。
+                # 命中就撤回家园/停手，绝不再去试砍第二棵树。
+                obs = self._sync_attack(result, obs)
+                reflex = self._check_reflex(obs, clock_only=True)
+                return self._harvest_stop(
+                    False, _reflex_stop(reflex) if reflex is not None else "REFLEX",
+                    _reflex_text(reflex) or _reason(result),
+                    chopped, log_gain, stumps, obs, reflex=reflex,
+                )
             if self._chop_succeeded(result):
                 fails = 0
                 chopped += 1
@@ -1208,6 +1218,36 @@ class Cerebellum(object):
             if dug:
                 self.hippocampus.add_stat("stumps_dug", dug)
         return gain, dug
+
+    def _sync_attack(self, result, obs):
+        """砍树途中掉血：把 WoodcutSkill 的 hp/hp_drop 补进观测，再强制刷新一次。
+
+        真机快照只报当前血量、不报这一次掉了多少，所以 delta 里的 hp_drop
+        要显式补回去，否则脊髓看不到「突发掉血」，砍树宏会一直砍到死。
+        """
+        delta = _delta(result)
+        hp = _num(delta.get("hp"))
+        drop = _num(delta.get("hp_drop"))
+        if isinstance(obs, dict):
+            if hp is not None:
+                obs["hp"] = hp
+            if drop is not None and drop > 0:
+                obs["hp_drop"] = drop
+        fresh = None
+        try:
+            fresh = self._observe(force=True)
+        except Exception:
+            fresh = None
+        if isinstance(fresh, dict) and fresh:
+            obs = fresh
+        if not isinstance(obs, dict):
+            obs = {}
+        if hp is not None and _num(obs.get("hp", obs.get("health"))) is None:
+            obs["hp"] = hp
+        have = _num(obs.get("hp_drop"))
+        if drop is not None and drop >= _ACUTE_HP_DROP and (have is None or have < drop):
+            obs["hp_drop"] = drop
+        return obs
 
     def _explore_done(self, obs, mode, focus):
         trees = obs.get("choppable_trees") or []
