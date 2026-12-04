@@ -393,7 +393,7 @@ def is_diggable_stump(unit):
 _THREAT_LEVELS = ("critical", "high", "boss", "medium", "listed")
 # 手游 prefab 带引擎后缀：spider_build、hound_build、firehound_build。
 # 精确匹配漏判，去掉后缀再查一次表。
-ENGINE_SUFFIXES = ("_build", "_mob", "_monster", "_enemy", "_npc")
+ENGINE_SUFFIXES = ("_build", "_basic", "_mob", "_monster", "_enemy", "_npc")
 # 名字里带这些词就不是移动怪：掉落物 / 静态巢穴 / 装饰。路过不回家。
 HOSTILE_FORBID_KEYS = (
     "spiderden", "spider_cocoon", "spidergland", "spidereggsack", "spiderhat",
@@ -532,6 +532,22 @@ def _flat_hit(stem, keys):
     return any(str(key).replace("_", "") in flat for key in keys)
 
 
+# 被动名字的下划线变体前缀：butterfly_basic、rabbit_winter、beefalo_domesticated。
+# 只认「名字 + _」，所以 killerbee 不以 bee_ 开头、pigguard 不以 pigman_ 开头，仍是敌怪。
+_PASSIVE_PREFIXES = tuple(
+    p + "_" for p in sorted(PASSIVE_CREATURES | PASSIVE_RESOURCES)
+)
+
+
+def _is_passive_stem(stem):
+    """stem 精确命中被动表，或带被动名字的下划线变体前缀。"""
+    if not stem:
+        return False
+    if stem in PASSIVE_CREATURES or stem in PASSIVE_RESOURCES:
+        return True
+    return any(stem.startswith(prefix) for prefix in _PASSIVE_PREFIXES)
+
+
 def is_hostile_unit(unit):
     """引擎级通用敌怪识别。已知表查不到的新怪，靠 cls+攻击动作码兜底。
 
@@ -556,7 +572,7 @@ def is_hostile_unit(unit):
     if not stem:
         # 引擎明确说这是个会还手的 UnitCreature，名字没读出来也先当敌人。
         return True
-    if stem in PASSIVE_CREATURES or stem in PASSIVE_RESOURCES:
+    if _is_passive_stem(stem):
         return False
     if _flat_hit(stem, HOSTILE_FORBID_KEYS) or _flat_hit(stem, LOOT_TAIL_KEYS):
         return False

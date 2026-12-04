@@ -4894,6 +4894,34 @@ class ProactiveHostileAvoidanceTests(unittest.TestCase):
         self.assertEqual(summary["hostiles"]["count"], 0)
         self.assertEqual(summary["nests"]["count"], 0)
 
+    def test_passive_prefab_variants_are_never_hostile(self):
+        # 实机真实快照：蝴蝶/知更鸟/兔子都带 action 6，但是被动生物，不逃回家。
+        for prefab, actions in (
+            ("butterfly_basic", (6, 45, 61, 125)),
+            ("robin_build", (61, 125, 6)),
+            ("rabbit_build", (61, 6, 259, 125)),
+        ):
+            unit = self._known(prefab, 2.0, actions=actions)
+            self.assertFalse(domain_kb.is_hostile_unit(unit), prefab)
+
+        # 下划线变体走被动名字前缀：rabbit_winter、beefalo_domesticated。
+        for prefab in ("rabbit_winter", "beefalo_domesticated"):
+            unit = self._known(prefab, 3.0, actions=(6,))
+            self.assertFalse(domain_kb.is_hostile_unit(unit), prefab)
+
+        # 反过来，killerbee 不以 bee_ 开头、pigguard 不以 pigman_ 开头，仍算敌怪。
+        for prefab in ("killerbee_basic", "pigguard_build"):
+            unit = self._known(prefab, 6.0, actions=(6, 12))
+            self.assertTrue(domain_kb.is_hostile_unit(unit), prefab)
+
+        # 快照层面也不该把这些变体收进 hostiles。
+        snap = self._snap_from([
+            self._known("butterfly_basic", 1.5, actions=(6, 45, 61, 125)),
+            self._known("robin_build", 2.5, actions=(61, 125, 6)),
+            self._known("rabbit_build", 3.0, actions=(61, 6, 259, 125)),
+        ])
+        self.assertEqual(snap["hostiles"], [])
+
     def test_collect_danger_zones_radii_and_geometry(self):
         snap = {
             "nearby": [
