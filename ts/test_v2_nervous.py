@@ -5104,5 +5104,110 @@ class ProactiveHostileAvoidanceTests(unittest.TestCase):
         self.assertGreater(events[0][1][0], -66.0)
 
 
+def _paint_bag_x(arr, color=(238, 231, 206), t=6):
+    """在右上白叉区画一个米白叉。t 是笔画粗细，跟真机那个叉差不多。"""
+    h, w = arr.shape[:2]
+    y0, y1 = int(h * 0.035), int(h * 0.095)
+    x0, x1 = int(w * 0.905), int(w * 0.942)
+    hh, ww = max(1, y1 - y0), max(1, x1 - x0)
+    n = max(hh, ww)
+    half = max(0, int(t) // 2)
+    for i in range(n):
+        fy = y0 + int(round(i * (hh - 1) / float(max(1, n - 1))))
+        fa = x0 + int(round(i * (ww - 1) / float(max(1, n - 1))))
+        fb = x0 + int(round((ww - 1) - i * (ww - 1) / float(max(1, n - 1))))
+        for fx in (fa, fb):
+            arr[max(0, fy - half):fy + half + 1, max(0, fx - half):fx + half + 1] = color
+    return arr
+
+
+def _bag_panel_frame(with_bar=True, with_x=True, h=1080, w=2400):
+    """合成背包面板：深棕顶栏 + 右上米白叉。灰底既不算深棕也不算米白。"""
+    import numpy as np
+    arr = np.full((h, w, 3), (88, 88, 92), dtype=np.uint8)
+    if with_bar:
+        arr[int(h * 0.025):int(h * 0.105), int(w * 0.765):int(w * 0.885)] = (74, 55, 33)
+    if with_x:
+        _paint_bag_x(arr)
+    return arr
+
+
+def _world_frame(kind="grass", h=1080, w=2400):
+    """合成世界画面：纯黑、草地、右上小地图。"""
+    import numpy as np
+    if kind == "black":
+        return np.zeros((h, w, 3), dtype=np.uint8)
+    arr = np.full((h, w, 3), (58, 104, 52), dtype=np.uint8)
+    if kind == "minimap":
+        y0, y1 = int(h * 0.02), int(h * 0.11)
+        x0, x1 = int(w * 0.74), int(w * 0.95)
+        arr[y0:y1, x0:x1] = (70, 95, 60)
+        # 小地图里几块棕色地形，只占顶栏区三成左右（真机是 0.17~0.34）。
+        arr[y0:y0 + (y1 - y0) // 3, x0:x1] = (86, 62, 40)
+    return arr
+
+
+class BagCloseXTests(unittest.TestCase):
+    """背包「深棕顶栏 + 右上米白叉」要认得，别把世界画面当面板。"""
+
+    def test_bag_panel_close_x(self):
+        arr = _bag_panel_frame()
+        # 米白叉不是红叉，红叉检测必须还是 False，不能靠放宽红色阈值蒙过去。
+        self.assertFalse(clock.has_red_close_x(arr))
+        self.assertTrue(clock.has_bag_close_x(arr))
+        self.assertTrue(clock.has_close_x(arr))
+
+    def test_bag_needs_both_bar_and_x(self):
+        # 只有顶栏没有叉 / 只有叉没有顶栏，都不算背包面板。
+        self.assertFalse(clock.has_bag_close_x(_bag_panel_frame(with_x=False)))
+        self.assertFalse(clock.has_bag_close_x(_bag_panel_frame(with_bar=False)))
+        self.assertFalse(clock.has_close_x(_bag_panel_frame(with_bar=False)))
+
+    def test_world_screen_is_not_bag(self):
+        for kind in ("black", "grass", "minimap"):
+            arr = _world_frame(kind)
+            self.assertFalse(clock.has_bag_close_x(arr), kind)
+            self.assertFalse(clock.has_close_x(arr), kind)
+
+    def test_red_close_x_still_works(self):
+        import numpy as np
+        arr = _world_frame("grass")
+        cx, cy = int(2400 * 0.9187), int(1080 * 0.0509)
+        arr[cy - 20:cy + 21, cx - 20:cx + 21] = (220, 30, 30)
+        self.assertTrue(clock.has_red_close_x(arr))
+        self.assertFalse(clock.has_bag_close_x(arr))
+        self.assertTrue(clock.has_close_x(arr))
+        self.assertFalse(clock.has_close_x(np.zeros((4, 4, 3), dtype=np.uint8)))
+
+    def test_bag_close_x_input_guards(self):
+        import numpy as np
+        self.assertFalse(clock.has_bag_close_x(None))
+        self.assertFalse(clock.has_bag_close_x(np.zeros((4, 4, 3), dtype=np.uint8)))
+        self.assertFalse(clock.has_bag_close_x(np.zeros((1080, 2400), dtype=np.uint8)))
+        # RGBA 也要能吃（_rgb 只留前三通道）。
+        rgba = np.dstack([_bag_panel_frame(), np.full((1080, 2400, 1), 255, np.uint8)])
+        self.assertTrue(clock.has_bag_close_x(rgba))
+
+    def test_bag_close_x_on_real_shots(self):
+        """真机 2400x1080：背包开着米白 0.1210/深棕 1.0000，世界 0.0000/0.17~0.34。"""
+        shots = (
+            ("/tmp/run11-stuck.png", True),
+            ("/tmp/run11-home.png", False),
+            ("/tmp/run9b-check.png", False),
+            ("/tmp/run9c-exit.png", False),
+        )
+        if not all(os.path.exists(path) for path, _want in shots):
+            self.skipTest("背包/世界截图不在本机")
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("没有 pillow")
+        import numpy as np
+        for path, want in shots:
+            arr = np.asarray(Image.open(path))
+            self.assertEqual(clock.has_bag_close_x(arr), want, path)
+            self.assertEqual(clock.has_close_x(arr), want, path)
+
+
 if __name__ == "__main__":
     unittest.main()

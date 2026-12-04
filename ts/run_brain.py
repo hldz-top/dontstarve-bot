@@ -942,7 +942,7 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
             except Exception:
                 return None
         try:
-            if clock.has_red_close_x(arr):
+            if clock.has_close_x(arr):
                 return "overlay"
         except Exception:
             return None
@@ -1025,7 +1025,7 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
         settle_s=1.2,
         enter_settle_s=1.2,
         escape_settle_s=1.2,
-        has_close_x_fn=lambda: clock.has_red_close_x(hud_locator._screencap()),
+        has_close_x_fn=lambda: clock.has_close_x(hud_locator._screencap()),
     )
     # 真机没标定开背包吃食物。家园 ≤5 级回城约 5 秒免费回满，关掉进食避免空点卡死。
     shield = reflex_shield.ReflexShield(can_eat=False)

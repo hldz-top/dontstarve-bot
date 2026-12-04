@@ -455,6 +455,60 @@ def has_red_close_x(img, xf=0.9187, yf=0.0509, half=28, thresh=0.12):
     return bool(float(red.sum()) / float(tot) >= limit)
 
 
+# 背包面板的关闭叉不是红的：右上角是米白叉，配一条深棕顶栏。真机 2400x1080
+# 实测：背包开着时白叉区米白占比 0.1210、顶栏深棕占比 1.0000；世界画面
+# （含右上小地图）白叉区 0.0000、顶栏深棕只到 0.17~0.34。所以两项必须同时成立。
+_BAG_X_REGION = (0.035, 0.095, 0.905, 0.942)
+_BAG_BAR_REGION = (0.025, 0.105, 0.765, 0.885)
+_BAG_X_CREAM = 0.06
+_BAG_BAR_BROWN = 0.70
+
+
+def _frac_patch(a, y0f, y1f, x0f, x1f):
+    """按归一化比例切块，空块返回 None。"""
+    h, w = a.shape[:2]
+    y0, y1 = max(0, int(h * float(y0f))), min(h, int(h * float(y1f)))
+    x0, x1 = max(0, int(w * float(x0f))), min(w, int(w * float(x1f)))
+    if y1 <= y0 or x1 <= x0:
+        return None
+    return a[y0:y1, x0:x1]
+
+
+def has_bag_close_x(img):
+    """背包面板「深棕顶栏 + 右上米白叉」在不在。两项同时成立才算。"""
+    a = _rgb(img)
+    if a is None:
+        return False
+    h, w = a.shape[:2]
+    if h < 8 or w < 8:
+        return False
+    xp = _frac_patch(a, *_BAG_X_REGION)
+    bp = _frac_patch(a, *_BAG_BAR_REGION)
+    if xp is None or bp is None:
+        return False
+    # _rgb 已经 astype(int)，下面的减法/比较不会 uint8 下溢。
+    r, g, b = xp[..., 0], xp[..., 1], xp[..., 2]
+    cream = (
+        (r >= 175) & (g >= 165) & (b >= 135)
+        & (abs(r - g) <= 35) & (abs(r - b) <= 65)
+    )
+    if cream.size <= 0 or float(cream.sum()) / float(cream.size) < _BAG_X_CREAM:
+        return False
+    r, g, b = bp[..., 0], bp[..., 1], bp[..., 2]
+    brown = (
+        (r >= 40) & (r <= 115) & (g >= 25) & (g <= 90) & (b >= 15) & (b <= 70)
+        & (r > g) & (g >= b)
+    )
+    if brown.size <= 0 or float(brown.sum()) / float(brown.size) < _BAG_BAR_BROWN:
+        return False
+    return True
+
+
+def has_close_x(img):
+    """任意面板的关闭叉：红叉（制作/装备等）或背包的深棕顶栏 + 米白叉。"""
+    return bool(has_red_close_x(img) or has_bag_close_x(img))
+
+
 def _sector_color(a, cx, cy, radius, deg):
     """扇区漆色。跳过黑框、米白尖端、底部灰白文字。"""
     cols = []
