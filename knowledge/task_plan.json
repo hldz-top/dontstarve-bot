@@ -1,0 +1,1391 @@
+{
+ "_meta": {
+  "generatedBy": "ts/build_task_plan.py",
+  "generatedFrom": "knowledge/decoded/*.bin + knowledge/{items,quests,recipes,sources}.json + APK assets/language/chinese.ab",
+  "problem": "quest.newrecipeId(102104) 对不上 recipes.id(1..1628)",
+  "rule": "NewrecipeId 是 language 表 strId；词条文本里的 <a href=N> 的 N 才是 resnewrecipe.ID",
+  "ruleVerified": [
+   {
+    "questId": 5,
+    "task": "制作花环",
+    "newrecipeId": 102104,
+    "href": 166,
+    "recipe": "flowerhat",
+    "materials": {
+     "petals": 12
+    }
+   },
+   {
+    "questId": 8,
+    "task": "建造营火",
+    "newrecipeId": 102106,
+    "href": 1,
+    "recipe": "campfire"
+   },
+   {
+    "questId": 14,
+    "task": "开采岩石",
+    "newrecipeId": 102102,
+    "href": 87,
+    "recipe": "pickaxe"
+   },
+   {
+    "questId": 16,
+    "task": "建造科学机器",
+    "newrecipeId": 102103,
+    "href": 102,
+    "recipe": "researchlab"
+   }
+  ],
+  "newrecipeIdIsNot": "不是位编码、不是配方组序号；NewrecipeId=0 表示该任务没有配套配方",
+  "sourceTable": {
+   "table": "restask_trace_newrecipe",
+   "columns": [
+    "ID",
+    "Need",
+    "Trace"
+   ],
+   "format": "Need=材料 prefab，Trace=\"prefab\",\"Pick|Chop|Invalid\" 成对",
+   "parseStatus": "exact",
+   "rows": 36
+  },
+  "allPrefabs": {
+   "table": "resallprefabslistimp",
+   "status": "exact",
+   "count": 2745
+  },
+  "grouping": {
+   "rule": "ReceiveCondition=(2,4265)沙盒/(1,8315)家园；必做=Tag2&Optional0；选做=Optional1",
+   "must": 5,
+   "optional": 5,
+   "extra": 1,
+   "extraNote": "Tag22(家园)的 [719] 不在 5必做+5选做 的口径里，单列在 extra"
+  },
+  "confidence": "high（映射规则与 4 条任务互证）；材料来源 high/medium 见每条",
+  "knownGaps": [
+   "rescreature_template / resprefab_public / reshomestructure* 的行序列化顺序与 IL2CPP 字段序不一致，通用解码器无法 exact 吃完 → 怪物→掉落表(DropId) 的关联仍缺",
+   "resloot 661 张掉落表已解析，但没有 DropId 关联就无法反查“哪个怪掉什么”",
+   "reshomestructurelevellistimp 仍未做正式行解析；家园类任务的 Need 用「结构名 → 紧随其后的 itemId,count 串」启发式配对取得（medium）",
+   "文案不一致：物品 prefab `pickaxe` 的 PO 中文名是「多用斧镐」，而任务指南词条里同一配方显示「鹤嘴锄」；以指南为准（recipeCn）"
+  ]
+ },
+ "tasks": [
+  {
+   "task": "秋季生存3天",
+   "goal": "秋季生存3天",
+   "questId": 10,
+   "optional": 0,
+   "group": "沙盒",
+   "recipeId": 0,
+   "recipeIdKind": "language strId (resadventureguide.NewrecipeId)",
+   "recipeIdText": null,
+   "recipeRowId": null,
+   "recipe": null,
+   "recipeCn": null,
+   "recipeStation": null,
+   "materials": [],
+   "steps": [
+    {
+     "op": "survive",
+     "days": 3,
+     "note": "Text: 秋季生存压力小；生火+找食物撑满 3 天（无材料需求）"
+    },
+    {
+     "op": "submit",
+     "quest": 10,
+     "note": "回到冒险指南领取"
+    }
+   ],
+   "requires": [],
+   "completable": true,
+   "evidence": [
+    "resadventureguide.Text（任务玩法说明，中文原文）"
+   ],
+   "gaps": [],
+   "stepCount": 1
+  },
+  {
+   "task": "开采岩石",
+   "goal": "开采岩石",
+   "questId": 14,
+   "optional": 0,
+   "group": "沙盒",
+   "recipeId": 102102,
+   "recipeIdKind": "language strId (resadventureguide.NewrecipeId)",
+   "recipeIdText": "- 点击前往配方<a href=87>鹤嘴锄</a> <img src='ui://Common/btn_tips' width='32' height='32'/>",
+   "recipeRowId": 87,
+   "recipe": "pickaxe",
+   "recipeCn": "鹤嘴锄",
+   "recipeStation": "TOOLS",
+   "materials": [
+    {
+     "item": "twigs",
+     "cn": "树枝",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 2,
+     "sources": [
+      {
+       "type": "gather",
+       "where": "采集「小树苗」",
+       "prefab": "sapling",
+       "action": "Pick",
+       "evidence": "restask_trace_newrecipe#3（Need=twigs）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "冒险初期重要的基础材料，可通过采集树苗、风滚草，或砍伐多枝树、针刺树等方式获取。常用于制作火炬、斧头等基础工具，也可作为燃料添加到营火中。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ]
+    },
+    {
+     "item": "flint",
+     "cn": "燧石",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 2,
+     "sources": [
+      {
+       "type": "mine",
+       "where": "开采「燧石」",
+       "prefab": "flint",
+       "action": "Invalid",
+       "evidence": "restask_trace_newrecipe#6（Need=flint）",
+       "confidence": "medium",
+       "inferredFrom": "desc",
+       "note": null
+      },
+      {
+       "type": "mine",
+       "where": "开采「岩石」",
+       "prefab": "rock1",
+       "action": "Invalid",
+       "evidence": "restask_trace_newrecipe#6（Need=flint）",
+       "confidence": "medium",
+       "inferredFrom": "desc",
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "一种通过在野外拾取、开采岩石等途径获得的矿石材料，是生存早期应优先收集的物品之一，可用于制作斧头、鹤嘴锄等基础工具。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ]
+    }
+   ],
+   "steps": [
+    {
+     "op": "gather",
+     "item": "twigs",
+     "cn": "树枝",
+     "n": 2
+    },
+    {
+     "op": "mine",
+     "item": "flint",
+     "cn": "燧石",
+     "n": 2
+    },
+    {
+     "op": "craft",
+     "item": "pickaxe",
+     "cn": "鹤嘴锄",
+     "station": "TOOLS",
+     "note": "resnewrecipe.Station=TOOLS"
+    },
+    {
+     "op": "submit",
+     "quest": 14,
+     "note": "回到冒险指南领取"
+    }
+   ],
+   "requires": [],
+   "completable": true,
+   "evidence": [
+    "映射: NewrecipeId=102102 → language[102102] 文本含 href=87 → resnewrecipe#87(pickaxe)",
+    "resnewrecipe#87 Ingredients='{\"twigs\",2},{\"flint\",2}'"
+   ],
+   "gaps": [],
+   "stepCount": 3
+  },
+  {
+   "task": "获得金块",
+   "goal": "获得金块",
+   "questId": 15,
+   "optional": 0,
+   "group": "沙盒",
+   "recipeId": 0,
+   "recipeIdKind": "language strId (resadventureguide.NewrecipeId)",
+   "recipeIdText": null,
+   "recipeRowId": null,
+   "recipe": null,
+   "recipeCn": null,
+   "recipeStation": null,
+   "materials": [
+    {
+     "item": "twigs",
+     "cn": "树枝",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 2,
+     "sources": [
+      {
+       "type": "gather",
+       "where": "采集「小树苗」",
+       "prefab": "sapling",
+       "action": "Pick",
+       "evidence": "restask_trace_newrecipe#3（Need=twigs）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "冒险初期重要的基础材料，可通过采集树苗、风滚草，或砍伐多枝树、针刺树等方式获取。常用于制作火炬、斧头等基础工具，也可作为燃料添加到营火中。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ],
+     "forRecipe": "pickaxe"
+    },
+    {
+     "item": "flint",
+     "cn": "燧石",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 2,
+     "sources": [
+      {
+       "type": "mine",
+       "where": "开采「燧石」",
+       "prefab": "flint",
+       "action": "Invalid",
+       "evidence": "restask_trace_newrecipe#6（Need=flint）",
+       "confidence": "medium",
+       "inferredFrom": "desc",
+       "note": null
+      },
+      {
+       "type": "mine",
+       "where": "开采「岩石」",
+       "prefab": "rock1",
+       "action": "Invalid",
+       "evidence": "restask_trace_newrecipe#6（Need=flint）",
+       "confidence": "medium",
+       "inferredFrom": "desc",
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "一种通过在野外拾取、开采岩石等途径获得的矿石材料，是生存早期应优先收集的物品之一，可用于制作斧头、鹤嘴锄等基础工具。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ],
+     "forRecipe": "pickaxe"
+    },
+    {
+     "item": "goldnugget",
+     "cn": "金块",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 1,
+     "sources": [
+      {
+       "type": "mine",
+       "where": "开采「带金纹的岩石」",
+       "prefab": "rock2",
+       "action": "Invalid",
+       "evidence": "restask_trace_newrecipe#8（Need=goldnugget）",
+       "confidence": "medium",
+       "inferredFrom": "desc",
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "主要通过开采金矿、石笋获得，也可以利用食物、玩具等物品和猪王交换获取，是制作科学机器、电子元件、冰箱等多种物品的重要材料。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ],
+     "countConfidence": "low",
+     "countNote": "表里只写“获取金块”，未给数量，按最少 1 个计",
+     "noStep": true
+    }
+   ],
+   "steps": [
+    {
+     "op": "gather",
+     "item": "twigs",
+     "cn": "树枝",
+     "n": 2
+    },
+    {
+     "op": "mine",
+     "item": "flint",
+     "cn": "燧石",
+     "n": 2
+    },
+    {
+     "op": "craft",
+     "item": "pickaxe",
+     "cn": "多用斧镐",
+     "station": "TOOLS",
+     "note": "前置配方，来自 resadventureguide.Text"
+    },
+    {
+     "op": "mine",
+     "target": "rock2",
+     "targetCn": "带金纹的岩石",
+     "yield": "goldnugget",
+     "n": 1,
+     "note": "Text: 使用鹤嘴锄开采那些带有金色条纹的岩石"
+    },
+    {
+     "op": "submit",
+     "quest": 15,
+     "note": "回到冒险指南领取"
+    }
+   ],
+   "requires": [
+    {
+     "kind": "recipe",
+     "name": "pickaxe",
+     "recipeRowId": 87,
+     "why": "resadventureguide.Text",
+     "materials": [
+      {
+       "item": "twigs",
+       "cn": "树枝",
+       "need": 2
+      },
+      {
+       "item": "flint",
+       "cn": "燧石",
+       "need": 2
+      }
+     ]
+    }
+   ],
+   "completable": true,
+   "evidence": [
+    "前置配方 pickaxe#87 Ingredients='{\"twigs\",2},{\"flint\",2}'（resadventureguide.Text 指明）",
+    "resadventureguide.Text（任务玩法说明，中文原文）"
+   ],
+   "gaps": [],
+   "stepCount": 4
+  },
+  {
+   "task": "建造科学机器",
+   "goal": "建造科学机器",
+   "questId": 16,
+   "optional": 0,
+   "group": "沙盒",
+   "recipeId": 102103,
+   "recipeIdKind": "language strId (resadventureguide.NewrecipeId)",
+   "recipeIdText": "- 点击前往配方<a href=102>科学机器</a> <img src='ui://Common/btn_tips' width='32' height='32'/>",
+   "recipeRowId": 102,
+   "recipe": "researchlab",
+   "recipeCn": "科学机器",
+   "recipeStation": "SCIENCE",
+   "materials": [
+    {
+     "item": "goldnugget",
+     "cn": "金块",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 1,
+     "sources": [
+      {
+       "type": "mine",
+       "where": "开采「带金纹的岩石」",
+       "prefab": "rock2",
+       "action": "Invalid",
+       "evidence": "restask_trace_newrecipe#8（Need=goldnugget）",
+       "confidence": "medium",
+       "inferredFrom": "desc",
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "主要通过开采金矿、石笋获得，也可以利用食物、玩具等物品和猪王交换获取，是制作科学机器、电子元件、冰箱等多种物品的重要材料。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ]
+    },
+    {
+     "item": "log",
+     "cn": "木头",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 4,
+     "sources": [
+      {
+       "type": "chop",
+       "where": "砍伐「常青树」",
+       "prefab": "evergreen",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "chop",
+       "where": "砍伐「稀疏常青树」",
+       "prefab": "evergreen_sparse",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "chop",
+       "where": "砍伐「落叶树」",
+       "prefab": "deciduoustree",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "chop",
+       "where": "砍伐「多枝树」",
+       "prefab": "catcooman_silvenine",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "一种用途广泛的重要材料，可通过砍伐树木、挖掘树桩等方式获得，常用于制作营火、木甲等物品，也可作为燃料直接添加到营火中。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ]
+    },
+    {
+     "item": "rocks",
+     "cn": "石头",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 4,
+     "sources": [
+      {
+       "type": "mine",
+       "where": "开采「带金纹的岩石」",
+       "prefab": "rock2",
+       "action": "Invalid",
+       "evidence": "restask_trace_newrecipe#7（Need=rocks）",
+       "confidence": "medium",
+       "inferredFrom": "desc",
+       "note": null
+      },
+      {
+       "type": "mine",
+       "where": "开采「岩石」",
+       "prefab": "rock1",
+       "action": "Invalid",
+       "evidence": "restask_trace_newrecipe#7（Need=rocks）",
+       "confidence": "medium",
+       "inferredFrom": "desc",
+       "note": null
+      },
+      {
+       "type": "mine",
+       "where": "开采「无燧石岩石」",
+       "prefab": "rock_flintless",
+       "action": "Invalid",
+       "evidence": "restask_trace_newrecipe#7（Need=rocks）",
+       "confidence": "medium",
+       "inferredFrom": "desc",
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "一种可以通过开采岩石和金矿获得的矿石材料，也可以在野外捡到，可用于制作锤子、暖石、石头营火等物品。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ]
+    }
+   ],
+   "steps": [
+    {
+     "op": "mine",
+     "item": "goldnugget",
+     "cn": "金块",
+     "n": 1
+    },
+    {
+     "op": "chop",
+     "item": "log",
+     "cn": "木头",
+     "n": 4
+    },
+    {
+     "op": "mine",
+     "item": "rocks",
+     "cn": "石头",
+     "n": 4
+    },
+    {
+     "op": "craft",
+     "item": "researchlab",
+     "cn": "科学机器",
+     "station": "SCIENCE",
+     "note": "resnewrecipe.Station=SCIENCE"
+    },
+    {
+     "op": "submit",
+     "quest": 16,
+     "note": "回到冒险指南领取"
+    }
+   ],
+   "requires": [],
+   "completable": true,
+   "evidence": [
+    "映射: NewrecipeId=102103 → language[102103] 文本含 href=102 → resnewrecipe#102(researchlab)",
+    "resnewrecipe#102 Ingredients='{\"goldnugget\",1},{\"log\",4},{\"rocks\",4}'"
+   ],
+   "gaps": [],
+   "stepCount": 4
+  },
+  {
+   "task": "回复5点理智值",
+   "goal": "回复5点理智值",
+   "questId": 168,
+   "optional": 0,
+   "group": "沙盒",
+   "recipeId": 0,
+   "recipeIdKind": "language strId (resadventureguide.NewrecipeId)",
+   "recipeIdText": null,
+   "recipeRowId": null,
+   "recipe": null,
+   "recipeCn": null,
+   "recipeStation": null,
+   "materials": [],
+   "steps": [
+    {
+     "op": "gather",
+     "item": "flower",
+     "cn": "花",
+     "n": 5,
+     "note": "Text: 采集花朵是回复理智的重要方式；5 朵≈5 点（数量按目标反推，low）"
+    },
+    {
+     "op": "submit",
+     "quest": 168,
+     "note": "回到冒险指南领取"
+    }
+   ],
+   "requires": [],
+   "completable": true,
+   "evidence": [
+    "resadventureguide.Text（任务玩法说明，中文原文）"
+   ],
+   "gaps": [],
+   "stepCount": 1
+  },
+  {
+   "task": "制作花环",
+   "goal": "制作花环",
+   "questId": 5,
+   "optional": 1,
+   "group": "沙盒",
+   "recipeId": 102104,
+   "recipeIdKind": "language strId (resadventureguide.NewrecipeId)",
+   "recipeIdText": "- 点击前往配方<a href=166>花环</a> <img src='ui://Common/btn_tips' width='32' height='32'/>",
+   "recipeRowId": 166,
+   "recipe": "flowerhat",
+   "recipeCn": "花环",
+   "recipeStation": "DRESS",
+   "materials": [
+    {
+     "item": "petals",
+     "cn": "花瓣",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 12,
+     "sources": [
+      {
+       "type": "gather",
+       "where": "采集「花」",
+       "prefab": "flower",
+       "action": "Invalid",
+       "evidence": "restask_trace_newrecipe#26（Need=petals）",
+       "confidence": "medium",
+       "inferredFrom": "desc",
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "一种令人心情愉悦的材料，可通过采集地面上的花朵获得。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ]
+    }
+   ],
+   "steps": [
+    {
+     "op": "gather",
+     "item": "petals",
+     "cn": "花瓣",
+     "n": 12
+    },
+    {
+     "op": "craft",
+     "item": "flowerhat",
+     "cn": "花环",
+     "station": "DRESS",
+     "note": "resnewrecipe.Station=DRESS"
+    },
+    {
+     "op": "submit",
+     "quest": 5,
+     "note": "回到冒险指南领取"
+    }
+   ],
+   "requires": [],
+   "completable": true,
+   "evidence": [
+    "映射: NewrecipeId=102104 → language[102104] 文本含 href=166 → resnewrecipe#166(flowerhat)",
+    "resnewrecipe#166 Ingredients='{\"petals\",12}'"
+   ],
+   "gaps": [],
+   "stepCount": 2
+  },
+  {
+   "task": "建造营火",
+   "goal": "建造营火",
+   "questId": 8,
+   "optional": 1,
+   "group": "沙盒",
+   "recipeId": 102106,
+   "recipeIdKind": "language strId (resadventureguide.NewrecipeId)",
+   "recipeIdText": "- 点击前往配方<a href=1>营火</a> <img src='ui://Common/btn_tips' width='32' height='32'/>",
+   "recipeRowId": 1,
+   "recipe": "campfire",
+   "recipeCn": "营火",
+   "recipeStation": "LIGHT",
+   "materials": [
+    {
+     "item": "cutgrass",
+     "cn": "草",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 3,
+     "sources": [
+      {
+       "type": "gather",
+       "where": "采集「绿草」",
+       "prefab": "grass",
+       "action": "Pick",
+       "evidence": "restask_trace_newrecipe#1（Need=cutgrass）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "冒险初期重要的基础材料，可通过采集草丛或风滚草获取，常用于制作火炬、营火、绳子等物品，也可作为燃料投入营火。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ]
+    },
+    {
+     "item": "log",
+     "cn": "木头",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 2,
+     "sources": [
+      {
+       "type": "chop",
+       "where": "砍伐「常青树」",
+       "prefab": "evergreen",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "chop",
+       "where": "砍伐「稀疏常青树」",
+       "prefab": "evergreen_sparse",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "chop",
+       "where": "砍伐「落叶树」",
+       "prefab": "deciduoustree",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "chop",
+       "where": "砍伐「多枝树」",
+       "prefab": "catcooman_silvenine",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "一种用途广泛的重要材料，可通过砍伐树木、挖掘树桩等方式获得，常用于制作营火、木甲等物品，也可作为燃料直接添加到营火中。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ]
+    }
+   ],
+   "steps": [
+    {
+     "op": "gather",
+     "item": "cutgrass",
+     "cn": "草",
+     "n": 3
+    },
+    {
+     "op": "chop",
+     "item": "log",
+     "cn": "木头",
+     "n": 2
+    },
+    {
+     "op": "craft",
+     "item": "campfire",
+     "cn": "营火",
+     "station": "LIGHT",
+     "note": "resnewrecipe.Station=LIGHT"
+    },
+    {
+     "op": "submit",
+     "quest": 8,
+     "note": "回到冒险指南领取"
+    }
+   ],
+   "requires": [],
+   "completable": true,
+   "evidence": [
+    "映射: NewrecipeId=102106 → language[102106] 文本含 href=1 → resnewrecipe#1(campfire)",
+    "resnewrecipe#1 Ingredients='{\"cutgrass\",3},{\"log\",2}'"
+   ],
+   "gaps": [],
+   "stepCount": 3
+  },
+  {
+   "task": "用营火烤制食物",
+   "goal": "用营火烤制食物",
+   "questId": 9,
+   "optional": 1,
+   "group": "沙盒",
+   "recipeId": 0,
+   "recipeIdKind": "language strId (resadventureguide.NewrecipeId)",
+   "recipeIdText": null,
+   "recipeRowId": null,
+   "recipe": null,
+   "recipeCn": null,
+   "recipeStation": null,
+   "materials": [
+    {
+     "item": "cutgrass",
+     "cn": "草",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 3,
+     "sources": [
+      {
+       "type": "gather",
+       "where": "采集「绿草」",
+       "prefab": "grass",
+       "action": "Pick",
+       "evidence": "restask_trace_newrecipe#1（Need=cutgrass）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "冒险初期重要的基础材料，可通过采集草丛或风滚草获取，常用于制作火炬、营火、绳子等物品，也可作为燃料投入营火。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ],
+     "forRecipe": "campfire"
+    },
+    {
+     "item": "log",
+     "cn": "木头",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 2,
+     "sources": [
+      {
+       "type": "chop",
+       "where": "砍伐「常青树」",
+       "prefab": "evergreen",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "chop",
+       "where": "砍伐「稀疏常青树」",
+       "prefab": "evergreen_sparse",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "chop",
+       "where": "砍伐「落叶树」",
+       "prefab": "deciduoustree",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "chop",
+       "where": "砍伐「多枝树」",
+       "prefab": "catcooman_silvenine",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "一种用途广泛的重要材料，可通过砍伐树木、挖掘树桩等方式获得，常用于制作营火、木甲等物品，也可作为燃料直接添加到营火中。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ],
+     "forRecipe": "campfire"
+    }
+   ],
+   "steps": [
+    {
+     "op": "gather",
+     "item": "cutgrass",
+     "cn": "草",
+     "n": 3
+    },
+    {
+     "op": "chop",
+     "item": "log",
+     "cn": "木头",
+     "n": 2
+    },
+    {
+     "op": "craft",
+     "item": "campfire",
+     "cn": "营火",
+     "station": "LIGHT",
+     "note": "前置配方，来自 resadventureguide.Text"
+    },
+    {
+     "op": "interact",
+     "target": "campfire",
+     "action": "烤制生食",
+     "note": "Text: 在营火旁点击“互动”按钮；任意生食均可，材料不固定"
+    },
+    {
+     "op": "submit",
+     "quest": 9,
+     "note": "回到冒险指南领取"
+    }
+   ],
+   "requires": [
+    {
+     "kind": "recipe",
+     "name": "campfire",
+     "recipeRowId": 1,
+     "why": "resadventureguide.Text",
+     "materials": [
+      {
+       "item": "cutgrass",
+       "cn": "草",
+       "need": 3
+      },
+      {
+       "item": "log",
+       "cn": "木头",
+       "need": 2
+      }
+     ]
+    }
+   ],
+   "completable": true,
+   "evidence": [
+    "前置配方 campfire#1 Ingredients='{\"cutgrass\",3},{\"log\",2}'（resadventureguide.Text 指明）",
+    "resadventureguide.Text（任务玩法说明，中文原文）"
+   ],
+   "gaps": [],
+   "stepCount": 4
+  },
+  {
+   "task": "将家园仓库升至2级",
+   "goal": "将家园仓库升至2级",
+   "questId": 387,
+   "optional": 1,
+   "group": "家园",
+   "recipeId": 0,
+   "recipeIdKind": "language strId (resadventureguide.NewrecipeId)",
+   "recipeIdText": null,
+   "recipeRowId": null,
+   "recipe": null,
+   "recipeCn": null,
+   "recipeStation": null,
+   "materials": [
+    {
+     "item": "carrot",
+     "cn": "胡萝卜",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 3,
+     "sources": [
+      {
+       "type": "gather",
+       "where": "一种可通过野外采集或种植获得的蔬菜，既可生食，也可用营火烤熟，还能作为食材投入烹饪锅制作料理。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "low",
+       "actionInferred": "gather",
+       "note": "动作由策划文案动词推断（表里没有 trace 行）"
+      }
+     ],
+     "itemId": 130604,
+     "needFrom": "reshomestructurelevellistimp.warehouse_2.Need（启发式配对）"
+    },
+    {
+     "item": "butterflywings",
+     "cn": "蝴蝶翅膀",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 2,
+     "sources": [
+      {
+       "type": "kill",
+       "where": "击败蝴蝶后获得的食材，直接食用可回复少量生命值，是冒险初期不错的补给品。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "low",
+       "actionInferred": "kill",
+       "note": "动作由策划文案动词推断（表里没有 trace 行）"
+      }
+     ],
+     "itemId": 130608,
+     "needFrom": "reshomestructurelevellistimp.warehouse_2.Need（启发式配对）"
+    },
+    {
+     "item": "axe",
+     "cn": "斧头",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 1,
+     "sources": [
+      {
+       "type": "craft",
+       "where": "合成配方 axe",
+       "recipeRowId": 85,
+       "station": "TOOLS",
+       "materials": {
+        "twigs": 1,
+        "flint": 1
+       },
+       "evidence": "resnewrecipe#85",
+       "confidence": "high"
+      },
+      {
+       "type": "desc",
+       "where": "一种伐木工具，可以用来砍伐不同种类的树木获取木头、树果等物品，在冒险初期也可作为临时武器使用。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ],
+     "craft": {
+      "recipe": "axe",
+      "recipeRowId": 85,
+      "station": "TOOLS",
+      "materials": [
+       {
+        "item": "twigs",
+        "cn": "树枝",
+        "nameConfidence": "high",
+        "nameFrom": "items.nameId(STRINGS key)→language PO",
+        "need": 1,
+        "sources": [
+         {
+          "type": "gather",
+          "where": "采集「小树苗」",
+          "prefab": "sapling",
+          "action": "Pick",
+          "evidence": "restask_trace_newrecipe#3（Need=twigs）",
+          "confidence": "high",
+          "inferredFrom": null,
+          "note": null
+         },
+         {
+          "type": "desc",
+          "where": "冒险初期重要的基础材料，可通过采集树苗、风滚草，或砍伐多枝树、针刺树等方式获取。常用于制作火炬、斧头等基础工具，也可作为燃料添加到营火中。",
+          "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+          "confidence": "medium"
+         }
+        ]
+       },
+       {
+        "item": "flint",
+        "cn": "燧石",
+        "nameConfidence": "high",
+        "nameFrom": "items.nameId(STRINGS key)→language PO",
+        "need": 1,
+        "sources": [
+         {
+          "type": "mine",
+          "where": "开采「燧石」",
+          "prefab": "flint",
+          "action": "Invalid",
+          "evidence": "restask_trace_newrecipe#6（Need=flint）",
+          "confidence": "medium",
+          "inferredFrom": "desc",
+          "note": null
+         },
+         {
+          "type": "mine",
+          "where": "开采「岩石」",
+          "prefab": "rock1",
+          "action": "Invalid",
+          "evidence": "restask_trace_newrecipe#6（Need=flint）",
+          "confidence": "medium",
+          "inferredFrom": "desc",
+          "note": null
+         },
+         {
+          "type": "desc",
+          "where": "一种通过在野外拾取、开采岩石等途径获得的矿石材料，是生存早期应优先收集的物品之一，可用于制作斧头、鹤嘴锄等基础工具。",
+          "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+          "confidence": "medium"
+         }
+        ]
+       }
+      ]
+     },
+     "itemId": 130093,
+     "needFrom": "reshomestructurelevellistimp.warehouse_2.Need（启发式配对）"
+    }
+   ],
+   "steps": [
+    {
+     "op": "gather",
+     "item": "carrot",
+     "cn": "胡萝卜",
+     "n": 3
+    },
+    {
+     "op": "kill",
+     "item": "butterflywings",
+     "cn": "蝴蝶翅膀",
+     "n": 2
+    },
+    {
+     "op": "craft",
+     "item": "axe",
+     "cn": "斧头",
+     "n": 1
+    },
+    {
+     "op": "submit",
+     "quest": 387,
+     "note": "回到冒险指南领取"
+    }
+   ],
+   "requires": [],
+   "completable": true,
+   "evidence": [
+    "reshomestructurelevellistimp：warehouse_2.Need='130604,3;130608,2;130093,1;'",
+    "resadventureguide.Text（任务玩法说明，中文原文）"
+   ],
+   "gaps": [],
+   "homeStructure": "warehouse_2",
+   "homeStructureNote": "仓库 2 级；Need 是「达到该等级所需材料」（组合规则推断，medium）",
+   "homeNeedRaw": "130604,3;130608,2;130093,1;",
+   "stepCount": 3
+  },
+  {
+   "task": "修复家园中“老旧的衣柜”",
+   "goal": "修复家园中“老旧的衣柜”",
+   "questId": 391,
+   "optional": 1,
+   "group": "家园",
+   "recipeId": 0,
+   "recipeIdKind": "language strId (resadventureguide.NewrecipeId)",
+   "recipeIdText": null,
+   "recipeRowId": null,
+   "recipe": null,
+   "recipeCn": null,
+   "recipeStation": null,
+   "materials": [
+    {
+     "item": "log",
+     "cn": "木头",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 2,
+     "sources": [
+      {
+       "type": "chop",
+       "where": "砍伐「常青树」",
+       "prefab": "evergreen",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "chop",
+       "where": "砍伐「稀疏常青树」",
+       "prefab": "evergreen_sparse",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "chop",
+       "where": "砍伐「落叶树」",
+       "prefab": "deciduoustree",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "chop",
+       "where": "砍伐「多枝树」",
+       "prefab": "catcooman_silvenine",
+       "action": "Chop",
+       "evidence": "restask_trace_newrecipe#2（Need=log）",
+       "confidence": "high",
+       "inferredFrom": null,
+       "note": null
+      },
+      {
+       "type": "desc",
+       "where": "一种用途广泛的重要材料，可通过砍伐树木、挖掘树桩等方式获得，常用于制作营火、木甲等物品，也可作为燃料直接添加到营火中。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ],
+     "itemId": 130670,
+     "needFrom": "reshomestructurelevellistimp.homewardrobe_0.Need（启发式配对）"
+    },
+    {
+     "item": "axe",
+     "cn": "斧头",
+     "nameConfidence": "high",
+     "nameFrom": "items.nameId(STRINGS key)→language PO",
+     "need": 1,
+     "sources": [
+      {
+       "type": "craft",
+       "where": "合成配方 axe",
+       "recipeRowId": 85,
+       "station": "TOOLS",
+       "materials": {
+        "twigs": 1,
+        "flint": 1
+       },
+       "evidence": "resnewrecipe#85",
+       "confidence": "high"
+      },
+      {
+       "type": "desc",
+       "where": "一种伐木工具，可以用来砍伐不同种类的树木获取木头、树果等物品，在冒险初期也可作为临时武器使用。",
+       "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+       "confidence": "medium"
+      }
+     ],
+     "craft": {
+      "recipe": "axe",
+      "recipeRowId": 85,
+      "station": "TOOLS",
+      "materials": [
+       {
+        "item": "twigs",
+        "cn": "树枝",
+        "nameConfidence": "high",
+        "nameFrom": "items.nameId(STRINGS key)→language PO",
+        "need": 1,
+        "sources": [
+         {
+          "type": "gather",
+          "where": "采集「小树苗」",
+          "prefab": "sapling",
+          "action": "Pick",
+          "evidence": "restask_trace_newrecipe#3（Need=twigs）",
+          "confidence": "high",
+          "inferredFrom": null,
+          "note": null
+         },
+         {
+          "type": "desc",
+          "where": "冒险初期重要的基础材料，可通过采集树苗、风滚草，或砍伐多枝树、针刺树等方式获取。常用于制作火炬、斧头等基础工具，也可作为燃料添加到营火中。",
+          "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+          "confidence": "medium"
+         }
+        ]
+       },
+       {
+        "item": "flint",
+        "cn": "燧石",
+        "nameConfidence": "high",
+        "nameFrom": "items.nameId(STRINGS key)→language PO",
+        "need": 1,
+        "sources": [
+         {
+          "type": "mine",
+          "where": "开采「燧石」",
+          "prefab": "flint",
+          "action": "Invalid",
+          "evidence": "restask_trace_newrecipe#6（Need=flint）",
+          "confidence": "medium",
+          "inferredFrom": "desc",
+          "note": null
+         },
+         {
+          "type": "mine",
+          "where": "开采「岩石」",
+          "prefab": "rock1",
+          "action": "Invalid",
+          "evidence": "restask_trace_newrecipe#6（Need=flint）",
+          "confidence": "medium",
+          "inferredFrom": "desc",
+          "note": null
+         },
+         {
+          "type": "desc",
+          "where": "一种通过在野外拾取、开采岩石等途径获得的矿石材料，是生存早期应优先收集的物品之一，可用于制作斧头、鹤嘴锄等基础工具。",
+          "evidence": "resitem_global.Introduce（策划文案，交叉验证用）",
+          "confidence": "medium"
+         }
+        ]
+       }
+      ]
+     },
+     "itemId": 130093,
+     "needFrom": "reshomestructurelevellistimp.homewardrobe_0.Need（启发式配对）"
+    }
+   ],
+   "steps": [
+    {
+     "op": "chop",
+     "item": "log",
+     "cn": "木头",
+     "n": 2
+    },
+    {
+     "op": "craft",
+     "item": "axe",
+     "cn": "斧头",
+     "n": 1
+    },
+    {
+     "op": "submit",
+     "quest": 391,
+     "note": "回到冒险指南领取"
+    }
+   ],
+   "requires": [],
+   "completable": true,
+   "evidence": [
+    "reshomestructurelevellistimp：homewardrobe_0.Need='130670,2;130093,1;'",
+    "resadventureguide.Text（任务玩法说明，中文原文）"
+   ],
+   "gaps": [],
+   "homeStructure": "homewardrobe_0",
+   "homeStructureNote": "老旧的衣柜；该行 Levelunlock=repair，与任务名「修复」吻合",
+   "homeNeedRaw": "130670,2;130093,1;",
+   "stepCount": 2
+  }
+ ],
+ "extraTasks": [
+  {
+   "task": "招募导师/学徒",
+   "goal": "招募导师/学徒",
+   "questId": 719,
+   "optional": 0,
+   "group": "家园",
+   "recipeId": 0,
+   "recipeIdKind": "language strId (resadventureguide.NewrecipeId)",
+   "recipeIdText": null,
+   "recipeRowId": null,
+   "recipe": null,
+   "recipeCn": null,
+   "recipeStation": null,
+   "materials": [],
+   "steps": [
+    {
+     "op": "openWindow",
+     "wnd": "MentorMainWnd",
+     "note": "resadventureguide.WndName 直接给了窗口名"
+    },
+    {
+     "op": "recruit",
+     "role": "mentor|apprentice",
+     "note": "导师系统内发起招募，无材料需求"
+    },
+    {
+     "op": "submit",
+     "quest": 719,
+     "note": "回到冒险指南领取"
+    }
+   ],
+   "requires": [],
+   "completable": true,
+   "evidence": [
+    "resadventureguide.Text（任务玩法说明，中文原文）"
+   ],
+   "gaps": [],
+   "stepCount": 2
+  }
+ ],
+ "summary": {
+  "tasks": 10,
+  "completable": 10,
+  "withRecipe": 4,
+  "materialsResolved": 18,
+  "materialsTotal": 18
+ }
+}

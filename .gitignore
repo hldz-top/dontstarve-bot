@@ -1,0 +1,39 @@
+# macOS & Python
+.DS_Store
+__pycache__/
+*.py[cod]
+*.tmp
+*.log
+
+# 历史手动备份（后续全部由本地 git 版本管理）
+.backup-*/
+
+# 逆向大体积二进制/解包产物（保留在本地目录，不进 git）
+/il2cpp/
+/x/
+/x32/
+/ab/
+/pylib/
+/knowledge/raw/
+/knowledge/decoded/
+/knowledge/config.ab
+
+# 调试抓帧截图
+/frames/
+
+# 运行时易变状态与地址缓存
+/config/state_addrs.json
+/config/lua_addrs.json
+/config/light_state.json
+/config/campaign.json
+/config/escalation_latest.json
+
+# 密钥与本机环境
+.env
+.env.*
+
+# v2 运行时状态（HUD / 记忆 / 止损），不入库
+/config/hud_state.json
+/config/hud_events.jsonl
+/config/memory_v2.json
+/config/escalation_v2.json

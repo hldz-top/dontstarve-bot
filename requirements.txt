@@ -1,0 +1,7 @@
+# 离线单测与时钟读图的最小依赖。
+# 实机点击不在 pip 里：宿主机要另装 adb / Android Platform Tools。
+# 现役代码不写死 adb：按 ADB 环境变量 → PATH 里的 adb（Windows 为 adb.exe）
+# → macOS Homebrew 路径 /opt/homebrew/share/android-commandlinetools/platform-tools/adb
+# 顺序自动解析。设备序列号读环境变量 GAME_SERIAL，缺省 emulator-5554。
+numpy
+pillow

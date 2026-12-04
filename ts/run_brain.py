@@ -1,0 +1,1063 @@
+#!/usr/bin/env python3
+"""v2 主循环：Plan-Act-Observe。皮层想，小脑做，脊髓插队。
+
+HUD 状态给后续 macOS 透明悬浮窗读。密钥不进日志、不进状态文件。
+--dry-run 不连 adb，只在内存里走 3 轮通路。
+"""
+import argparse
+import copy
+import json
+import os
+import sys
+import time
+
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(_HERE)
+DEFAULT_HUD_STATE = os.path.join(_ROOT, "config", "hud_state.json")
+DEFAULT_HUD_EVENTS = os.path.join(_ROOT, "config", "hud_events.jsonl")
+DEFAULT_ESCALATION_V2 = os.path.join(_ROOT, "config", "escalation_v2.json")
+
+_FAIL_STOPS = {"BLOCKED", "NO_TARGET", "NO_TOOL", "WATERLINE_LOW", "WRONG_SCENE"}
+_BAG_KEYS = ("log", "axe", "goldenaxe", "torch", "shovel", "cutgrass", "twigs", "flint")
+_GOALS = {
+    "wood_2_stacks": (40, 40),
+    "wood_20_stacks": (400, 140),
+}
+
+
+def resolve_goal(name, target_logs=None, batch_logs=None):
+    """wood_2_stacks=40，wood_20_stacks=400。显式参数覆盖预设。"""
+    name = str(name or "wood_2_stacks")
+    if name in _GOALS:
+        target, batch = _GOALS[name]
+    else:
+        digits = ""
+        for ch in name:
+            if ch.isdigit():
+                digits += ch
+            elif digits:
+                break
+        stacks = int(digits) if digits else 2
+        target = stacks * 20
+        batch = min(140, target) if target else 40
+    if target_logs is not None:
+        target = int(target_logs)
+    if batch_logs is not None:
+        batch = int(batch_logs)
+    return name, int(target), int(batch)
+
+
+def _path_of(given, default):
+    if given is False:
+        return None
+    if given is None:
+        return default
+    return os.fspath(given)
+
+
+def _dump_atomic(path, payload):
+    if not path:
+        return False
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    os.replace(tmp, path)
+    return True
+
+
+def _append_jsonl(path, payload):
+    if not path:
+        return False
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+        handle.flush()
+    return True
+
+
+def _result_view(res, tool=None):
+    if res is None:
+        return {
+            "tool": tool, "ok": False, "stop_reason": "BLOCKED",
+            "summary": "", "delta": {}, "steps": 0, "reflex": None,
+        }
+    if isinstance(res, dict):
+        delta = res.get("delta")
+        return {
+            "tool": tool or res.get("tool"),
+            "ok": bool(res.get("ok")),
+            "stop_reason": str(res.get("stop_reason") or res.get("code") or "BLOCKED"),
+            "summary": str(res.get("summary") or res.get("reason") or ""),
+            "delta": dict(delta) if isinstance(delta, dict) else {},
+            "steps": int(res.get("steps") or 0),
+            "reflex": res.get("reflex"),
+        }
+    delta = getattr(res, "delta", None)
+    return {
+        "tool": tool or getattr(res, "tool", None),
+        "ok": bool(getattr(res, "ok", False)),
+        "stop_reason": str(getattr(res, "stop_reason", "") or "BLOCKED"),
+        "summary": str(getattr(res, "summary", "") or ""),
+        "delta": dict(delta) if isinstance(delta, dict) else {},
+        "steps": int(getattr(res, "steps", 0) or 0),
+        "reflex": getattr(res, "reflex", None),
+    }
+
+
+def _reflex_view(act):
+    if act is None:
+        return None
+    if isinstance(act, dict):
+        return {
+            "rule_id": act.get("rule_id"),
+            "action": act.get("action"),
+            "reason": str(act.get("reason") or ""),
+        }
+    return {
+        "rule_id": getattr(act, "rule_id", None),
+        "action": getattr(act, "action", None),
+        "reason": str(getattr(act, "reason", "") or ""),
+    }
+
+
+def _progress_key(hip):
+    if hip is None:
+        return (0, 0, 0, 0)
+    goal = hip.goal if isinstance(getattr(hip, "goal", None), dict) else {}
+    stats = hip.stats if isinstance(getattr(hip, "stats", None), dict) else {}
+    swept = stats.get("swept") if isinstance(stats.get("swept"), dict) else {}
+    crafted = stats.get("crafted") if isinstance(stats.get("crafted"), dict) else {}
+    try:
+        swept_n = sum(int(v or 0) for v in swept.values())
+    except (TypeError, ValueError):
+        swept_n = 0
+    try:
+        crafted_n = sum(int(v or 0) for v in crafted.values())
+    except (TypeError, ValueError):
+        crafted_n = 0
+    try:
+        deposited = int(goal.get("deposited_logs") or 0)
+    except (TypeError, ValueError):
+        deposited = 0
+    try:
+        chopped = int(stats.get("trees_chopped") or 0)
+    except (TypeError, ValueError):
+        chopped = 0
+    return (deposited, chopped, swept_n, crafted_n)
+
+
+def _grew(before, after):
+    return any(a > b for a, b in zip(after, before))
+
+
+def _is_fail(view):
+    stop = str((view or {}).get("stop_reason") or "")
+    if stop in _FAIL_STOPS:
+        return True
+    if stop in ("DONE", "BAG_FULL", "BATCH_REACHED", "REFLEX"):
+        return False
+    return not bool((view or {}).get("ok"))
+
+
+def _reflex_action_name(act):
+    view = _reflex_view(act)
+    if not isinstance(view, dict):
+        return ""
+    return str(view.get("action") or "")
+
+
+def _row_tool(row):
+    return str((row or {}).get("tool") or "")
+
+
+def _row_stop(row):
+    return str((row or {}).get("stop_reason") or "")
+
+
+def _is_reflex_row(row):
+    return _row_stop(row) == "REFLEX" or _row_tool(row) == "REFLEX"
+
+
+def _is_escape_row(row):
+    if not _is_reflex_row(row):
+        return False
+    return _reflex_action_name((row or {}).get("reflex")) == "escape_home"
+
+
+def _pingpong_escape(results):
+    """travel 与 escape_home 来回切。night_hold 守夜成功不算。"""
+    if not results:
+        return False
+    if _is_escape_row(results[-1]):
+        return True
+    if any(_is_escape_row(row) for row in results) and all(
+        _row_tool(row) == "travel" or _is_reflex_row(row) for row in results
+    ):
+        return True
+    return False
+
+
+def _deferrable_travel(results):
+    """仅成功 travel、零进展：先挂起，等紧接着的撤离反射一起判。"""
+    if not results:
+        return False
+    for row in results:
+        if _row_tool(row) != "travel" or _row_stop(row) != "DONE" or _is_fail(row):
+            return False
+    return True
+
+
+class NervousRunner(object):
+    def __init__(self, sensory, reflex_shield, hippocampus, cerebellum, cortex,
+                 hud_state_path=None, hud_events_path=None, escalation_path=None,
+                 max_cycles=120, max_stalls=6, logger=None):
+        self.sensory = sensory
+        self.reflex_shield = reflex_shield
+        self.hippocampus = hippocampus
+        self.cerebellum = cerebellum
+        self.cortex = cortex
+        self.hud_state_path = _path_of(hud_state_path, DEFAULT_HUD_STATE)
+        self.hud_events_path = _path_of(hud_events_path, DEFAULT_HUD_EVENTS)
+        self.escalation_path = _path_of(escalation_path, DEFAULT_ESCALATION_V2)
+        try:
+            self.max_cycles = max(1, int(max_cycles))
+        except (TypeError, ValueError):
+            self.max_cycles = 120
+        try:
+            self.max_stalls = max(1, int(max_stalls))
+        except (TypeError, ValueError):
+            self.max_stalls = 6
+        self.logger = logger
+
+    def run(self):
+        last_result = None
+        last_decision = None
+        stalls = 0
+        cycles = 0
+        deferred = []
+        try:
+            while cycles < self.max_cycles:
+                cycles += 1
+                obs = self._observe()
+                if self._goal_done():
+                    self._publish(
+                        obs, cycles, kind="done", thought="目标已达成",
+                        decision=last_decision, result=last_result,
+                    )
+                    return self._summary(True, "GOAL_DONE", cycles)
+                reflex = self._reflex(obs)
+                if reflex is not None:
+                    # 黄昏末段备火把：走小脑 _run_reflex，不算逃跑、不计入死循环。
+                    if _reflex_action_name(reflex) == "prep_torch":
+                        cb = self.cerebellum
+                        run = getattr(cb, "_run_reflex", None) if cb is not None else None
+                        if callable(run):
+                            try:
+                                run(reflex, obs)
+                            except Exception:
+                                pass
+                        self._publish(
+                            obs, cycles, kind="reflex", reflex=reflex,
+                            thought="黄昏末段静默备火把", decision=last_decision,
+                        )
+                        continue
+                    self._publish(
+                        obs, cycles, kind="reflex", reflex=reflex,
+                        thought="脊髓接管", decision=last_decision,
+                    )
+                    pending = deferred
+                    deferred = []
+                    # 进沙盒秒遇临夜逃回家：travel 后紧接着 escape_home 且零进展，计入 stalls。
+                    # night_hold 守过黑夜不走这条，也不清掉已有 stalls。
+                    if _reflex_action_name(reflex) == "escape_home" and pending:
+                        row = {
+                            "tool": "REFLEX",
+                            "ok": True,
+                            "stop_reason": "REFLEX",
+                            "summary": str(getattr(reflex, "reason", "") or ""),
+                            "delta": {},
+                            "steps": 0,
+                            "reflex": reflex,
+                        }
+                        last_result = row
+                        if self._stall_cycle(list(pending) + [row]):
+                            stalls += 1
+                    if stalls >= self.max_stalls:
+                        self._write_escalation(
+                            "STALL_ESCALATE", cycles, obs, last_decision, last_result,
+                        )
+                        self._publish(
+                            obs, cycles, kind="escalate", thought="连续无进展，止损",
+                            decision=last_decision, result=last_result,
+                        )
+                        return self._summary(False, "STALL_ESCALATE", cycles)
+                    continue
+                decision = self._think(obs, last_result)
+                last_decision = decision
+                status = str(decision.get("status") or "continue")
+                if status == "done" and self._goal_done():
+                    self._publish(
+                        obs, cycles, kind="done", thought=decision.get("thought"),
+                        decision=decision,
+                    )
+                    return self._summary(True, "GOAL_DONE", cycles)
+                if status == "escalate":
+                    self._publish(
+                        obs, cycles, kind="escalate", thought=decision.get("thought"),
+                        decision=decision, result=last_result,
+                    )
+                    self._write_escalation(
+                        "CORTEX_ESCALATE", cycles, obs, decision, last_result,
+                    )
+                    return self._summary(False, "CORTEX_ESCALATE", cycles)
+                before = _progress_key(self.hippocampus)
+                results = self._act(obs, cycles, decision, last_result)
+                if results:
+                    last_result = results[-1]
+                after = _progress_key(self.hippocampus)
+                if _grew(before, after):
+                    stalls = 0
+                    deferred = []
+                elif self._stall_cycle(results):
+                    stalls += 1
+                    deferred = []
+                elif _deferrable_travel(results):
+                    # 零进展的 travel 先挂起，等下一轮 REFLEX 再判乒乓。
+                    deferred = list(results)
+                else:
+                    stalls = 0
+                    deferred = []
+                if stalls >= self.max_stalls:
+                    self._write_escalation(
+                        "STALL_ESCALATE", cycles, obs, decision, last_result,
+                    )
+                    self._publish(
+                        obs, cycles, kind="escalate", thought="连续无进展，止损",
+                        decision=decision, result=last_result,
+                    )
+                    return self._summary(False, "STALL_ESCALATE", cycles)
+            return self._summary(False, "MAX_CYCLES", cycles)
+        except Exception as exc:
+            return self._summary(False, "RUNNER_ERROR:%s" % type(exc).__name__, cycles)
+
+    def _observe(self):
+        sens = self.sensory
+        fn = getattr(sens, "observe", None) if sens is not None else None
+        if not callable(fn):
+            return {}
+        try:
+            snap = fn(force=True)
+        except TypeError:
+            try:
+                snap = fn()
+            except Exception:
+                return {}
+        except Exception:
+            return {}
+        return snap if isinstance(snap, dict) else {}
+
+    def _goal_done(self):
+        hip = self.hippocampus
+        if hip is None or not hasattr(hip, "goal_done"):
+            return False
+        try:
+            return bool(hip.goal_done())
+        except Exception:
+            return False
+
+    def _reflex(self, obs):
+        cb = self.cerebellum
+        fn = getattr(cb, "_check_reflex", None) if cb is not None else None
+        if not callable(fn):
+            return None
+        try:
+            return fn(obs)
+        except Exception:
+            return None
+
+    def _think(self, obs, last_result):
+        brain = self.cortex
+        if brain is None or not hasattr(brain, "think"):
+            return {
+                "thought": "没有皮层", "status": "escalate",
+                "plan": [], "source": "fallback",
+            }
+        try:
+            got = brain.think(
+                obs, self.hippocampus, sensory=self.sensory, last_result=last_result,
+            )
+        except Exception:
+            got = None
+        if not isinstance(got, dict):
+            return {
+                "thought": "皮层无输出", "status": "escalate",
+                "plan": [], "source": "fallback",
+            }
+        return got
+
+    def _act(self, obs, cycles, decision, last_result):
+        plan = decision.get("plan") if isinstance(decision, dict) else None
+        if not isinstance(plan, list) or not plan:
+            return []
+        results = []
+        for step in plan:
+            if not isinstance(step, dict):
+                continue
+            tool = str(step.get("tool") or "")
+            args = step.get("args") if isinstance(step.get("args"), dict) else {}
+            try:
+                res = self.cerebellum.run_macro(tool, args)
+            except Exception as exc:
+                res = {
+                    "ok": False, "stop_reason": "BLOCKED",
+                    "summary": type(exc).__name__,
+                }
+            view = _result_view(res, tool)
+            view["args"] = dict(args)
+            results.append(view)
+            fresh = self._observe() or obs
+            self._publish(
+                fresh, cycles, kind="macro", tool=tool, args=args,
+                result=view, thought=(decision or {}).get("thought"),
+                decision=decision, reflex=view.get("reflex"),
+            )
+            if view["stop_reason"] != "DONE":
+                break
+        return results
+
+    def _stall_cycle(self, results):
+        if not results:
+            return True
+        # 调用方已确认本轮 _grew 为 False。travel↔escape_home 乒乓计入，night_hold 不算。
+        if _pingpong_escape(results):
+            return True
+        return all(_is_fail(row) for row in results)
+
+    def _publish(self, obs, cycle, kind, thought=None, decision=None,
+                 tool=None, args=None, result=None, reflex=None):
+        state = self._state(
+            obs, cycle, kind, thought, decision, tool, args, result, reflex,
+        )
+        _dump_atomic(self.hud_state_path, state)
+        event = self._event(state, kind, tool, args, result, reflex)
+        _append_jsonl(self.hud_events_path, event)
+        self._log(event)
+
+    def _state(self, obs, cycle, kind, thought, decision, tool, args, result, reflex):
+        obs = obs if isinstance(obs, dict) else {}
+        hip = self.hippocampus
+        goal = hip.goal if hip is not None and isinstance(getattr(hip, "goal", None), dict) else {}
+        stats = {}
+        if hip is not None and isinstance(getattr(hip, "stats", None), dict):
+            try:
+                stats = copy.deepcopy(hip.stats)
+            except Exception:
+                stats = dict(hip.stats)
+        clock = obs.get("clock") if isinstance(obs.get("clock"), dict) else None
+        phase = None
+        if clock and clock.get("phase"):
+            phase = clock.get("phase")
+        else:
+            phase = obs.get("time_phase")
+        try:
+            import waterline
+            wl = obs.get("waterlines")
+            if not isinstance(wl, dict):
+                wl = waterline.evaluate_waterlines(obs)
+            brief = waterline.format_brief(wl)
+        except Exception:
+            wl = {}
+            brief = ""
+        bag = {}
+        try:
+            import waterline
+            for pref in _BAG_KEYS:
+                n = waterline.carried_count(obs, pref)
+                if n:
+                    bag[pref] = n
+        except Exception:
+            bag = {}
+        house = obs.get("warehouse") if isinstance(obs.get("warehouse"), dict) else {}
+        try:
+            warehouse_log = int(house.get("log") or 0) if house else None
+        except (TypeError, ValueError):
+            warehouse_log = None
+        reflex_view = _reflex_view(reflex if reflex is not None else (result or {}).get("reflex"))
+        macro = None
+        if tool or result:
+            macro = {
+                "tool": tool or (result or {}).get("tool"),
+                "args": dict(args or {}),
+                "stop_reason": None if not result else result.get("stop_reason"),
+                "ok": None if not result else result.get("ok"),
+                "summary": None if not result else result.get("summary"),
+            }
+        decision = decision if isinstance(decision, dict) else {}
+        return {
+            "version": 2,
+            "ts": time.time(),
+            "cycle": int(cycle),
+            "kind": kind,
+            "done": self._goal_done(),
+            "goal": {
+                "name": goal.get("name") or "",
+                "target_logs": int(goal.get("target_logs") or 0),
+                "batch_logs": int(goal.get("batch_logs") or 0),
+                "deposited_logs": int(goal.get("deposited_logs") or 0),
+                "done": self._goal_done(),
+            },
+            "scene": obs.get("scene_kind") or obs.get("scene"),
+            "phase": phase,
+            "clock": None if clock is None else {
+                "phase": clock.get("phase"),
+                "pointer_deg": clock.get("pointer_deg"),
+                "deg_to_night": clock.get("deg_to_night"),
+                "est_secs_to_night": clock.get("est_secs_to_night"),
+            },
+            "waterline": brief,
+            "waterlines": wl if isinstance(wl, dict) else {},
+            "thought": str(thought or decision.get("thought") or "")[:240],
+            "status": decision.get("status"),
+            "source": decision.get("source"),
+            "stage": tool or (reflex_view or {}).get("action") or kind,
+            "macro": macro,
+            "reflex": reflex_view,
+            "bag": bag,
+            "warehouse_log": warehouse_log,
+            "free_slots": obs.get("bag_free_slots", obs.get("free_slots")),
+            "stats": stats,
+        }
+
+    def _event(self, state, kind, tool, args, result, reflex):
+        goal = state.get("goal") or {}
+        clock = state.get("clock") or {}
+        reflex_view = state.get("reflex")
+        return {
+            "ts": state.get("ts"),
+            "cycle": state.get("cycle"),
+            "kind": kind,
+            "tool": tool,
+            "args": dict(args or {}),
+            "stop_reason": None if not result else result.get("stop_reason"),
+            "ok": None if not result else result.get("ok"),
+            "summary": (None if not result else result.get("summary")) or (
+                (reflex_view or {}).get("reason")
+            ),
+            "thought": state.get("thought"),
+            "status": state.get("status"),
+            "source": state.get("source"),
+            "scene": state.get("scene"),
+            "phase": state.get("phase"),
+            "deg_to_night": clock.get("deg_to_night") if isinstance(clock, dict) else None,
+            "est_secs_to_night": clock.get("est_secs_to_night") if isinstance(clock, dict) else None,
+            "waterline": state.get("waterline"),
+            "deposited_logs": goal.get("deposited_logs"),
+            "target_logs": goal.get("target_logs"),
+            "warehouse_log": state.get("warehouse_log"),
+            "reflex": reflex_view,
+        }
+
+    def _log(self, payload):
+        try:
+            line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            line = str(payload)
+        fn = self.logger
+        if fn is None:
+            print(line, flush=True)
+            return
+        if callable(fn):
+            fn(line)
+            return
+        write = getattr(fn, "write", None)
+        if callable(write):
+            write(line + "\n")
+            flush = getattr(fn, "flush", None)
+            if callable(flush):
+                flush()
+
+    def _write_escalation(self, reason, cycles, obs, decision, last_result):
+        hip = self.hippocampus
+        goal = hip.goal if hip is not None and isinstance(getattr(hip, "goal", None), dict) else {}
+        stats = {}
+        if hip is not None and isinstance(getattr(hip, "stats", None), dict):
+            try:
+                stats = copy.deepcopy(hip.stats)
+            except Exception:
+                stats = dict(hip.stats)
+        decision = decision if isinstance(decision, dict) else {}
+        obs = obs if isinstance(obs, dict) else {}
+        payload = {
+            "version": 2,
+            "reason": reason,
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "cycles": int(cycles),
+            "goal": {
+                "name": goal.get("name") or "",
+                "target_logs": int(goal.get("target_logs") or 0),
+                "batch_logs": int(goal.get("batch_logs") or 0),
+                "deposited_logs": int(goal.get("deposited_logs") or 0),
+            },
+            "scene": obs.get("scene_kind") or obs.get("scene"),
+            "thought": str(decision.get("thought") or "")[:240],
+            "status": decision.get("status"),
+            "source": decision.get("source"),
+            "last_result": _public_result(last_result),
+            "stats": stats,
+        }
+        _dump_atomic(self.escalation_path, payload)
+
+    def _summary(self, done, reason, cycles):
+        hip = self.hippocampus
+        goal = hip.goal if hip is not None and isinstance(getattr(hip, "goal", None), dict) else {}
+        stats = {}
+        if hip is not None and isinstance(getattr(hip, "stats", None), dict):
+            try:
+                stats = copy.deepcopy(hip.stats)
+            except Exception:
+                stats = dict(hip.stats)
+        try:
+            deposited = int(goal.get("deposited_logs") or 0)
+        except (TypeError, ValueError):
+            deposited = 0
+        try:
+            target = int(goal.get("target_logs") or 0)
+        except (TypeError, ValueError):
+            target = 0
+        try:
+            calls = int(stats.get("cortex_calls") or 0)
+        except (TypeError, ValueError):
+            calls = 0
+        try:
+            interrupts = int(stats.get("reflex_interrupts") or 0)
+        except (TypeError, ValueError):
+            interrupts = 0
+        return {
+            "done": bool(done),
+            "reason": str(reason or ""),
+            "cycles": int(cycles),
+            "deposited_logs": deposited,
+            "target_logs": target,
+            "cortex_calls": calls,
+            "reflex_interrupts": interrupts,
+            "stats": stats,
+        }
+
+
+def _public_result(last):
+    if last is None:
+        return None
+    if isinstance(last, dict):
+        return {
+            "tool": last.get("tool"),
+            "ok": last.get("ok"),
+            "stop_reason": last.get("stop_reason"),
+            "summary": str(last.get("summary") or "")[:180],
+        }
+    return {
+        "tool": getattr(last, "tool", None),
+        "ok": getattr(last, "ok", None),
+        "stop_reason": getattr(last, "stop_reason", None),
+        "summary": str(getattr(last, "summary", "") or "")[:180],
+    }
+
+
+def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=None,
+                     offline=False, reset_memory=False, max_cycles=120):
+    """真机装配。时钟只在本地读轮盘像素，截图不进皮层。"""
+    import actions
+    import clock
+    import craft_skill
+    import gamestate_fast
+    import hud_locator
+    import move_skill
+    import perception
+    import skill_pack
+    import state
+
+    import cortex as cortex_mod
+    import hippocampus as hip_mod
+    import muscle_memory
+    import reflex_shield
+    import sensory as sensory_mod
+
+    name, target, batch = resolve_goal(goal_name, target_logs, batch_logs)
+    coords = actions.Coords()
+
+    # 本轮时钟截图顺手留给红叉检测，用完即清，避免旧帧把世界当成还开着面板。
+    last_img = {"arr": None}
+
+    def clock_countdown_fn():
+        arr = hud_locator._screencap()
+        last_img["arr"] = arr
+        return clock.night_countdown(arr)
+
+    def panel_detect_fn():
+        arr = last_img.get("arr")
+        last_img["arr"] = None
+        if arr is None:
+            try:
+                arr = hud_locator._screencap()
+            except Exception:
+                return None
+        try:
+            if clock.has_red_close_x(arr):
+                return "overlay"
+        except Exception:
+            return None
+        return None
+
+    perc = perception.Perception(
+        gs_mod=gamestate_fast, clock_fn=None, home_level=4,
+    )
+    sens = sensory_mod.Sensory(
+        perc, clock_countdown_fn=clock_countdown_fn,
+        panel_detect_fn=panel_detect_fn,
+    )
+    hip = hip_mod.Hippocampus(load=not reset_memory)
+    if reset_memory:
+        hip.visited_cells = []
+        hip.blocked_cells = []
+        hip.forests = []
+        hip.recent_events = []
+        hip.stats = hip_mod._empty_stats()
+        hip.waterline_audit = hip_mod._empty_audit()
+    hip.set_goal(name, target, batch_logs=batch)
+
+    log = actions.LogTail(state.EVENT_PATTERNS)
+    _acts, run = actions.build_actions(coords, log)
+
+    def tap_fn(*a, **_k):
+        if len(a) == 1 and isinstance(a[0], str):
+            return run(a[0])
+        if len(a) == 1 and isinstance(a[0], (tuple, list)) and len(a[0]) >= 2:
+            return actions.tap(a[0][0], a[0][1])
+        if len(a) >= 2:
+            return actions.tap(a[0], a[1])
+        return None
+
+    move = move_skill.MoveSkill(coords, swipe_fn=actions.swipe)
+    craft = craft_skill.CraftSkill(
+        coords, run,
+        confirm_tap_fn=actions._confirm_tap,
+        text_input_fn=actions.input_text,
+        tap_fn=lambda key: actions.tap(*coords.get(key)),
+    )
+
+    def craft_fn(item, snap=None):
+        cn = {"axe": "斧子", "torch": "火把", "shovel": "铲子"}.get(item, item)
+        src = snap if isinstance(snap, dict) else getattr(perc, "_full", None)
+        scene = None
+        if isinstance(src, dict):
+            scene = src.get("scene_kind") or src.get("scene")
+        path = skill_pack._craft_path(item, scene)
+        if path and all(coords.verified(k) for k in path):
+            got = craft.execute(
+                item, cn, strategy="category",
+                tab_key=path[0], cat_key=path[1], slot_key=path[2],
+            )
+            if isinstance(got, dict) and got.get("next_panel") == "craft" and coords.verified("panel_close"):
+                try:
+                    if clock.has_red_close_x(hud_locator._screencap()):
+                        actions.tap(*coords.get("panel_close"))
+                except Exception:
+                    pass
+                got = dict(got)
+                got["next_panel"] = None
+            return got
+        return {
+            "ok": False,
+            "code": "NO_TOOL",
+            "reason": "分类坐标未验证，拒绝盲点制造",
+            "recipe": item,
+        }
+
+    reg = skill_pack.build_registry(
+        tap_fn=tap_fn,
+        read_fast_fn=perc.read_fast,
+        read_full_fn=lambda: perc.read_full(force=True),
+        move_skill=move,
+        craft_skill=craft,
+        craft_fn=craft_fn,
+        coords=coords,
+        run_fn=run,
+        settle_s=1.2,
+        enter_settle_s=1.2,
+        escape_settle_s=1.2,
+        has_close_x_fn=lambda: clock.has_red_close_x(hud_locator._screencap()),
+    )
+    # 真机没标定开背包吃食物。家园 ≤5 级回城约 5 秒免费回满，关掉进食避免空点卡死。
+    shield = reflex_shield.ReflexShield(can_eat=False)
+    cb = muscle_memory.Cerebellum(
+        sens, shield, hip, reg,
+        move_skill=move, tap_fn=tap_fn, coords=coords,
+        night_poll_s=2.0, rest_poll_s=2.0, sweep_settle_s=0.6,
+    )
+    brain = cortex_mod.Cortex(offline=bool(offline))
+    runner = NervousRunner(
+        sens, shield, hip, cb, brain, max_cycles=max_cycles,
+    )
+    runner._live_log = log
+    return runner
+
+
+def _dry_run(args):
+    """纯内存走 3 轮。不构造真机栈，所以不会去连 adb。"""
+    os.environ["DS_COORDS_NO_PROBE"] = "1"
+    import hippocampus as hip_mod
+    import muscle_memory
+    import reflex_shield
+
+    import cortex as cortex_mod
+
+    name, target, batch = resolve_goal(args.goal, args.target_logs, args.batch_logs)
+    world = _DryWorld()
+    sens = _DrySens(world)
+    hip = hip_mod.Hippocampus(path=False)
+    hip.set_goal(name, target, batch_logs=batch)
+    reg = _DryReg(world)
+    shield = reflex_shield.ReflexShield()
+    cb = muscle_memory.Cerebellum(
+        sens, shield, hip, reg,
+        move_skill=_DryMove(world),
+        night_poll_s=0.0, rest_poll_s=0.0, sweep_settle_s=0.0,
+    )
+    brain = cortex_mod.Cortex(offline=True)
+    runner = NervousRunner(
+        sens, shield, hip, cb, brain,
+        hud_state_path=False, hud_events_path=False, escalation_path=False,
+        max_cycles=3, max_stalls=6,
+    )
+    summary = runner.run()
+    print(json.dumps({
+        "dry_run": True,
+        "done": summary.get("done"),
+        "reason": summary.get("reason"),
+        "cycles": summary.get("cycles"),
+        "deposited_logs": summary.get("deposited_logs"),
+        "target_logs": summary.get("target_logs"),
+        "cortex_calls": summary.get("cortex_calls"),
+    }, ensure_ascii=False), flush=True)
+    if not summary.get("cycles"):
+        return 1
+    return 0
+
+
+class _DryWorld(object):
+    def __init__(self):
+        self.snap = {
+            "scene_kind": "home",
+            "in_world": True,
+            "hp": 150,
+            "hunger": 160,
+            "sanity": 150,
+            "position": [0.0, 0.0, 0.0],
+            "time_phase": None,
+            "clock": None,
+            "panel": None,
+            "hostiles": [],
+            "nearby": [],
+            "choppable_trees": [],
+            "inventory": {
+                "cutgrass": 0, "twigs": 0, "flint": 0,
+                "axe": 0, "torch": 0, "shovel": 0, "log": 0,
+            },
+            "bag_free_slots": 10,
+            "equipped": None,
+            "home_level": 4,
+            "warehouse": {"log": 0},
+        }
+
+    def observe(self, force=False, **kwargs):
+        if self.snap.get("scene_kind") == "sandbox":
+            self.snap["clock"] = {
+                "dial": True, "phase": "day", "pointer_deg": 90.0,
+                "deg_to_night": 180.0, "est_secs_to_night": 240.0,
+            }
+            self.snap["time_phase"] = "day"
+        else:
+            self.snap["clock"] = None
+            self.snap["time_phase"] = None
+        return self.snap
+
+    def check_clock_only(self):
+        if self.snap.get("scene_kind") != "sandbox":
+            return None
+        return {
+            "dial": True, "phase": "day", "pointer_deg": 90.0,
+            "deg_to_night": 180.0, "est_secs_to_night": 240.0,
+        }
+
+    def read_fast(self):
+        return {
+            "scene_kind": self.snap.get("scene_kind"),
+            "hp": self.snap.get("hp"),
+            "position": list(self.snap.get("position") or [0, 0, 0]),
+            "equipped": self.snap.get("equipped"),
+            "in_world": True,
+        }
+
+    def invalidate(self):
+        return None
+
+
+class _DrySens(object):
+    def __init__(self, world):
+        self.world = world
+        self.perception = world
+
+    def observe(self, force=False, **kwargs):
+        return self.world.observe(force=force)
+
+    def check_clock_only(self):
+        return self.world.check_clock_only()
+
+    def read_fast(self):
+        return self.world.read_fast()
+
+
+class _DryMove(object):
+    def __init__(self, world):
+        self.world = world
+
+    def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+        z = target[2] if len(target) > 2 else target[1]
+        self.world.snap["position"] = [float(target[0]), 0.0, float(z)]
+        return {"ok": True, "arrived": True, "dist": 0.2}
+
+
+class _DrySkill(object):
+    def __init__(self, fn):
+        self.fn = fn
+
+    def execute(self, snap=None, **kwargs):
+        if self.fn is None:
+            return {"ok": True, "code": "OK", "reason": "dry", "delta": {}}
+        return self.fn(snap, **kwargs)
+
+    def escape_home(self, snap=None, **kwargs):
+        return self.execute(snap, **kwargs)
+
+
+class _DryReg(object):
+    def __init__(self, world):
+        self.world = world
+
+        def enter(snap=None, **kwargs):
+            world.snap["scene_kind"] = "sandbox"
+            world.snap["nearby"] = [
+                {"id": 1, "prefab": "grass", "actions": [8], "dist": 1.0, "x": 1, "z": 0},
+                {"id": 2, "prefab": "sapling", "actions": [8], "dist": 1.2, "x": 0, "z": 1},
+                {"id": 3, "prefab": "flint", "actions": [9], "dist": 1.4, "x": 1, "z": 1},
+            ]
+            world.snap["choppable_trees"] = [
+                {"id": 9, "prefab": "evergreen", "actions": [5], "dist": 3.0, "x": 4, "z": 0},
+            ]
+            return {"ok": True, "code": "OK", "reason": "进沙盒", "delta": {}}
+
+        def home(snap=None, **kwargs):
+            world.snap["scene_kind"] = "home"
+            world.snap["nearby"] = []
+            world.snap["choppable_trees"] = []
+            return {"ok": True, "code": "OK", "reason": "回家", "delta": {}}
+
+        def craft(item, cost):
+            def fn(snap=None, **kwargs):
+                inv = (snap or world.snap).setdefault("inventory", {})
+                for pref, need in cost.items():
+                    if int(inv.get(pref) or 0) < need:
+                        return {"ok": False, "code": "NO_TOOL", "reason": "缺料", "delta": {}}
+                for pref, need in cost.items():
+                    inv[pref] = int(inv.get(pref) or 0) - need
+                inv[item] = int(inv.get(item) or 0) + 1
+                return {"ok": True, "code": "OK", "reason": "造%s" % item, "delta": {item: 1}}
+            return fn
+
+        self._skills = {
+            "enter_sandbox": _DrySkill(enter),
+            "escape_home": _DrySkill(home),
+            "craft_axe": _DrySkill(craft("axe", {"twigs": 1, "flint": 1})),
+            "craft_torch": _DrySkill(craft("torch", {"cutgrass": 2, "twigs": 2})),
+            "craft_shovel": _DrySkill(craft("shovel", {"twigs": 2, "flint": 2})),
+            "night_hold": _DrySkill(None),
+            "clear_panel": _DrySkill(None),
+            "eat_recovery": _DrySkill(None),
+        }
+
+    def get(self, name):
+        return self._skills.get(name)
+
+
+def _configure_utf8_stdio():
+    """Windows 控制台默认 cp1252/GBK，打印中文 JSON 会 UnicodeEncodeError。
+
+    有 reconfigure 就切到 UTF-8 + replace；没有就跳过，不影响其它平台。
+    """
+    for _s in (sys.stdout, sys.stderr):
+        if hasattr(_s, "reconfigure"):
+            try:
+                _s.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def main(argv=None):
+    _configure_utf8_stdio()
+    parser = argparse.ArgumentParser(description="v2 仿生神经主循环")
+    parser.add_argument("--goal", default="wood_2_stacks")
+    parser.add_argument("--target-logs", type=int, default=None)
+    parser.add_argument("--batch-logs", type=int, default=None)
+    parser.add_argument("--max-cycles", type=int, default=120)
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--reset-memory", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    if args.dry_run:
+        try:
+            return _dry_run(args)
+        except Exception as exc:
+            print(json.dumps({
+                "dry_run": True, "ok": False, "error": type(exc).__name__,
+                "summary": str(exc)[:180],
+            }, ensure_ascii=False), flush=True)
+            return 1
+    runner = build_live_stack(
+        goal_name=args.goal,
+        target_logs=args.target_logs,
+        batch_logs=args.batch_logs,
+        offline=bool(args.offline),
+        reset_memory=bool(args.reset_memory),
+        max_cycles=args.max_cycles,
+    )
+    try:
+        summary = runner.run()
+    finally:
+        log = getattr(runner, "_live_log", None)
+        close = getattr(log, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+    print(json.dumps({
+        "done": summary.get("done"),
+        "reason": summary.get("reason"),
+        "cycles": summary.get("cycles"),
+        "deposited_logs": summary.get("deposited_logs"),
+        "target_logs": summary.get("target_logs"),
+        "cortex_calls": summary.get("cortex_calls"),
+        "reflex_interrupts": summary.get("reflex_interrupts"),
+    }, ensure_ascii=False), flush=True)
+    return 0 if summary.get("done") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

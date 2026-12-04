@@ -1,0 +1,909 @@
+{
+ "_meta": {
+  "builtAt": "2026-12-02T17:33:35",
+  "builder": "ts/build_domain_kb.py",
+  "parser": "build_knowledge.parse_rows",
+  "language": {
+   "status": "exact",
+   "entries": 73776
+  },
+  "gaps": [
+   "食物腐烂秒数只在 respreparedfood_cfg 里；生食/烤物的 perishTime 为 null，没有另表可 exact 对齐。",
+   "resitem_cooked 只有 49 行，没有 green_cap→green_cap_cooked、berries→berries_cooked。烤物三维在 tipsfood，来源链不在 cooked 表。",
+   "resarmor.SanityUp/SanityDown 是 0/1 标志，不是每分钟回复量。高礼帽/花环的回复速率不在表内。",
+   "花环 items.desc 写会腐坏，但 resarmor.Spoiled=0。腐坏秒数未解出。",
+   "火把在 resitem_tips 的次数/时间/耐久三列都是 0。新火把耐久 100 只来自 notes/15 真机，不写入表内字段。",
+   "resweaponlistimp 有 63 列，行内夹着动画名，整表没有 exact 吃完。工具伤害/次数以 tips 的 exact 行为准。",
+   "rescreature_template.Sanityaura 只有 0/1，不是光环强度。shadow_skittish 不在这张表。",
+   "每棵树掉几根木头、砍一棵耗几次斧耐久，配置表没有。不估算棵数。",
+   "背包容量只在 coords.json 注记里出现过「16/20 格」，没有当常量写进规则。",
+   "buff.Effect 是 {类型,数值} 串，没有效果码到三维的对照表，不把 buff 算进恢复方案。",
+   "探索设置表解出的是文案（如「春/无」），不是家园≤5 级这条机制。"
+  ],
+  "tables": [
+   {
+    "table": "ressurvivalnotelistimp",
+    "status": "exact",
+    "rows": 40,
+    "columns": 8,
+    "gaps": []
+   },
+   {
+    "table": "respersonalworld_exploresettinglistimp",
+    "status": "exact",
+    "rows": 364,
+    "columns": 4,
+    "gaps": [
+     "只有文案 id，没有机制参数"
+    ]
+   }
+  ]
+ },
+ "home": {
+  "noDamage": true,
+  "freeFillMaxLevel": 5,
+  "autoRegen": "血/饿/理智向满回复。实测饥饿与理智直接回满（当次读数 160/140），血量约每 6 秒 +10，不是瞬间满血。",
+  "noDayClock": true,
+  "sandboxTimePausesOnLeave": true,
+  "cannotSkipNightByGoingHome": true,
+  "source": "live_verified",
+  "evidence": [
+   "notes/15 家园回属性：饥饿/理智回满 160/140，血量 6 秒一跳 +10",
+   "ts/safety.py 家园不掉血、回属性",
+   "ts/nightwatch.py / ts/clock.py 家园没有昼夜轮盘",
+   "任务单给定：家园≤5 级免费回满；离开沙盒后沙盒时间暂停，不能靠回家跳黑夜"
+  ],
+  "notInConfigTables": "respersonalworld_exploresetting 只有图标/文案 id，没有这条阈值"
+ },
+ "sandbox": {
+  "hasClock": true,
+  "phases": [
+   "day",
+   "dusk",
+   "night"
+  ],
+  "nightWithoutLightLethal": true,
+  "duskNightSanityDrain": true,
+  "lowSanitySpawnsShadows": true,
+  "periodicHounds": true,
+  "torchWatch": {
+   "action": "傍晚前装备火把，并预留原料",
+   "materials": {
+    "cutgrass": 2,
+    "twigs": 2
+   },
+   "recipe": "torch"
+  },
+  "source": "live_verified",
+  "evidence": [
+   "notes/15 低理智刷爬行暗影怪致死；猎犬咬死复盘",
+   "notes/13a 教程：夜晚前做火把并装备",
+   "recipes.json torch = cutgrass×2 + twigs×2"
+  ]
+ },
+ "cave": {
+  "darkInDaytime": true,
+  "doNotUseBrightnessAsNight": true,
+  "source": "live_verified",
+  "evidence": [
+   "ts/nightwatch.py 洞穴白天也暗，禁止用亮度判夜"
+  ]
+ },
+ "uiMechanics": {
+  "mapPausesGame": true,
+  "mapPauseEvidence": "notes/15 打开小地图后顶部显示「游戏已经自动暂停!」",
+  "toolsDoNotStack": true,
+  "stackedMaterialsSaveSlots": true,
+  "source": "live_verified"
+ },
+ "survivalNotes": [
+  {
+   "id": 1,
+   "descriptionId": 770331,
+   "description": "家园升至2星",
+   "topTextId": 750108,
+   "topText": "第1天",
+   "topSub": 1,
+   "achieveId": 7033,
+   "award": "33,20000;",
+   "guideWindow": 2,
+   "guideWindowId": 274
+  },
+  {
+   "id": 2,
+   "descriptionId": 770011,
+   "description": "采集30次任意资源",
+   "topTextId": 750108,
+   "topText": "第1天",
+   "topSub": 1,
+   "achieveId": 7001,
+   "award": "2501,500;",
+   "guideWindow": 0,
+   "guideWindowId": 0
+  },
+  {
+   "id": 3,
+   "descriptionId": 770021,
+   "description": "使用烹饪锅烹饪3个任意料理",
+   "topTextId": 750108,
+   "topText": "第1天",
+   "topSub": 1,
+   "achieveId": 7002,
+   "award": "33,20000;",
+   "guideWindow": 0,
+   "guideWindowId": 0
+  },
+  {
+   "id": 4,
+   "descriptionId": 770031,
+   "description": "击败3只蜘蛛",
+   "topTextId": 750108,
+   "topText": "第1天",
+   "topSub": 1,
+   "achieveId": 7003,
+   "award": "2501,500;",
+   "guideWindow": 0,
+   "guideWindowId": 0
+  },
+  {
+   "id": 5,
+   "descriptionId": 770041,
+   "description": "在冒险指南中完成10个研究或实战条目",
+   "topTextId": 750108,
+   "topText": "第1天",
+   "topSub": 1,
+   "achieveId": 7004,
+   "award": "2501,500;",
+   "guideWindow": 2,
+   "guideWindowId": 201
+  },
+  {
+   "id": 6,
+   "descriptionId": 770341,
+   "description": "家园升至3星",
+   "topTextId": 750109,
+   "topText": "第2天",
+   "topSub": 2,
+   "achieveId": 7034,
+   "award": "33,20000;",
+   "guideWindow": 2,
+   "guideWindowId": 274
+  },
+  {
+   "id": 7,
+   "descriptionId": 770051,
+   "description": "任意特质的觉醒等级达到2级",
+   "topTextId": 750109,
+   "topText": "第2天",
+   "topSub": 2,
+   "achieveId": 7005,
+   "award": "2501,500;",
+   "guideWindow": 2,
+   "guideWindowId": 80
+  },
+  {
+   "id": 8,
+   "descriptionId": 770541,
+   "description": "在冒险指南中完成25个研究或实战条目",
+   "topTextId": 750109,
+   "topText": "第2天",
+   "topSub": 2,
+   "achieveId": 7054,
+   "award": "2501,500;",
+   "guideWindow": 2,
+   "guideWindowId": 201
+  },
+  {
+   "id": 9,
+   "descriptionId": 770101,
+   "description": "添加1名好友",
+   "topTextId": 750109,
+   "topText": "第2天",
+   "topSub": 2,
+   "achieveId": 7010,
+   "award": "1006,10;",
+   "guideWindow": 2,
+   "guideWindowId": 74
+  },
+  {
+   "id": 10,
+   "descriptionId": 770081,
+   "description": "结识1名幸存者",
+   "topTextId": 750109,
+   "topText": "第2天",
+   "topSub": 2,
+   "achieveId": 7008,
+   "award": "3100,5;",
+   "guideWindow": 2,
+   "guideWindowId": 204
+  },
+  {
+   "id": 11,
+   "descriptionId": 770351,
+   "description": "家园升至4星",
+   "topTextId": 750110,
+   "topText": "第3天",
+   "topSub": 3,
+   "achieveId": 7035,
+   "award": "33,20000;",
+   "guideWindow": 2,
+   "guideWindowId": 274
+  },
+  {
+   "id": 12,
+   "descriptionId": 770111,
+   "description": "组队通关1次副本",
+   "topTextId": 750110,
+   "topText": "第3天",
+   "topSub": 3,
+   "achieveId": 7011,
+   "award": "20001,1;",
+   "guideWindow": 2,
+   "guideWindowId": 216
+  },
+  {
+   "id": 13,
+   "descriptionId": 770061,
+   "description": "在工坊中改造任意武器2次",
+   "topTextId": 750110,
+   "topText": "第3天",
+   "topSub": 3,
+   "achieveId": 7006,
+   "award": "22,100;",
+   "guideWindow": 2,
+   "guideWindowId": 215
+  },
+  {
+   "id": 14,
+   "descriptionId": 770131,
+   "description": "在交易行中上架或购买1次物品",
+   "topTextId": 750110,
+   "topText": "第3天",
+   "topSub": 3,
+   "achieveId": 7013,
+   "award": "555,300;",
+   "guideWindow": 2,
+   "guideWindowId": 108
+  },
+  {
+   "id": 15,
+   "descriptionId": 770281,
+   "description": "在冒险指南中完成39个研究或实战条目",
+   "topTextId": 750110,
+   "topText": "第3天",
+   "topSub": 3,
+   "achieveId": 7028,
+   "award": "2501,500;",
+   "guideWindow": 2,
+   "guideWindowId": 201
+  },
+  {
+   "id": 16,
+   "descriptionId": 770371,
+   "description": "家园升至5星",
+   "topTextId": 750111,
+   "topText": "第4天",
+   "topSub": 4,
+   "achieveId": 7037,
+   "award": "33,20000;",
+   "guideWindow": 2,
+   "guideWindowId": 274
+  },
+  {
+   "id": 17,
+   "descriptionId": 770141,
+   "description": "加入冒险团",
+   "topTextId": 750111,
+   "topText": "第4天",
+   "topSub": 4,
+   "achieveId": 7014,
+   "award": "666,300;",
+   "guideWindow": 2,
+   "guideWindowId": 188
+  },
+  {
+   "id": 18,
+   "descriptionId": 770191,
+   "description": "在冒险团中提交5次建造订单",
+   "topTextId": 750111,
+   "topText": "第4天",
+   "topSub": 4,
+   "achieveId": 7019,
+   "award": "666,500;",
+   "guideWindow": 2,
+   "guideWindowId": 190
+  },
+  {
+   "id": 19,
+   "descriptionId": 770171,
+   "description": "在工坊中给任意武器激活1个雕文",
+   "topTextId": 750113,
+   "topText": "第6天",
+   "topSub": 6,
+   "achieveId": 7017,
+   "award": "100007,12;",
+   "guideWindow": 2,
+   "guideWindowId": 215
+  },
+  {
+   "id": 20,
+   "descriptionId": 770121,
+   "description": "拥有3只宠物",
+   "topTextId": 750111,
+   "topText": "第4天",
+   "topSub": 4,
+   "achieveId": 7012,
+   "award": "1113,10;",
+   "guideWindow": 2,
+   "guideWindowId": 78
+  },
+  {
+   "id": 21,
+   "descriptionId": 770221,
+   "description": "累计建造10个不同的家园装饰品",
+   "topTextId": 750112,
+   "topText": "第5天",
+   "topSub": 5,
+   "achieveId": 7022,
+   "award": "555,300;",
+   "guideWindow": 2,
+   "guideWindowId": 77
+  },
+  {
+   "id": 22,
+   "descriptionId": 770231,
+   "description": "累计通关5次副本（含狩猎场和斗技场）",
+   "topTextId": 750112,
+   "topText": "第5天",
+   "topSub": 5,
+   "achieveId": 7023,
+   "award": "22,100;",
+   "guideWindow": 2,
+   "guideWindowId": 216
+  },
+  {
+   "id": 23,
+   "descriptionId": 770071,
+   "description": "任意1把武器的熟练度达到1级",
+   "topTextId": 750112,
+   "topText": "第5天",
+   "topSub": 5,
+   "achieveId": 7027,
+   "award": "22,100;",
+   "guideWindow": 1,
+   "guideWindowId": 852
+  },
+  {
+   "id": 24,
+   "descriptionId": 770381,
+   "description": "在工坊中将任意防具改造到2级",
+   "topTextId": 750112,
+   "topText": "第5天",
+   "topSub": 5,
+   "achieveId": 7038,
+   "award": "2520,10;",
+   "guideWindow": 2,
+   "guideWindowId": 215
+  },
+  {
+   "id": 25,
+   "descriptionId": 770161,
+   "description": "在冒险指南中完成60个研究或实战条目",
+   "topTextId": 750112,
+   "topText": "第5天",
+   "topSub": 5,
+   "achieveId": 7016,
+   "award": "2501,1000;",
+   "guideWindow": 2,
+   "guideWindowId": 201
+  },
+  {
+   "id": 26,
+   "descriptionId": 770411,
+   "description": "家园升至6星",
+   "topTextId": 750113,
+   "topText": "第6天",
+   "topSub": 6,
+   "achieveId": 7041,
+   "award": "33,30000;",
+   "guideWindow": 2,
+   "guideWindowId": 274
+  },
+  {
+   "id": 27,
+   "descriptionId": 770461,
+   "description": "获得1只坐骑",
+   "topTextId": 750113,
+   "topText": "第6天",
+   "topSub": 6,
+   "achieveId": 7046,
+   "award": "131326,5;",
+   "guideWindow": 1,
+   "guideWindowId": 939
+  },
+  {
+   "id": 28,
+   "descriptionId": 770471,
+   "description": "解锁冒险指南-实战手稿中的任一特质",
+   "topTextId": 750113,
+   "topText": "第6天",
+   "topSub": 6,
+   "achieveId": 7047,
+   "award": "2501,1000;",
+   "guideWindow": 2,
+   "guideWindowId": 253
+  },
+  {
+   "id": 29,
+   "descriptionId": 770401,
+   "description": "累计领取3次家园小精灵奖励",
+   "topTextId": 750111,
+   "topText": "第4天",
+   "topSub": 4,
+   "achieveId": 7040,
+   "award": "33,30000;",
+   "guideWindow": 2,
+   "guideWindowId": 203
+  },
+  {
+   "id": 30,
+   "descriptionId": 770251,
+   "description": "任意1只宠物达到5级",
+   "topTextId": 750113,
+   "topText": "第6天",
+   "topSub": 6,
+   "achieveId": 7025,
+   "award": "1113,10;",
+   "guideWindow": 2,
+   "guideWindowId": 78
+  },
+  {
+   "id": 31,
+   "descriptionId": 770301,
+   "description": "累计获得30件不同的时装",
+   "topTextId": 750114,
+   "topText": "第7天",
+   "topSub": 7,
+   "achieveId": 7030,
+   "award": "55,100;",
+   "guideWindow": 2,
+   "guideWindowId": 83
+  },
+  {
+   "id": 32,
+   "descriptionId": 770481,
+   "description": "任意坐骑进阶1次",
+   "topTextId": 750114,
+   "topText": "第7天",
+   "topSub": 7,
+   "achieveId": 7048,
+   "award": "140401,5;",
+   "guideWindow": 1,
+   "guideWindowId": 79
+  },
+  {
+   "id": 33,
+   "descriptionId": 770551,
+   "description": "在奇珍货栈购买3件道具",
+   "topTextId": 750114,
+   "topText": "第7天",
+   "topSub": 7,
+   "achieveId": 7055,
+   "award": "33,30000;",
+   "guideWindow": 2,
+   "guideWindowId": 360
+  },
+  {
+   "id": 34,
+   "descriptionId": 770491,
+   "description": "任意特质的觉醒等级达到3级",
+   "topTextId": 750114,
+   "topText": "第7天",
+   "topSub": 7,
+   "achieveId": 7049,
+   "award": "2501,1000;",
+   "guideWindow": 2,
+   "guideWindowId": 80
+  },
+  {
+   "id": 35,
+   "descriptionId": 770501,
+   "description": "任意1把武器的熟练度达到2级",
+   "topTextId": 750114,
+   "topText": "第7天",
+   "topSub": 7,
+   "achieveId": 7050,
+   "award": "22,100;",
+   "guideWindow": 1,
+   "guideWindowId": 852
+  },
+  {
+   "id": 36,
+   "descriptionId": 770421,
+   "description": "使用武器棱晶兑换武器4次",
+   "topTextId": 750115,
+   "topText": "第8天",
+   "topSub": 8,
+   "achieveId": 7042,
+   "award": "22,100;",
+   "guideWindow": 2,
+   "guideWindowId": 358
+  },
+  {
+   "id": 37,
+   "descriptionId": 770211,
+   "description": "家园繁荣度达到25000",
+   "topTextId": 750115,
+   "topText": "第8天",
+   "topSub": 8,
+   "achieveId": 7021,
+   "award": "33,30000;",
+   "guideWindow": 2,
+   "guideWindowId": 100
+  },
+  {
+   "id": 38,
+   "descriptionId": 770511,
+   "description": "累计拥有8个特质",
+   "topTextId": 750115,
+   "topText": "第8天",
+   "topSub": 8,
+   "achieveId": 7051,
+   "award": "2509,1;",
+   "guideWindow": 2,
+   "guideWindowId": 80
+  },
+  {
+   "id": 39,
+   "descriptionId": 770561,
+   "description": "在广场进行1次坐骑喂养",
+   "topTextId": 750115,
+   "topText": "第8天",
+   "topSub": 8,
+   "achieveId": 7056,
+   "award": "666,500;",
+   "guideWindow": 2,
+   "guideWindowId": 351
+  },
+  {
+   "id": 40,
+   "descriptionId": 770531,
+   "description": "解锁冒险指南-实战手稿中的任一护甲",
+   "topTextId": 750115,
+   "topText": "第8天",
+   "topSub": 8,
+   "achieveId": 7053,
+   "award": "9009,10;",
+   "guideWindow": 2,
+   "guideWindowId": 253
+  }
+ ],
+ "exploreSettings": {
+  "rows": 364,
+  "uniqueShown": 40,
+  "unresolvedNameAndSetting": 0,
+  "sample": [
+   {
+    "id": 10,
+    "icon": "Resources/spring",
+    "nameId": 10017,
+    "name": "春",
+    "settingId": 10050,
+    "setting": "无"
+   },
+   {
+    "id": 11,
+    "icon": "Resources/spring",
+    "nameId": 10017,
+    "name": "春",
+    "settingId": 10051,
+    "setting": "极短"
+   },
+   {
+    "id": 12,
+    "icon": "Resources/spring",
+    "nameId": 10017,
+    "name": "春",
+    "settingId": 10052,
+    "setting": "短"
+   },
+   {
+    "id": 13,
+    "icon": "Resources/spring",
+    "nameId": 10017,
+    "name": "春",
+    "settingId": 10053,
+    "setting": "正常"
+   },
+   {
+    "id": 14,
+    "icon": "Resources/spring",
+    "nameId": 10017,
+    "name": "春",
+    "settingId": 10054,
+    "setting": "长"
+   },
+   {
+    "id": 15,
+    "icon": "Resources/spring",
+    "nameId": 10017,
+    "name": "春",
+    "settingId": 10055,
+    "setting": "极长"
+   },
+   {
+    "id": 16,
+    "icon": "Resources/spring",
+    "nameId": 10017,
+    "name": "春",
+    "settingId": 10056,
+    "setting": "随机"
+   },
+   {
+    "id": 20,
+    "icon": "Resources/summer",
+    "nameId": 10018,
+    "name": "夏",
+    "settingId": 10050,
+    "setting": "无"
+   },
+   {
+    "id": 21,
+    "icon": "Resources/summer",
+    "nameId": 10018,
+    "name": "夏",
+    "settingId": 10051,
+    "setting": "极短"
+   },
+   {
+    "id": 22,
+    "icon": "Resources/summer",
+    "nameId": 10018,
+    "name": "夏",
+    "settingId": 10052,
+    "setting": "短"
+   },
+   {
+    "id": 23,
+    "icon": "Resources/summer",
+    "nameId": 10018,
+    "name": "夏",
+    "settingId": 10053,
+    "setting": "正常"
+   },
+   {
+    "id": 24,
+    "icon": "Resources/summer",
+    "nameId": 10018,
+    "name": "夏",
+    "settingId": 10054,
+    "setting": "长"
+   },
+   {
+    "id": 25,
+    "icon": "Resources/summer",
+    "nameId": 10018,
+    "name": "夏",
+    "settingId": 10055,
+    "setting": "极长"
+   },
+   {
+    "id": 26,
+    "icon": "Resources/summer",
+    "nameId": 10018,
+    "name": "夏",
+    "settingId": 10056,
+    "setting": "随机"
+   },
+   {
+    "id": 30,
+    "icon": "Resources/autumn",
+    "nameId": 10019,
+    "name": "秋",
+    "settingId": 10050,
+    "setting": "无"
+   },
+   {
+    "id": 31,
+    "icon": "Resources/autumn",
+    "nameId": 10019,
+    "name": "秋",
+    "settingId": 10051,
+    "setting": "极短"
+   },
+   {
+    "id": 32,
+    "icon": "Resources/autumn",
+    "nameId": 10019,
+    "name": "秋",
+    "settingId": 10052,
+    "setting": "短"
+   },
+   {
+    "id": 33,
+    "icon": "Resources/autumn",
+    "nameId": 10019,
+    "name": "秋",
+    "settingId": 10053,
+    "setting": "正常"
+   },
+   {
+    "id": 34,
+    "icon": "Resources/autumn",
+    "nameId": 10019,
+    "name": "秋",
+    "settingId": 10054,
+    "setting": "长"
+   },
+   {
+    "id": 35,
+    "icon": "Resources/autumn",
+    "nameId": 10019,
+    "name": "秋",
+    "settingId": 10055,
+    "setting": "极长"
+   },
+   {
+    "id": 36,
+    "icon": "Resources/autumn",
+    "nameId": 10019,
+    "name": "秋",
+    "settingId": 10056,
+    "setting": "随机"
+   },
+   {
+    "id": 40,
+    "icon": "Resources/winter",
+    "nameId": 10020,
+    "name": "冬",
+    "settingId": 10050,
+    "setting": "无"
+   },
+   {
+    "id": 41,
+    "icon": "Resources/winter",
+    "nameId": 10020,
+    "name": "冬",
+    "settingId": 10051,
+    "setting": "极短"
+   },
+   {
+    "id": 42,
+    "icon": "Resources/winter",
+    "nameId": 10020,
+    "name": "冬",
+    "settingId": 10052,
+    "setting": "短"
+   },
+   {
+    "id": 43,
+    "icon": "Resources/winter",
+    "nameId": 10020,
+    "name": "冬",
+    "settingId": 10053,
+    "setting": "正常"
+   },
+   {
+    "id": 44,
+    "icon": "Resources/winter",
+    "nameId": 10020,
+    "name": "冬",
+    "settingId": 10054,
+    "setting": "长"
+   },
+   {
+    "id": 45,
+    "icon": "Resources/winter",
+    "nameId": 10020,
+    "name": "冬",
+    "settingId": 10055,
+    "setting": "极长"
+   },
+   {
+    "id": 46,
+    "icon": "Resources/winter",
+    "nameId": 10020,
+    "name": "冬",
+    "settingId": 10056,
+    "setting": "随机"
+   },
+   {
+    "id": 50,
+    "icon": "SingleWorld/start_resource",
+    "nameId": 10021,
+    "name": "起始季节",
+    "settingId": 10017,
+    "setting": "春"
+   },
+   {
+    "id": 51,
+    "icon": "SingleWorld/start_resource",
+    "nameId": 10021,
+    "name": "起始季节",
+    "settingId": 10018,
+    "setting": "夏"
+   },
+   {
+    "id": 52,
+    "icon": "SingleWorld/start_resource",
+    "nameId": 10021,
+    "name": "起始季节",
+    "settingId": 10019,
+    "setting": "秋"
+   },
+   {
+    "id": 53,
+    "icon": "SingleWorld/start_resource",
+    "nameId": 10021,
+    "name": "起始季节",
+    "settingId": 10020,
+    "setting": "冬"
+   },
+   {
+    "id": 60,
+    "icon": "SingleWorld/day",
+    "nameId": 10022,
+    "name": "昼夜",
+    "settingId": 10053,
+    "setting": "正常"
+   },
+   {
+    "id": 61,
+    "icon": "SingleWorld/day",
+    "nameId": 10022,
+    "name": "昼夜",
+    "settingId": 10057,
+    "setting": "长白昼"
+   },
+   {
+    "id": 62,
+    "icon": "SingleWorld/day",
+    "nameId": 10022,
+    "name": "昼夜",
+    "settingId": 10058,
+    "setting": "长黄昏"
+   },
+   {
+    "id": 63,
+    "icon": "SingleWorld/day",
+    "nameId": 10022,
+    "name": "昼夜",
+    "settingId": 10059,
+    "setting": "长夜晚"
+   },
+   {
+    "id": 64,
+    "icon": "SingleWorld/day",
+    "nameId": 10022,
+    "name": "昼夜",
+    "settingId": 10060,
+    "setting": "无白昼"
+   },
+   {
+    "id": 65,
+    "icon": "SingleWorld/day",
+    "nameId": 10022,
+    "name": "昼夜",
+    "settingId": 10061,
+    "setting": "无黄昏"
+   },
+   {
+    "id": 66,
+    "icon": "SingleWorld/day",
+    "nameId": 10022,
+    "name": "昼夜",
+    "settingId": 10062,
+    "setting": "无夜晚"
+   },
+   {
+    "id": 67,
+    "icon": "SingleWorld/day",
+    "nameId": 10022,
+    "name": "昼夜",
+    "settingId": 10063,
+    "setting": "仅白昼"
+   }
+  ],
+  "note": "这张表是探索设置的图标和文案 id，没有家园等级阈值、没有昼夜秒数。"
+ }
+}

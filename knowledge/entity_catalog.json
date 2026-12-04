@@ -1,0 +1,742 @@
+{
+ "_meta": {
+  "builtAt": "2026-12-02T17:33:35",
+  "builder": "ts/build_domain_kb.py",
+  "parser": "build_knowledge.parse_rows",
+  "language": {
+   "status": "exact",
+   "entries": 73776
+  },
+  "gaps": [
+   "食物腐烂秒数只在 respreparedfood_cfg 里；生食/烤物的 perishTime 为 null，没有另表可 exact 对齐。",
+   "resitem_cooked 只有 49 行，没有 green_cap→green_cap_cooked、berries→berries_cooked。烤物三维在 tipsfood，来源链不在 cooked 表。",
+   "resarmor.SanityUp/SanityDown 是 0/1 标志，不是每分钟回复量。高礼帽/花环的回复速率不在表内。",
+   "花环 items.desc 写会腐坏，但 resarmor.Spoiled=0。腐坏秒数未解出。",
+   "火把在 resitem_tips 的次数/时间/耐久三列都是 0。新火把耐久 100 只来自 notes/15 真机，不写入表内字段。",
+   "resweaponlistimp 有 63 列，行内夹着动画名，整表没有 exact 吃完。工具伤害/次数以 tips 的 exact 行为准。",
+   "rescreature_template.Sanityaura 只有 0/1，不是光环强度。shadow_skittish 不在这张表。",
+   "每棵树掉几根木头、砍一棵耗几次斧耐久，配置表没有。不估算棵数。",
+   "背包容量只在 coords.json 注记里出现过「16/20 格」，没有当常量写进规则。",
+   "buff.Effect 是 {类型,数值} 串，没有效果码到三维的对照表，不把 buff 算进恢复方案。",
+   "探索设置表解出的是文案（如「春/无」），不是家园≤5 级这条机制。"
+  ],
+  "tables": [
+   {
+    "table": "rescreature_templatelistimp",
+    "status": "exact",
+    "rows": 117,
+    "columns": 22,
+    "gaps": [
+     "Sanityaura 只是 0/1",
+     "shadow_skittish 不在表内",
+     "DropId 未与 loot 表关联"
+    ]
+   }
+  ]
+ },
+ "actionCodes": {
+  "9": "pick/interact",
+  "11": "chop",
+  "145": "decoration"
+ },
+ "actionCodeSource": "live_verified notes/13c",
+ "trees": {
+  "includePrefabs": [
+   "evergreen",
+   "evergreen_sparse",
+   "deciduoustree",
+   "twiggytree",
+   "marsh_tree",
+   "mushtree",
+   "livingtree"
+  ],
+  "excludeSubstring": [
+   "stump",
+   "sapling"
+  ],
+  "requireAction": 11,
+  "source": "live_verified",
+  "evidence": "notes/13c：evergreen_new actions 含 11 可砍；stump 排除；sapling 也有 11 但砍了不消耗，不当活树。"
+ },
+ "threats": [
+  {
+   "prefab": "bearger",
+   "level": "boss",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 95,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "Subtype=95"
+  },
+  {
+   "prefab": "deerclops",
+   "level": "boss",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 96,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "Subtype=96，首领"
+  },
+  {
+   "prefab": "dragonfly",
+   "level": "boss",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 94,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "Subtype=94"
+  },
+  {
+   "prefab": "moose",
+   "level": "boss",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 91,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "Subtype=91"
+  },
+  {
+   "prefab": "crawlinghorror",
+   "level": "critical",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 70,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "live_verified",
+   "note": "低理智刷出，notes/15 实测致死"
+  },
+  {
+   "prefab": "crawlingnightmare",
+   "level": "critical",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 71,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "暗影系，Subtype=71"
+  },
+  {
+   "prefab": "nightmarebeak",
+   "level": "critical",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 73,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "暗影系，Subtype=73"
+  },
+  {
+   "prefab": "terrorbeak",
+   "level": "critical",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 72,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "与 crawlinghorror 同族暗影，Subtype=72"
+  },
+  {
+   "prefab": "firehound",
+   "level": "high",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 23,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "与 hound 同族，Subtype=23"
+  },
+  {
+   "prefab": "hound",
+   "level": "high",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 22,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "live_verified",
+   "note": "沙盒定期刷猎犬，贴脸可致死"
+  },
+  {
+   "prefab": "icehound",
+   "level": "high",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 24,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "与 hound 同族，Subtype=24"
+  },
+  {
+   "prefab": "tentacle",
+   "level": "high",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 77,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "Subtype=77"
+  },
+  {
+   "prefab": "shadow_bishop",
+   "level": "listed",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 75,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "Tag/名字命中 monster 或 shadow。Sanityaura 在这张表里只是 0/1，不是光环强度。"
+  },
+  {
+   "prefab": "shadow_knight",
+   "level": "listed",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 76,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "Tag/名字命中 monster 或 shadow。Sanityaura 在这张表里只是 0/1，不是光环强度。"
+  },
+  {
+   "prefab": "shadow_rook",
+   "level": "listed",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 74,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "Tag/名字命中 monster 或 shadow。Sanityaura 在这张表里只是 0/1，不是光环强度。"
+  },
+  {
+   "prefab": "shadow_skittish",
+   "level": "medium",
+   "inTemplate": false,
+   "type": null,
+   "subtype": null,
+   "sanityAuraFlag": null,
+   "tag": null,
+   "source": "live_verified",
+   "note": "任务单点名。rescreature_template 没有这一行"
+  },
+  {
+   "prefab": "spider",
+   "level": "medium",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 3,
+   "sanityAuraFlag": 1,
+   "tag": "\"monster\",\"spider\",\"scarytoprey\",\"spider\",\"trader\",\"combat\"",
+   "source": "config_table",
+   "note": "Tag 含 monster"
+  },
+  {
+   "prefab": "spider_warrior",
+   "level": "medium",
+   "inTemplate": true,
+   "type": 2,
+   "subtype": 19,
+   "sanityAuraFlag": 0,
+   "tag": "",
+   "source": "config_table",
+   "note": "Subtype=19"
+  }
+ ],
+ "sanityAuraNote": "Sanityaura 列在 117 行里只有 0 和 1，不能当光环强度。",
+ "buildings": {
+  "rule": "工位 BUILD/LIGHT/SCIENCE/DECOR/PLANT 的产物进 placing；显式表里的道具（花环/斧/稿）留在背包。来源 craft_skill.py，不是配置表布尔列。",
+  "buildingStations": [
+   "BUILD",
+   "DECOR",
+   "LIGHT",
+   "PLANT",
+   "SCIENCE"
+  ],
+  "examples": [
+   {
+    "prefab": "blood_crystal_bait",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "blood_crystal": 6,
+     "transistor": 1,
+     "boards": 1
+    }
+   },
+   {
+    "prefab": "blood_crystal_trap",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "blood_crystal": 4,
+     "flint": 1,
+     "boards": 2
+    }
+   },
+   {
+    "prefab": "campfire",
+    "station": "LIGHT",
+    "isBuilding": true,
+    "source": "craft_skill.BUILDING_RECIPES",
+    "materials": {
+     "cutgrass": 3,
+     "log": 2
+    }
+   },
+   {
+    "prefab": "cartographydesk",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "compass": 1,
+     "boards": 4
+    }
+   },
+   {
+    "prefab": "catalagent1",
+    "station": "PLANT",
+    "isBuilding": true,
+    "source": "station:PLANT",
+    "materials": {
+     "superpoop": 1,
+     "decrease_health": 50
+    }
+   },
+   {
+    "prefab": "catalagent2",
+    "station": "PLANT",
+    "isBuilding": true,
+    "source": "station:PLANT",
+    "materials": {
+     "superdelicious": 1,
+     "decrease_hunger": 50
+    }
+   },
+   {
+    "prefab": "catalagent3",
+    "station": "PLANT",
+    "isBuilding": true,
+    "source": "station:PLANT",
+    "materials": {
+     "superfragrant": 1,
+     "decrease_sanity": 50
+    }
+   },
+   {
+    "prefab": "ccmd_extractant",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "poop": 1
+    }
+   },
+   {
+    "prefab": "checkpoint2",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "silk": 2,
+     "log": 1,
+     "astrolabe": 1
+    }
+   },
+   {
+    "prefab": "coldfire",
+    "station": "LIGHT",
+    "isBuilding": true,
+    "source": "station:LIGHT",
+    "materials": {
+     "cutgrass": 3,
+     "nitre": 2
+    }
+   },
+   {
+    "prefab": "coldfirepit",
+    "station": "LIGHT",
+    "isBuilding": true,
+    "source": "station:LIGHT",
+    "materials": {
+     "nitre": 2,
+     "cutstone": 4,
+     "transistor": 2
+    }
+   },
+   {
+    "prefab": "elementsaltarsingle",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "cutstone": 2,
+     "fish": 1,
+     "charcoal": 2
+    }
+   },
+   {
+    "prefab": "firepit",
+    "station": "LIGHT",
+    "isBuilding": true,
+    "source": "craft_skill.BUILDING_RECIPES",
+    "materials": {
+     "log": 2,
+     "rocks": 12
+    }
+   },
+   {
+    "prefab": "firesuppressor",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "gears": 2,
+     "ice": 15,
+     "transistor": 2
+    }
+   },
+   {
+    "prefab": "giftwrap1",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "papyrus": 1,
+     "petals": 1
+    }
+   },
+   {
+    "prefab": "gunpowder",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "rottenegg": 1,
+     "charcoal": 1,
+     "nitre": 1
+    }
+   },
+   {
+    "prefab": "lighter",
+    "station": "LIGHT",
+    "isBuilding": true,
+    "source": "station:LIGHT",
+    "materials": {
+     "rope": 1,
+     "goldnugget": 1,
+     "petals": 3
+    }
+   },
+   {
+    "prefab": "lightning_rod",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "goldnugget": 4,
+     "cutstone": 1
+    }
+   },
+   {
+    "prefab": "madscience_lab",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "cutstone": 2,
+     "transistor": 2
+    }
+   },
+   {
+    "prefab": "minerhat",
+    "station": "LIGHT",
+    "isBuilding": true,
+    "source": "station:LIGHT",
+    "materials": {
+     "strawhat": 1,
+     "goldnugget": 1,
+     "fireflies": 1
+    }
+   },
+   {
+    "prefab": "molehat",
+    "station": "LIGHT",
+    "isBuilding": true,
+    "source": "station:LIGHT",
+    "materials": {
+     "mole": 2,
+     "transistor": 2,
+     "wormlight": 1
+    }
+   },
+   {
+    "prefab": "mushroom_light",
+    "station": "LIGHT",
+    "isBuilding": true,
+    "source": "station:LIGHT",
+    "materials": {
+     "shroom_skin": 1
+    }
+   },
+   {
+    "prefab": "mushroom_light2",
+    "station": "LIGHT",
+    "isBuilding": true,
+    "source": "station:LIGHT",
+    "materials": {
+     "shroom_skin": 1,
+     "boards": 1
+    }
+   },
+   {
+    "prefab": "pumpkin_lantern",
+    "station": "LIGHT",
+    "isBuilding": true,
+    "source": "station:LIGHT",
+    "materials": {
+     "pumpkin": 1,
+     "fireflies": 1
+    }
+   },
+   {
+    "prefab": "rainometer",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "boards": 2,
+     "goldnugget": 2,
+     "rope": 2
+    }
+   },
+   {
+    "prefab": "researchlab",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "craft_skill.BUILDING_RECIPES",
+    "materials": {
+     "goldnugget": 1,
+     "log": 4,
+     "rocks": 4
+    }
+   },
+   {
+    "prefab": "researchlab2",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "craft_skill.BUILDING_RECIPES",
+    "materials": {
+     "boards": 4,
+     "cutstone": 2,
+     "transistor": 2
+    }
+   },
+   {
+    "prefab": "researchlab3",
+    "station": "MAGIC",
+    "isBuilding": true,
+    "source": "craft_skill.BUILDING_RECIPES",
+    "materials": {
+     "livinglog": 3,
+     "purplegem": 1,
+     "nightmarefuel": 7
+    }
+   },
+   {
+    "prefab": "researchlab4",
+    "station": "MAGIC",
+    "isBuilding": true,
+    "source": "craft_skill.BUILDING_RECIPES",
+    "materials": {
+     "rabbit": 4,
+     "boards": 4,
+     "tophat": 1
+    }
+   },
+   {
+    "prefab": "sculptingtable",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "cutstone": 2,
+     "boards": 2,
+     "twigs": 4
+    }
+   },
+   {
+    "prefab": "seafaring_prototyper",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "boards": 4
+    }
+   },
+   {
+    "prefab": "table_winters_feast",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "boards": 1,
+     "beefalowool": 1
+    }
+   },
+   {
+    "prefab": "tacklestation",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "driftwood_log": 1,
+     "boneshard": 1,
+     "transistor": 1
+    }
+   },
+   {
+    "prefab": "transistor",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "goldnugget": 2,
+     "cutstone": 1
+    }
+   },
+   {
+    "prefab": "turfcraftingstation",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "thulecite_pieces": 6,
+     "cutstone": 3,
+     "wetgoop": 1
+    }
+   },
+   {
+    "prefab": "winter_treestand",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "poop": 2,
+     "boards": 1
+    }
+   },
+   {
+    "prefab": "winterometer",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "boards": 2,
+     "goldnugget": 2
+    }
+   },
+   {
+    "prefab": "wintersfeastoven",
+    "station": "SCIENCE",
+    "isBuilding": true,
+    "source": "station:SCIENCE",
+    "materials": {
+     "cutstone": 1,
+     "marble": 1,
+     "log": 1
+    }
+   }
+  ],
+  "exampleCount": 38,
+  "itemExamples": [
+   {
+    "prefab": "torch",
+    "station": "LIGHT",
+    "isBuilding": false,
+    "source": "craft_skill.BUILDING_RECIPES",
+    "materials": {
+     "cutgrass": 2,
+     "twigs": 2
+    }
+   },
+   {
+    "prefab": "axe",
+    "station": "TOOLS",
+    "isBuilding": false,
+    "source": "craft_skill.BUILDING_RECIPES",
+    "materials": {
+     "twigs": 1,
+     "flint": 1
+    }
+   },
+   {
+    "prefab": "pickaxe",
+    "station": "TOOLS",
+    "isBuilding": false,
+    "source": "craft_skill.BUILDING_RECIPES",
+    "materials": {
+     "twigs": 2,
+     "flint": 2
+    }
+   },
+   {
+    "prefab": "spear",
+    "station": "WAR",
+    "isBuilding": false,
+    "source": "station:WAR",
+    "materials": {
+     "twigs": 2,
+     "rope": 1,
+     "flint": 1
+    }
+   },
+   {
+    "prefab": "armorgrass",
+    "station": "ARMOR",
+    "isBuilding": false,
+    "source": "station:ARMOR",
+    "materials": {
+     "cutgrass": 10,
+     "twigs": 2
+    }
+   },
+   {
+    "prefab": "flowerhat",
+    "station": "DRESS",
+    "isBuilding": false,
+    "source": "craft_skill.BUILDING_RECIPES",
+    "materials": {
+     "petals": 12
+    }
+   },
+   {
+    "prefab": "tophat",
+    "station": "DRESS",
+    "isBuilding": false,
+    "source": "craft_skill.BUILDING_RECIPES",
+    "materials": {
+     "silk": 6
+    }
+   }
+  ]
+ }
+}

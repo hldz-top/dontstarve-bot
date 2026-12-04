@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""领域知识库查询。只读 JSON，进程内缓存，无副作用。
+
+  python3 ts/domain_kb.py --summary
+  python3 ts/domain_kb.py --estimate-wood 20
+"""
+import argparse
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+KB = os.path.join(ROOT, "knowledge")
+
+_CACHE = {}
+
+STAT_KEY = {"sanity": "sanity", "hunger": "hunger", "health": "health"}
+BEST_KEY = {
+    "sanity": "bestSanityOptions",
+    "hunger": "bestHungerOptions",
+    "health": "bestHealthOptions",
+}
+# coords.json 注记「16/20 格」按占用/容量来读。不当成已测定常量，只用于趟数估算并标明。
+BAG_SLOTS_NOTED = 20
+# 会改移速的随身装备。加成数值表里没有，不在这里编。
+SPEED_EQUIP_PREFABS = ("cane", "orangestaff", "yellowamulet", "ruinshat")
+
+
+def _load(name):
+    if name not in _CACHE:
+        with open(os.path.join(KB, name), encoding="utf-8") as f:
+            _CACHE[name] = json.load(f)
+    return _CACHE[name]
+
+
+def recovery():
+    return _load("recovery_catalog.json")
+
+
+def tools():
+    return _load("tools_catalog.json")
+
+
+def world():
+    return _load("world_rules.json")
+
+
+def entities():
+    return _load("entity_catalog.json")
+
+
+def _norm_inv(inventory):
+    out = {}
+    if not inventory:
+        return out
+    if isinstance(inventory, dict):
+        for k, v in inventory.items():
+            try:
+                out[str(k)] = int(v)
+            except (TypeError, ValueError):
+                out[str(k)] = 1
+        return out
+    if isinstance(inventory, (list, tuple)):
+        for it in inventory:
+            if isinstance(it, dict):
+                pf = it.get("prefab") or it.get("name")
+                n = it.get("count") or it.get("num") or 1
+            else:
+                pf, n = it, 1
+            if pf:
+                out[str(pf)] = out.get(str(pf), 0) + int(n)
+    return out
+
+
+def get_food_info(prefab):
+    return (recovery().get("foods") or {}).get(prefab)
+
+
+def top_foods(by="sanity", limit=15):
+    key = STAT_KEY.get(by, by)
+    rows = []
+    for f in (recovery().get("foods") or {}).values():
+        v = f.get(key)
+        if isinstance(v, (int, float)) and v > 0:
+            rows.append(f)
+    rows.sort(key=lambda f: (-(f.get(key) or 0), f.get("prefab") or ""))
+    return rows[:limit]
+
+
+def get_tool_info(prefab):
+    return (tools().get("tools") or {}).get(prefab)
+
+
+def _items_by_prefab():
+    if "_by_prefab" not in _CACHE:
+        idx = {}
+        raw = (_load("items.json").get("items") or {})
+        rows = raw.values() if isinstance(raw, dict) else raw
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            pf = row.get("prefab")
+            if pf and pf not in idx:
+                idx[str(pf)] = row
+        _CACHE["_by_prefab"] = idx
+    return _CACHE["_by_prefab"]
+
+
+def _catalog_text(prefab, *keys):
+    """只取表里已有的中文名/描述。空的就没有，不编一个。"""
+    sources = (get_tool_info(prefab) or {}, _items_by_prefab().get(prefab) or {})
+    for src in sources:
+        for key in keys:
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def get_speed_options(inventory):
+    """背包/随身里已有的加速装备。不写移速倍率，表里没有这个数。"""
+    inv = _norm_inv(inventory)
+    out = []
+    for prefab in SPEED_EQUIP_PREFABS:
+        try:
+            n = int(inv.get(prefab) or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n <= 0:
+            continue
+        row = {"prefab": prefab, "count": n}
+        name = _catalog_text(prefab, "nameCn", "name")
+        desc = _catalog_text(prefab, "desc")
+        if name:
+            row["nameCn"] = name
+        if desc:
+            row["desc"] = desc
+        out.append(row)
+    return out
+
+
+def stack_size(prefab):
+    stacks = tools().get("stackSizes") or {}
+    if prefab in stacks:
+        return stacks[prefab]
+    food = get_food_info(prefab)
+    if food and food.get("maxStack") is not None:
+        return food["maxStack"]
+    tool = get_tool_info(prefab)
+    if tool and tool.get("maxStack") is not None:
+        return tool["maxStack"]
+    return None
+
+
+def get_world_rule(key):
+    doc = world()
+    if key in doc and key != "_meta":
+        return doc[key]
+    return None
+
+
+def _owned_options(stat, inventory):
+    inv = _norm_inv(inventory)
+    if not inv:
+        return []
+    key = STAT_KEY[stat]
+    out = []
+    foods = recovery().get("foods") or {}
+    for pf, n in inv.items():
+        if n <= 0:
+            continue
+        food = foods.get(pf)
+        if food and isinstance(food.get(key), (int, float)) and food[key] > 0:
+            out.append({
+                "id": "bag:" + pf,
+                "kind": "inventory",
+                "prefab": pf,
+                "nameCn": food.get("nameCn"),
+                "stat": stat,
+                "amount": food.get(key),
+                "count": n,
+                "cost": "背包已有",
+                "prerequisite": "已在背包，×%s" % n,
+                "perishes": food.get("perishTime") not in (None, 0, 0.0),
+                "source": food.get("source"),
+                "rank": 1,
+                "why": "不用现做。表内 %s=%s" % (key, food.get(key)),
+            })
+        if stat == "sanity":
+            for eq in recovery().get("sanityEquips") or []:
+                if eq.get("prefab") == pf and eq.get("sanityUpFlag"):
+                    out.append({
+                        "id": "bag-equip:" + pf,
+                        "kind": "inventory",
+                        "prefab": pf,
+                        "nameCn": eq.get("nameCn"),
+                        "stat": "sanity",
+                        "amount": None,
+                        "count": n,
+                        "cost": "背包已有，装备",
+                        "prerequisite": "已在背包",
+                        "perishes": bool(eq.get("perishes")),
+                        "source": "resarmorlistimp",
+                        "rank": 1,
+                        "why": "SanityUp 标志为 1，速率不在表内。",
+                    })
+    out.sort(key=lambda x: (-(x.get("amount") or 0), x.get("prefab") or ""))
+    return out
+
+
+def get_recovery_plan(stat, home_level=None, inventory=None, in_sandbox=True):
+    """按成本/速度给恢复方案。家园≤5 级时免费回满排第一，且不只返回花瓣。"""
+    if stat not in BEST_KEY:
+        return []
+    base = list(recovery().get(BEST_KEY[stat]) or [])
+    home_opts, rest = [], []
+    for opt in base:
+        if opt.get("id") == "home_free_fill":
+            if home_level is None or home_level > 5:
+                continue
+            item = dict(opt)
+            item["inSandbox"] = bool(in_sandbox)
+            if in_sandbox:
+                item["prerequisite"] = (
+                    "家园 %s 级≤5。人在沙盒：回家后三维回满，沙盒时间暂停，不能靠这跳黑夜。"
+                    % home_level)
+            else:
+                item["prerequisite"] = "已在家园，等级 %s≤5，站着就回。" % home_level
+            home_opts.append(item)
+            continue
+        if stat == "sanity" and opt.get("prefab") == "petals":
+            continue
+        rest.append(dict(opt))
+    owned = _owned_options(stat, inventory)
+    rest.sort(key=lambda x: (
+        x.get("rank", 50),
+        -(x.get("amount") or 0) if isinstance(x.get("amount"), (int, float)) else 0,
+    ))
+    return home_opts + owned + rest
+
+
+def _slots_for(count, prefab):
+    ss = stack_size(prefab)
+    if not count:
+        return 0
+    if ss in (None, 0):
+        return count  # 不堆叠，一件一格
+    return (count + ss - 1) // ss
+
+
+def estimate_wood_campaign(target_stacks=20, have_inventory=None, home_level=4):
+    """20 组木头的格子预算。棵数和斧耗没有表内依据，不估。"""
+    log_ss = stack_size("log")
+    if not log_ss:
+        log_ss = None
+    logs = None if not log_ss else int(target_stacks) * int(log_ss)
+    axe = get_tool_info("axe") or {}
+    gaxe = get_tool_info("goldenaxe") or {}
+    torch = get_tool_info("torch") or {}
+    inv = _norm_inv(have_inventory)
+
+    # 备用 4 把斧 + 4 支火把：成品各占 1 格；原料按 40 堆叠。
+    spare_axes, spare_torches = 4, 4
+    mats = {}
+    for rec, n in ((axe.get("recipe") or {}, spare_axes),
+                   (torch.get("recipe") or {}, spare_torches)):
+        for k, v in rec.items():
+            mats[k] = mats.get(k, 0) + int(v) * n
+    mat_slots = {}
+    material_slot_total = 0
+    for k, v in mats.items():
+        slots = _slots_for(v, k)
+        mat_slots[k] = {"count": v, "stack": stack_size(k), "slots": slots}
+        material_slot_total += slots
+    finished_slots = spare_axes + spare_torches
+    log_slots = int(target_stacks)
+    bag = BAG_SLOTS_NOTED
+
+    def trips(extra):
+        return (log_slots + extra + bag - 1) // bag
+
+    have_logs = inv.get("log") or 0
+    return {
+        "targetStacks": int(target_stacks),
+        "logStackSize": log_ss,
+        "logsNeeded": logs,
+        "logsStillNeed": None if logs is None else max(0, logs - have_logs),
+        "treesEstimate": None,
+        "treesNote": "配置表没有每棵树的圆木掉落，不估砍树数。",
+        "axe": {
+            "prefab": "axe",
+            "uses": axe.get("durabilityUses"),
+            "damage": axe.get("damage"),
+            "recipe": axe.get("recipe"),
+            "usesPerTree": None,
+            "axesNeeded": None,
+            "note": "次数来自 resitem_tips exact。每棵耗几次没有表，不算总消耗。",
+        },
+        "goldenaxe": {
+            "uses": gaxe.get("durabilityUses"),
+            "recipe": gaxe.get("recipe"),
+            "note": "同次数下黄金斧更耐用（400 vs 100），但要金块和科学机器二本。",
+        },
+        "torch": {
+            "recipe": torch.get("recipe"),
+            "configDurability": torch.get("durabilityUses"),
+            "liveNewTorch": (torch.get("liveDurability") or {}).get("newTorch"),
+            "note": "表内耐久为空。真机新火把显示 100，不拿来反推总支数。",
+        },
+        "homeLevel": home_level,
+        "homeRefill": home_level is not None and home_level <= 5,
+        "bagSlotsNoted": bag,
+        "bagSlotsNote": "coords.json 注记背包曾显示 16/20。下面趟数按容量 20 估算，不是表内常量。",
+        "carry": {
+            "logsSlots": log_slots,
+            "finishedSpares": {
+                "axes": spare_axes,
+                "torches": spare_torches,
+                "slots": finished_slots,
+                "why": "axe/torch maxStack=0，一把一格。",
+            },
+            "stackedMaterials": {
+                "forAxes": spare_axes,
+                "forTorches": spare_torches,
+                "materials": mat_slots,
+                "slots": material_slot_total,
+                "why": "树枝/燧石/草堆叠 40，同样 4+4 件备用只占 %s 格，成品要 %s 格。"
+                       % (material_slot_total, finished_slots),
+            },
+            "slotSave": finished_slots - material_slot_total,
+        },
+        "trips": {
+            "logsOnlyIfToolsEquipped": trips(0),
+            "logsPlusFinishedSpares": trips(finished_slots),
+            "logsPlusStackedMaterials": trips(material_slot_total),
+            "recommended": "斧和火把拿在手上不占背包。背包优先塞圆木。"
+                           "备用走原料堆叠，不要背一排成品斧/火把。",
+        },
+    }
+
+
+# 5 = CHOP 砍伐。11 = DIG。活树不挖，只挖砍倒后留下的树类树桩。
+CHOP_ACTION = 5
+DIG_ACTION = 11
+TREE_PREFAB_KEYS = (
+    "evergreen", "deciduous", "twiggy", "marsh_tree", "tree_marsh",
+    "mushtree", "livingtree", "palm",
+)
+# 这些词出现在 prefab 里就绝不能当树桩挖。树苗/草/浆果/坟墓/大理石都在这里。
+STUMP_FORBID_KEYS = (
+    "sapling", "grass", "berry", "grave", "mound", "marble", "flower", "reeds",
+)
+
+
+def is_choppable_tree(unit):
+    if not isinstance(unit, dict):
+        return False
+    prefab = str(unit.get("prefab") or "")
+    actions = unit.get("actions") or []
+    try:
+        actions = [int(a) for a in actions]
+    except (TypeError, ValueError):
+        return False
+    if CHOP_ACTION not in actions:
+        return False
+    low = prefab.lower()
+    if "stump" in low or "sapling" in low or "marble" in low:
+        return False
+    return any(k in low for k in TREE_PREFAB_KEYS)
+
+
+def is_diggable_stump(unit):
+    """树类树桩才可挖。活树（还带 CHOP）不挖，树苗/草/坟墓一律否。"""
+    if not isinstance(unit, dict):
+        return False
+    actions = unit.get("actions") or []
+    try:
+        actions = [int(a) for a in actions]
+    except (TypeError, ValueError):
+        return False
+    if DIG_ACTION not in actions or CHOP_ACTION in actions:
+        return False
+    low = str(unit.get("prefab") or "").lower()
+    if any(k in low for k in STUMP_FORBID_KEYS):
+        return False
+    if "stump" in low or any(k in low for k in TREE_PREFAB_KEYS):
+        return True
+    return False
+
+
+def is_hostile(prefab):
+    p = str(prefab or "")
+    for row in entities().get("threats") or []:
+        if row.get("prefab") == p:
+            return row.get("level") in ("critical", "high", "boss", "medium", "listed")
+    return False
+
+
+def _nm(opt):
+    return opt.get("nameCn") or opt.get("prefab") or opt.get("id")
+
+
+def summary_for_prompt(home_level=4, max_chars=900):
+    """给慢层 / jev 的短摘要。超长就截断。"""
+    axe = get_tool_info("axe") or {}
+    gaxe = get_tool_info("goldenaxe") or {}
+    torch = get_tool_info("torch") or {}
+    shovel = get_tool_info("shovel") or {}
+    flower = get_tool_info("flowerhat") or {}
+    hat = get_tool_info("tophat") or {}
+    cap = get_food_info("green_cap_cooked") or {}
+    taffy = get_food_info("taffy") or {}
+    petals = get_food_info("petals") or {}
+    balls = get_food_info("meatballs") or {}
+    home = "家园≤5级站着回血/饿/理智（血约 6 秒 +10，饿/理智回满）。" if home_level is not None and home_level <= 5 else "家园已超过 5 级，不能再当免费回三维。"
+    lines = [
+        "设定摘要（表内数字，缺的不编）：",
+        home + "离开沙盒后沙盒时间暂停，不能靠回家跳黑夜。家园没有昼夜轮盘。",
+        "理智：花环 SanityUp=1（花瓣×12，描述写缓慢回复且会腐，表内 Spoiled=0、速率空）。"
+        "高礼帽 SanityUp=1（丝绸×6，需科学机器；描述没写回理智，只有标志）。"
+        "烤绿蘑菇理智 %s，太妃糖理智 %s。"
+        "花瓣食物理智 %s、生命 %s，采花才是教程里的回理智动作，量未知。"
+        % (cap.get("sanity"), taffy.get("sanity"), petals.get("sanity"), petals.get("health")),
+        "饥饿：肉丸 %s。回血别只盯花瓣。" % balls.get("hunger"),
+        "斧 伤害%s 次数%s 配方树枝×1燧石×1，不堆叠。黄金斧次数%s（金块×2树枝×4，二本）。"
+        "火把配方草×2树枝×2，tips 耐久为空；真机新的显示 100。"
+        % (axe.get("damage"), axe.get("durabilityUses"), gaxe.get("durabilityUses")),
+        "堆叠：圆木20，草/树枝/燧石40。工具 maxStack=0 占独立格，原料堆叠省格。",
+        "沙盒有昼夜。黑夜无光会致死，傍晚掉理智，低理智刷暗影（爬行暗影怪实测致死），定期猎犬。"
+        "洞穴白天也暗，别用亮度判夜。开小地图会暂停，可当急刹车。",
+        "砍活树：evergreen/tree_marsh 等且 actions 含 5，排除 stump/sapling/marble。",
+        "树桩（树类且 actions 有 %s、没有 %s）可用铲子（shovel，树枝×2 燧石×2，%s 耐久）挖出 +1 原木，绝不挖树苗/草/坟墓。"
+        % (DIG_ACTION, CHOP_ACTION, shovel.get("durabilityUses") if shovel.get("durabilityUses") is not None else 25),
+        "加速道具（如步行手杖 cane）与宠物/坐骑会改变移速，寻路按实测位移自动校准。",
+    ]
+    text = "".join(lines)
+    if len(text) > max_chars:
+        text = text[:max_chars - 1] + "…"
+    return text
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="领域知识库查询")
+    p.add_argument("--summary", action="store_true")
+    p.add_argument("--estimate-wood", type=int, metavar="STACKS")
+    p.add_argument("--home-level", type=int, default=4)
+    args = p.parse_args(argv)
+    if args.summary:
+        print(summary_for_prompt(home_level=args.home_level))
+        return 0
+    if args.estimate_wood is not None:
+        doc = estimate_wood_campaign(args.estimate_wood, home_level=args.home_level)
+        print(json.dumps(doc, ensure_ascii=False, indent=1))
+        return 0
+    p.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""0-token 脊髓快反射。只保命，不写回仓、家园休息或任何前置策略。
+
+R0 沙盒痛觉：怪贴脸或低血撤离；低理智/低饥饿只吃人类安全食物。
+树枝、草、木头等原料即使配置表标了饥饿值也不吃。
+can_eat=False 时不发进食，直接回 ≤5 级家园免费回满。
+R1 沙盒临夜：day 与 dusk 在距夜 ≤30° 且无火把有原料时静默备 1 根
+（盛夏极短黄昏轮盘仍可能报 day），不打断干活。
+imminent_night / night 才举火把或撤离。
+R2 任意场景：遮挡面板关掉。waiting / loading 不算遮挡。
+"""
+from dataclasses import dataclass, field
+
+import waterline
+
+
+FLEE_DIST = 4.5
+HP_RED = 60
+SANITY_RED = 45
+HUNGER_RED = 25
+FATAL_HP = -10
+PREP_TORCH_DEG = 30.0
+_HOUSE_BAGS = (6, 10, 11)
+_DUR_KEYS = ("dur", "durability", "left", "useLeft", "uses")
+
+
+@dataclass
+class ReflexAction:
+    rule_id: str
+    action: str
+    params: dict = field(default_factory=dict)
+    reason: str = ""
+
+
+class ReflexShield:
+    def __init__(self, can_eat=True):
+        # 默认 True，离线单测仍走“有安全食物就吃”。真机未标定进食按钮时关掉。
+        self.can_eat = bool(can_eat)
+
+    def evaluate(self, obs):
+        if not isinstance(obs, dict):
+            return None
+        if obs.get("scene_kind") == "sandbox":
+            hit = self._r0(obs)
+            if hit:
+                return hit
+            hit = self._r1(obs)
+            if hit:
+                return hit
+        return self._r2(obs)
+
+    def _r0(self, obs):
+        flee, why = _face(obs)
+        hp = _num(obs.get("hp", obs.get("health")))
+        if flee or (hp is not None and 0 <= hp <= HP_RED):
+            bits = []
+            if flee:
+                bits.append("怪物贴脸 %s" % why)
+            if hp is not None and 0 <= hp <= HP_RED:
+                bits.append("hp=%s≤%s" % (_fmt(hp), HP_RED))
+            return ReflexAction("R0", "escape_home", {}, "沙盒保命：" + "；".join(bits))
+        san = _num(obs.get("sanity"))
+        if san is not None and 0 <= san <= SANITY_RED:
+            if not self.can_eat:
+                return ReflexAction(
+                    "R0", "escape_home", {},
+                    "理智 %s≤%s，真机不空点进食，回≤5级家园免费回满三维" % (
+                        _fmt(san), SANITY_RED,
+                    ),
+                )
+            food = _best_safe_food(obs, "sanity")
+            if food:
+                return ReflexAction(
+                    "R0", "eat_recovery",
+                    {"stat": "sanity", "prefab": food},
+                    "理智 %s≤%s，吃 %s" % (_fmt(san), SANITY_RED, food),
+                )
+            return ReflexAction("R0", "escape_home", {}, "理智过低且没有安全回理智食物")
+        hun = _num(obs.get("hunger"))
+        if hun is not None and 0 <= hun <= HUNGER_RED:
+            if not self.can_eat:
+                return ReflexAction(
+                    "R0", "escape_home", {},
+                    "饥饿 %s≤%s，真机不空点进食，回≤5级家园免费回满三维" % (
+                        _fmt(hun), HUNGER_RED,
+                    ),
+                )
+            food = _best_safe_food(obs, "hunger")
+            if food:
+                return ReflexAction(
+                    "R0", "eat_recovery",
+                    {"stat": "hunger", "prefab": food},
+                    "饥饿 %s≤%s，吃 %s" % (_fmt(hun), HUNGER_RED, food),
+                )
+            return ReflexAction("R0", "escape_home", {}, "饥饿过低且没有安全口粮")
+        return None
+
+    def _r1(self, obs):
+        phase = _phase(obs)
+        # day / dusk 统一：距夜 ≤30° 且无火把有原料才静默备一根。
+        # 盛夏黄昏可能短于 30°，轮盘仍报 day，也要提前约 40 秒备好。
+        # 正常白天（deg > 30° 或没有余量）依旧放行。
+        if phase in ("day", "dusk"):
+            deg = _num((obs.get("clock") or {}).get("deg_to_night"))
+            if deg is None or deg > PREP_TORCH_DEG:
+                return None
+            if not _usable_torch(obs) and _torch_mats(obs):
+                return ReflexAction(
+                    "R1", "prep_torch",
+                    {"reason": "craft_torch_before_night"},
+                    "距夜≤30°无火把，提前备 1 根火把",
+                )
+            return None
+        if phase not in ("imminent_night", "night"):
+            return None
+        if _usable_torch(obs):
+            return ReflexAction(
+                "R1", "night_hold", {"reason": "torch"},
+                "临夜/夜，秒举火把",
+            )
+        if _torch_mats(obs):
+            return ReflexAction(
+                "R1", "night_hold", {"reason": "craft_torch"},
+                "临夜/夜，草枝够，现场搓火把",
+            )
+        return ReflexAction("R1", "escape_home", {}, "临夜/夜且无火把无原料，撤离")
+
+    def _r2(self, obs):
+        panel = obs.get("panel")
+        if not panel or panel in ("waiting", "loading"):
+            return None
+        return ReflexAction("R2", "clear_panel", {"panel": panel}, "面板 %s 遮挡" % panel)
+
+
+def _fmt(n):
+    if isinstance(n, float) and n == int(n):
+        return str(int(n))
+    return str(n)
+
+
+def _num(v):
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _phase(obs):
+    clock = obs.get("clock")
+    if isinstance(clock, dict) and clock.get("phase"):
+        return clock.get("phase")
+    return obs.get("time_phase")
+
+
+def _known_hostile(unit):
+    """地上 flint/花/乌鸦巢的引擎 cls 也是 UnitCreature，不能按 cls 当怪物。"""
+    if not isinstance(unit, dict):
+        return False
+    if unit.get("hostile") is True:
+        return True
+    prefab = unit.get("prefab")
+    if not prefab:
+        return False
+    import domain_kb
+    return bool(domain_kb.is_hostile(prefab))
+
+
+def _face(obs):
+    for h in obs.get("hostiles") or []:
+        if not isinstance(h, dict):
+            continue
+        d = _num(h.get("dist"))
+        if d is None or d > FLEE_DIST:
+            continue
+        # 无 prefab 的旧 mock 仍放行；带了名字就必须是真怪物或 hostile=True。
+        if h.get("prefab") and not _known_hostile(h):
+            continue
+        return True, "%s@%s" % (h.get("prefab"), d)
+    nearby = obs.get("nearby") or []
+    if not isinstance(nearby, (list, tuple)):
+        return False, None
+    for u in nearby:
+        if not _known_hostile(u):
+            continue
+        d = _num(u.get("dist"))
+        if d is not None and d <= FLEE_DIST:
+            return True, "%s@%s" % (u.get("prefab"), d)
+    return False, None
+
+
+def _prefab(obj):
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, dict):
+        return obj.get("prefab") or obj.get("name")
+    return None
+
+
+def _dur(obj):
+    if not isinstance(obj, dict):
+        return None
+    for key in _DUR_KEYS:
+        if obj.get(key) is not None:
+            return _num(obj.get(key))
+    return None
+
+
+def _torch_ok(obj):
+    if _prefab(obj) != "torch":
+        return False
+    dur = _dur(obj)
+    return dur is None or dur > 0
+
+
+def _usable_torch(obs):
+    if _torch_ok(obs.get("equipped")):
+        return True
+    saw = False
+    for key in ("inventory_items", "equipped_items", "hotbar_items"):
+        rows = obs.get(key)
+        if not isinstance(rows, list):
+            continue
+        for it in rows:
+            if not isinstance(it, dict) or it.get("prefab") != "torch":
+                continue
+            saw = True
+            if _torch_ok(it):
+                return True
+    if saw:
+        return False
+    return waterline.carried_count(obs, "torch") > 0
+
+
+def _torch_mats(obs):
+    return (waterline.carried_count(obs, "cutgrass") >= 2
+            and waterline.carried_count(obs, "twigs") >= 2)
+
+
+def _carry_map(obs):
+    """随身食物表。不读 warehouse。"""
+    out = {}
+    inv = obs.get("inventory")
+    if isinstance(inv, dict):
+        for key, val in inv.items():
+            try:
+                out[str(key)] = int(val)
+            except (TypeError, ValueError):
+                out[str(key)] = 1
+    items = obs.get("inventory_items")
+    if isinstance(items, list) and not isinstance(inv, dict):
+        for it in items:
+            if not isinstance(it, dict) or not it.get("prefab"):
+                continue
+            bt = it.get("bag_type", it.get("bag_key"))
+            try:
+                if int(bt) in _HOUSE_BAGS:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            pf = str(it["prefab"])
+            try:
+                n = int(it.get("num") or it.get("count") or 1)
+            except (TypeError, ValueError):
+                n = 1
+            out[pf] = out.get(pf, 0) + n
+    hand = _prefab(obs.get("equipped"))
+    if hand and out.get(str(hand), 0) <= 0:
+        out[str(hand)] = 1
+    return out
+
+
+def _safe_food(info, stat):
+    if not isinstance(info, dict):
+        return False
+    val = info.get(stat)
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+        return False
+    san = info.get("sanity")
+    if isinstance(san, (int, float)) and not isinstance(san, bool) and san < 0:
+        return False
+    hp = info.get("health")
+    if isinstance(hp, (int, float)) and not isinstance(hp, bool) and hp <= FATAL_HP:
+        return False
+    return True
+
+
+# 牛/伍迪口粮或基础耗材。表里的饥饿值不是人类回饱，真机点了还会卡死。
+_INEDIBLE_MATERIALS = {
+    "twigs", "cutgrass", "log", "flint", "rocks", "pinecone", "acorn",
+    "spoiled_food", "petals", "ash", "charcoal", "goldnugget", "gold_nugget",
+    "nitre", "marble", "boards", "rope", "cutstone",
+}
+
+
+def _best_safe_food(obs, stat):
+    import domain_kb as D
+    best_val, best_pf = -1, None
+    for pf, n in _carry_map(obs).items():
+        if n <= 0 or str(pf).lower() in _INEDIBLE_MATERIALS:
+            continue
+        info = D.get_food_info(pf)
+        if not _safe_food(info, stat):
+            continue
+        val = info.get(stat) or 0
+        if val > best_val:
+            best_val, best_pf = val, pf
+    return best_pf

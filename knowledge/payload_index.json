@@ -1,0 +1,13 @@
+{
+ "payloadFormat": "[u32 BE plaintextLen][ciphertext]",
+ "cipher": "16-byte block (AES-CBC like), padding to 16",
+ "decryptible": true,
+ "tableCount": 469,
+ "headerOk": 469,
+ "headerBad": 0,
+ "headerBadList": [],
+ "verifiedAgainstConfigTablesTxt": {
+  "nameHits": 469,
+  "sizeExact": 469
+ }
+}

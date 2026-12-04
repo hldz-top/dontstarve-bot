@@ -1,0 +1,799 @@
+#!/usr/bin/env python3
+"""大脑皮层：事件驱动的慢思考。默认走 OpenCode Go，失败就本地降级。
+
+系统提示词固定，方便吃 prompt cache。密钥只读环境变量，不落盘、不写进提示词。
+给模型的用户消息只放紧凑简报，不塞 nearby / visited 原数组，也不塞截图。
+"""
+import json
+import os
+import re
+import uuid
+import urllib.error
+import urllib.request
+
+import waterline
+
+
+DEFAULT_URL = os.environ.get(
+    "OPENCODE_GO_URL", "https://opencode.ai/zen/go/v1/chat/completions")
+DEFAULT_MODEL = os.environ.get("OPENCODE_GO_MODEL", "deepseek-v4.1-flash")
+DEFAULT_REASONING = os.environ.get("OPENCODE_GO_REASONING", "low")
+DEFAULT_TIMEOUT = float(os.environ.get("OPENCODE_GO_TIMEOUT", "25.0"))
+
+MACRO_NAMES = (
+    "harvest_forest",
+    "explore_and_replenish",
+    "goto_landmark",
+    "craft_gear",
+    "home_pitstop",
+    "travel",
+)
+_STATUSES = ("continue", "done", "escalate")
+_AXES = ("axe", "goldenaxe")
+_SHOVELS = ("shovel", "goldenshovel")
+_VITALS = (("hp", 130), ("sanity", 120), ("hunger", 130))
+_HIGH_AXE_DUR = 20.0
+_DROP_KEYS = {
+    "nearby", "visited_cells", "blocked_cells", "inventory_items",
+    "equipped_items", "hotbar_items", "choppable_trees", "diggable_stumps",
+    "hostiles", "image", "img", "screenshot", "screen", "pixels", "frame",
+    "png", "jpeg", "jpg", "base64", "b64",
+}
+
+# 固定不变。动态局面只放进 user 消息，避免把 cache 打穿。
+SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思考。脊髓负责保命，小脑负责赶路、砍树、顺手采和制造微操。不要替它们拆步骤。
+
+玩法：
+1. 家园是安全大本营：家园等级≤5 可免费回三维，双账仓库存取，没有昼夜。前期家园多白雾，不是采料区；沙盒才是资源大世界。
+2. 背包永久常备 1 组基础三件套（干草 cutgrass / 树枝 twigs / 燧石 flint，每组 40），绝不存仓。小脑在移动和砍树时会自动把低于 40 的基础料顺手补齐，满 40 就停采。跌破紧缺线（草<10 / 枝<10 / 燧<3）或 0 斧残局时，进沙盒后再派 explore_and_replenish，mode="replenish"。人还在家园时，不要直接派沙盒宏。
+3. 白天和黄昏都可以正常干活。黑夜降临的瞬间脊髓会自动举火把或现场续造。不要在黄昏提前停工，也不要为了躲夜逃回家（回家会暂停沙盒时间）。
+4. 砍树时如果带着铲子，小脑会自动挖树根，多拿 1 原木。燧石和树枝有闲余就顺手造铲子。已有至少 1 把高耐久斧（tool_dur.axe≥50）且需砍树时，即使燧石暂时仅 1~2 颗也优先直接 harvest_forest 砍树（小脑砍树途中会自动顺手捡燧石），绝不为凑第 3 颗燧石放弃眼前树林；只有 0 斧或最佳斧耐久<30 且原料不够续造斧时，才专程 explore_and_replenish 找燧石。
+目标完成度只看 goal.deposited_logs / goal.target_logs（本轮新入仓原木数）。warehouse_log 包含历史存量，不能把 warehouse_log 当成本轮已完成进度。
+5. 每次只输出一个 JSON 对象，不要 markdown，不要额外解释：{"thought":"简短中文思考","status":"continue"|"done"|"escalate","plan":[{"tool":"...","args":{...}}]}。plan 最多 3 步。tool 只能是下面 6 个。目标已经达成就 status="done" 且 plan=[]。局面无法安全继续就 status="escalate"。
+
+宏签名（场景不对就先 travel，禁止直接派错场景的宏）：
+- travel: {"dest":"sandbox"|"home"}。在家园要执行沙盒宏，第 1 步必须是 travel({"dest":"sandbox"})。在沙盒要回仓，第 1 步必须是 travel({"dest":"home"})。
+- home_pitstop: {"deposit_logs":true,"clear_junk":true,"rest":true}。仅 scene="home"。
+- explore_and_replenish: {"mode":"replenish"|"forest","focus":["cutgrass","twigs","flint"],"max_steps":8}。仅 scene="sandbox"。
+- harvest_forest: {"target_logs":40,"dig_stumps":true,"sweep":true,"max_trees":8}。仅 scene="sandbox"。
+- goto_landmark: {"xy":{"x":0,"z":0},"sweep":true}。仅 scene="sandbox"。
+- craft_gear: {"items":["axe"|"torch"|"shovel"]}。家园和沙盒都可以，背包原料够才造。"""
+
+
+def _api_key():
+    """依次查 OPENCODE_GO_KEY、JEV_KEY。都空就返回空串，调用方走降级。"""
+    for name in ("OPENCODE_GO_KEY", "JEV_KEY"):
+        val = os.environ.get(name)
+        if val and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _num(value, default=None):
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _goal(hippocampus):
+    raw = getattr(hippocampus, "goal", None) if hippocampus is not None else None
+    return raw if isinstance(raw, dict) else {}
+
+
+def _carried(obs, prefab):
+    try:
+        return int(waterline.carried_count(obs, prefab))
+    except Exception:
+        return 0
+
+
+def _has_any(obs, names):
+    return any(_carried(obs, name) > 0 for name in names)
+
+
+def _free_slots(obs):
+    if not isinstance(obs, dict):
+        return None
+    for key in ("bag_free_slots", "free_slots"):
+        if obs.get(key) is None:
+            continue
+        val = _num(obs.get(key))
+        if val is None:
+            continue
+        return int(val)
+    return None
+
+
+def _scene(obs):
+    if not isinstance(obs, dict):
+        return ""
+    return str(obs.get("scene_kind") or obs.get("scene") or "")
+
+
+def _home_level(obs):
+    if not isinstance(obs, dict):
+        return None
+    return _num(obs.get("home_level"))
+
+
+def _can_rest_home(obs):
+    level = _home_level(obs)
+    if level is None:
+        return True
+    return level <= 5
+
+
+def _low_vitals(obs):
+    if not isinstance(obs, dict):
+        return False
+    for name, floor in _VITALS:
+        val = obs.get(name)
+        if val is None and name == "hp":
+            val = obs.get("health")
+        val = _num(val)
+        if val is None:
+            continue
+        if val < floor:
+            return True
+    return False
+
+
+def _axe_dur(obs):
+    if not isinstance(obs, dict):
+        return None
+    eq = obs.get("equipped")
+    pref = None
+    if isinstance(eq, str):
+        pref = eq
+    elif isinstance(eq, dict):
+        pref = eq.get("prefab") or eq.get("name")
+        if pref in _AXES:
+            for key in ("dur", "durability", "left", "useLeft", "uses"):
+                if eq.get(key) is not None:
+                    return _num(eq.get(key))
+    if pref in _AXES and obs.get("equipped_dur") is not None:
+        return _num(obs.get("equipped_dur"))
+    if obs.get("axe_dur") is not None:
+        return _num(obs.get("axe_dur"))
+    td = obs.get("tool_dur")
+    if isinstance(td, dict):
+        for name in _AXES:
+            if td.get(name) is not None:
+                return _num(td.get(name))
+    return None
+
+
+def _high_dur_axe(obs):
+    if _carried(obs, "goldenaxe") > 0:
+        return True
+    dur = _axe_dur(obs)
+    return dur is not None and dur >= _HIGH_AXE_DUR
+
+
+def _tree_count(obs):
+    if not isinstance(obs, dict):
+        return 0
+    n = 0
+    summary = obs.get("nearby_summary")
+    if isinstance(summary, dict):
+        trees = summary.get("trees")
+        if isinstance(trees, dict):
+            n = max(n, _as_int(trees.get("count"), 0))
+        elif isinstance(trees, (int, float)) and not isinstance(trees, bool):
+            n = max(n, int(trees))
+    rows = obs.get("choppable_trees")
+    if isinstance(rows, list):
+        n = max(n, len(rows))
+    return n
+
+
+def _pos(obs):
+    if not isinstance(obs, dict):
+        return None
+    pos = obs.get("position")
+    if pos is None:
+        pos = obs.get("pos")
+    return pos
+
+
+def _field(obj, *names):
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        for name in names:
+            if obj.get(name) not in (None, ""):
+                return obj.get(name)
+        return None
+    for name in names:
+        val = getattr(obj, name, None)
+        if val not in (None, ""):
+            return val
+    return None
+
+
+def _stop_reason(last):
+    val = _field(last, "stop_reason", "stop", "code")
+    return str(val or "")
+
+
+def _tool_name(last):
+    val = _field(last, "tool", "kind")
+    return str(val or "")
+
+
+def _delta(last):
+    raw = _field(last, "delta")
+    return raw if isinstance(raw, dict) else {}
+
+
+def _fruitless_waterline(last):
+    """刚补完仍是 WATERLINE_LOW，且结果里看不到正增量，就算无果。"""
+    if _stop_reason(last) != "WATERLINE_LOW":
+        return False
+    tool = _tool_name(last)
+    if tool and tool != "explore_and_replenish":
+        return False
+    delta = _delta(last)
+    swept = delta.get("swept")
+    if isinstance(swept, dict):
+        for val in swept.values():
+            if _as_int(val, 0) > 0:
+                return False
+    for key in ("cutgrass", "twigs", "flint", "log"):
+        if _as_int(delta.get(key), 0) > 0:
+            return False
+    return True
+
+
+def _goto_blocked(last):
+    return _tool_name(last) == "goto_landmark" and _stop_reason(last) == "BLOCKED"
+
+
+def _step(tool, args=None):
+    return {"tool": tool, "args": dict(args or {})}
+
+
+def _pack(thought, status, plan):
+    status = str(status or "continue").strip().lower()
+    if status not in _STATUSES:
+        status = "continue"
+    clean = []
+    for step in plan or []:
+        if not isinstance(step, dict):
+            continue
+        tool = str(step.get("tool") or "").strip()
+        if tool not in MACRO_NAMES:
+            continue
+        args = step.get("args")
+        if not isinstance(args, dict):
+            args = {}
+        else:
+            args = dict(args)
+        if tool == "craft_gear" and isinstance(args.get("items"), str):
+            args["items"] = [args["items"]]
+        clean.append({"tool": tool, "args": args})
+        if len(clean) >= 3:
+            break
+    return {
+        "thought": str(thought or "")[:240],
+        "status": status,
+        "plan": clean,
+    }
+
+
+def _need_logs(hippocampus):
+    goal = _goal(hippocampus)
+    target = _as_int(goal.get("target_logs"), 0)
+    deposited = _as_int(goal.get("deposited_logs"), 0)
+    batch = _as_int(goal.get("batch_logs"), 0)
+    remaining = max(0, target - deposited) if target > 0 else 0
+    if batch > 0 and remaining > 0:
+        return min(batch, remaining)
+    if remaining > 0:
+        return remaining
+    if batch > 0:
+        return batch
+    return 8
+
+
+def _harvest_step(hippocampus):
+    return _step("harvest_forest", {
+        "target_logs": _need_logs(hippocampus),
+        "dig_stumps": True,
+        "sweep": True,
+        "max_trees": 8,
+    })
+
+
+def _should_bank(obs, hippocampus):
+    free = _free_slots(obs)
+    carried = _carried(obs, "log")
+    goal = _goal(hippocampus)
+    batch = _as_int(goal.get("batch_logs"), 0)
+    target = _as_int(goal.get("target_logs"), 0)
+    deposited = _as_int(goal.get("deposited_logs"), 0)
+    if free is not None and free <= 2:
+        return True
+    if batch > 0 and carried >= batch:
+        return True
+    if target > 0 and carried > 0 and deposited + carried >= target:
+        return True
+    return False
+
+
+def fallback_plan(obs, hippocampus, last_result=None):
+    """0 斧残局也能进沙盒。不是 v1 那套补丁状态机，只按当前局面选下一步。"""
+    try:
+        return _fallback(obs if isinstance(obs, dict) else {}, hippocampus, last_result)
+    except Exception:
+        return _pack("降级规划失败，先停手", "escalate", [])
+
+
+def _fallback(obs, hippocampus, last_result):
+    if hippocampus is not None and hasattr(hippocampus, "goal_done"):
+        try:
+            if hippocampus.goal_done():
+                return _pack("目标已达成", "done", [])
+        except Exception:
+            pass
+    scene = _scene(obs)
+    if scene == "home":
+        return _home_plan(obs)
+    if scene == "sandbox":
+        return _sandbox_plan(obs, hippocampus, last_result)
+    return _pack("场景不明，先停手等人看", "escalate", [])
+
+
+def _home_plan(obs):
+    log = _carried(obs, "log")
+    free = _free_slots(obs)
+    if log > 0 or (free is not None and free < 6) or (_can_rest_home(obs) and _low_vitals(obs)):
+        why = "家园整备"
+        if log > 0:
+            why = "身上还有原木，先入库"
+        elif free is not None and free < 6:
+            why = "背包空格不足，先清再出门"
+        else:
+            why = "三维偏低，家园先回满"
+        return _pack(why, "continue", [_step("home_pitstop")])
+    if (not _has_any(obs, _AXES)
+            and _carried(obs, "twigs") >= 1 and _carried(obs, "flint") >= 1):
+        return _pack("家园有料，造斧后进沙盒", "continue", [
+            _step("craft_gear", {"items": ["axe"]}),
+            _step("travel", {"dest": "sandbox"}),
+        ])
+    if (not _has_any(obs, ("torch",))
+            and _carried(obs, "cutgrass") >= 2 and _carried(obs, "twigs") >= 2):
+        return _pack("家园有料，造火把后进沙盒", "continue", [
+            _step("craft_gear", {"items": ["torch"]}),
+            _step("travel", {"dest": "sandbox"}),
+        ])
+    return _pack("0 斧残局也进沙盒，开新图补料", "continue", [
+        _step("travel", {"dest": "sandbox"}),
+    ])
+
+
+def _sandbox_plan(obs, hippocampus, last_result):
+    if _should_bank(obs, hippocampus):
+        return _pack("这批原木够了，回仓入库", "continue", [
+            _step("travel", {"dest": "home"}),
+            _step("home_pitstop"),
+        ])
+    twigs = _carried(obs, "twigs")
+    flint = _carried(obs, "flint")
+    grass = _carried(obs, "cutgrass")
+    has_axe = _has_any(obs, _AXES)
+    if not has_axe and twigs >= 1 and flint >= 1:
+        return _pack("没有斧，先造斧", "continue", [
+            _step("craft_gear", {"items": ["axe"]}),
+        ])
+    if not _has_any(obs, ("torch",)) and grass >= 2 and twigs >= 2:
+        return _pack("没有火把，先造火把", "continue", [
+            _step("craft_gear", {"items": ["torch"]}),
+        ])
+    if (not _has_any(obs, _SHOVELS) and has_axe and twigs >= 2 and flint >= 2
+            and (flint >= 4 or _high_dur_axe(obs))):
+        return _pack("有闲余燧石树枝，顺手造铲子挖根", "continue", [
+            _step("craft_gear", {"items": ["shovel"]}),
+        ])
+    try:
+        lows = list(waterline.low_targets(obs) or [])
+    except Exception:
+        lows = []
+    missing_axe = (not has_axe) and (twigs < 1 or flint < 1)
+    fruitless = _fruitless_waterline(last_result)
+    if missing_axe or (lows and not fruitless):
+        focus = list(lows)
+        if missing_axe:
+            for name, have in (("flint", flint), ("twigs", twigs)):
+                if have < 1 and name not in focus:
+                    focus.append(name)
+        return _pack("基础料紧缺，专程补货", "continue", [
+            _step("explore_and_replenish", {
+                "mode": "replenish",
+                "focus": focus,
+                "max_steps": 8,
+            }),
+        ])
+    if _tree_count(obs) >= 1:
+        return _pack("视野有活树，砍树挖根", "continue", [_harvest_step(hippocampus)])
+    nearest = _nearest_forest(hippocampus, _pos(obs))
+    if nearest and not _goto_blocked(last_result):
+        return _pack("去已知最近树林再砍", "continue", [
+            _step("goto_landmark", {
+                "xy": {"x": nearest.get("x"), "z": nearest.get("z")},
+                "sweep": True,
+            }),
+            _harvest_step(hippocampus),
+        ])
+    return _pack("附近没树，出去找林子", "continue", [
+        _step("explore_and_replenish", {"mode": "forest", "max_steps": 8}),
+    ])
+
+
+def _nearest_forest(hippocampus, pos):
+    if hippocampus is None or not hasattr(hippocampus, "nearest_forest"):
+        return None
+    try:
+        hit = hippocampus.nearest_forest(pos)
+    except Exception:
+        return None
+    if not isinstance(hit, dict):
+        return None
+    if hit.get("x") is None or hit.get("z") is None:
+        return None
+    return hit
+
+
+def _scrub(obj, depth=0):
+    """递归丢掉视野原数组和任何像截图的字段。"""
+    if depth > 6:
+        return None
+    if isinstance(obj, dict):
+        out = {}
+        for key, val in obj.items():
+            name = str(key)
+            if name in _DROP_KEYS or name.lower() in _DROP_KEYS:
+                continue
+            cleaned = _scrub(val, depth + 1)
+            if cleaned is None and val is not None:
+                continue
+            out[name] = cleaned
+        return out
+    if isinstance(obj, (list, tuple)):
+        if len(obj) > 8:
+            return {"_len": len(obj)}
+        return [_scrub(item, depth + 1) for item in obj]
+    if isinstance(obj, str):
+        low = obj.lower()
+        if obj.startswith("data:image") or "base64," in low:
+            return None
+        if len(obj) > 240:
+            return obj[:180]
+        return obj
+    if isinstance(obj, (int, float)) and not isinstance(obj, bool):
+        return obj
+    if isinstance(obj, bool) or obj is None:
+        return obj
+    return str(obj)[:120]
+
+
+def _manual_brief(obs):
+    obs = obs if isinstance(obs, dict) else {}
+    bag = {}
+    for pref in ("cutgrass", "twigs", "flint", "log", "axe", "goldenaxe",
+                 "torch", "shovel", "goldenshovel"):
+        n = _carried(obs, pref)
+        if n:
+            bag[pref] = n
+    clock = obs.get("clock") if isinstance(obs.get("clock"), dict) else None
+    return {
+        "scene": _scene(obs),
+        "hp": obs.get("hp", obs.get("health")),
+        "hunger": obs.get("hunger"),
+        "sanity": obs.get("sanity"),
+        "pos": _pos(obs),
+        "phase": None if clock is None else clock.get("phase"),
+        "clock": None if clock is None else {
+            "phase": clock.get("phase"),
+            "pointer_deg": clock.get("pointer_deg"),
+            "deg_to_night": clock.get("deg_to_night"),
+            "est_secs_to_night": clock.get("est_secs_to_night"),
+        },
+        "free_slots": _free_slots(obs),
+        "home_level": obs.get("home_level"),
+        "bag": bag,
+        "low": list(obs.get("low_prefabs") or []),
+        "waterline": obs.get("waterline") or "",
+    }
+
+
+def _obs_brief(obs, sensory):
+    brief = None
+    if sensory is not None and hasattr(sensory, "brief_for_cortex"):
+        try:
+            brief = sensory.brief_for_cortex(obs)
+        except Exception:
+            brief = None
+    if not isinstance(brief, dict):
+        brief = _manual_brief(obs)
+    return _scrub(brief)
+
+
+def _mem_brief(hippocampus, obs):
+    if hippocampus is None or not hasattr(hippocampus, "brief_for_cortex"):
+        return {}
+    try:
+        brief = hippocampus.brief_for_cortex(_pos(obs))
+    except Exception:
+        return {}
+    if not isinstance(brief, dict):
+        return {}
+    return _scrub(brief)
+
+
+def _compact_last(last):
+    if last is None:
+        return None
+    summary = _field(last, "summary", "reason")
+    return {
+        "tool": _tool_name(last) or None,
+        "stop": _stop_reason(last) or None,
+        "ok": _field(last, "ok"),
+        "summary": str(summary or "")[:120],
+    }
+
+
+def _user_payload(obs, hippocampus, sensory, last_result):
+    audit = False
+    if hippocampus is not None and hasattr(hippocampus, "needs_waterline_audit"):
+        try:
+            audit = bool(hippocampus.needs_waterline_audit())
+        except Exception:
+            audit = False
+    return {
+        "obs": _obs_brief(obs, sensory),
+        "memory": _mem_brief(hippocampus, obs),
+        "last": _compact_last(last_result),
+        "audit_due": audit,
+    }
+
+
+def _extract_json(text):
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.S)
+    if fence:
+        raw = fence.group(1).strip()
+    try:
+        got = json.loads(raw)
+    except Exception:
+        got = None
+    if isinstance(got, dict):
+        return got
+    start = raw.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(raw)):
+        ch = raw[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    got = json.loads(raw[start:i + 1])
+                except Exception:
+                    return None
+                return got if isinstance(got, dict) else None
+    return None
+
+
+def _assistant_text(body):
+    if isinstance(body, dict):
+        choices = body.get("choices")
+        if isinstance(choices, list) and choices:
+            msg = choices[0] if isinstance(choices[0], dict) else {}
+            message = msg.get("message") if isinstance(msg.get("message"), dict) else {}
+            content = message.get("content")
+            if content is None:
+                content = msg.get("text")
+            if isinstance(content, list):
+                bits = []
+                for part in content:
+                    if isinstance(part, dict):
+                        bits.append(str(part.get("text") or ""))
+                    else:
+                        bits.append(str(part))
+                return "".join(bits)
+            if content is not None:
+                return str(content)
+        if body.get("content") is not None:
+            return str(body.get("content"))
+        return json.dumps(body, ensure_ascii=False)
+    return str(body or "")
+
+
+def _rejects_reasoning(status, text):
+    if int(status or 0) != 400:
+        return False
+    blob = str(text or "").lower()
+    return "reasoning_effort" in blob or "reasoning effort" in blob
+
+
+def _normalize_http(got):
+    if isinstance(got, tuple) and len(got) >= 2:
+        return int(got[0]), got[1]
+    if isinstance(got, dict):
+        status = int(got.get("status") or got.get("code") or 200)
+        text = got.get("text", got.get("body", got.get("content", "")))
+        if not isinstance(text, str):
+            text = json.dumps(text, ensure_ascii=False)
+        return status, text
+    if isinstance(got, str):
+        return 200, got
+    raise RuntimeError("post_fn 返回值无法识别")
+
+
+def _urllib_post(url, payload, headers, timeout):
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200) or 200
+            text = resp.read().decode("utf-8", "replace")
+            return int(status), text
+    except urllib.error.HTTPError as exc:
+        try:
+            text = exc.read().decode("utf-8", "replace")
+        except Exception:
+            text = str(exc)
+        return int(exc.code or 0), text
+
+
+def _session_id(given):
+    """未传则读 OPENCODE_GO_SESSION；仍空就生成实例级稳定 ID。"""
+    if given:
+        text = str(given).strip()
+        if text:
+            return text
+    env = os.environ.get("OPENCODE_GO_SESSION")
+    if env and str(env).strip():
+        return str(env).strip()
+    return "ds-v2-" + uuid.uuid4().hex[:16]
+
+
+class Cortex(object):
+    def __init__(self, api_key=None, url=None, model=None, reasoning_effort=None,
+                 timeout=None, post_fn=None, offline=False, session_id=None):
+        if api_key is None:
+            api_key = _api_key()
+        self.api_key = str(api_key or "")
+        self.url = url or DEFAULT_URL
+        self.model = model or DEFAULT_MODEL
+        self.session_id = _session_id(session_id)
+        if reasoning_effort is None:
+            reasoning_effort = DEFAULT_REASONING
+        self.reasoning_effort = reasoning_effort
+        try:
+            self.timeout = float(timeout if timeout is not None else DEFAULT_TIMEOUT)
+        except (TypeError, ValueError):
+            self.timeout = 25.0
+        self.post_fn = post_fn
+        self.offline = bool(offline)
+
+    def think(self, obs, hippocampus, sensory=None, last_result=None):
+        """返回 thought/status/plan/source。网络和解析失败都降级，不抛。"""
+        try:
+            return self._think(obs, hippocampus, sensory, last_result)
+        except Exception:
+            got = fallback_plan(obs, hippocampus, last_result)
+            got["source"] = "fallback"
+            return got
+
+    def _think(self, obs, hippocampus, sensory, last_result):
+        if hippocampus is not None and hasattr(hippocampus, "goal_done"):
+            try:
+                done = bool(hippocampus.goal_done())
+            except Exception:
+                done = False
+            if done:
+                got = _pack("目标已达成", "done", [])
+                got["source"] = "fallback"
+                return got
+        if self._can_call():
+            try:
+                parsed = self._call_model(obs, hippocampus, sensory, last_result)
+            except Exception:
+                parsed = None
+            if parsed is not None:
+                parsed["source"] = "opencode_go"
+                return parsed
+        got = fallback_plan(obs, hippocampus, last_result)
+        got["source"] = "fallback"
+        return got
+
+    def _can_call(self):
+        if self.offline:
+            return False
+        if self.post_fn is not None:
+            return True
+        return bool(self.api_key)
+
+    def _call_model(self, obs, hippocampus, sensory, last_result):
+        if hippocampus is not None and hasattr(hippocampus, "add_stat"):
+            hippocampus.add_stat("cortex_calls", 1)
+        user = _user_payload(obs, hippocampus, sensory, last_result)
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": json.dumps(
+                    user, ensure_ascii=False, separators=(",", ":"))},
+            ],
+            "temperature": 0.1,
+            "max_tokens": 1024,
+        }
+        effort = str(self.reasoning_effort or "").strip()
+        if effort and effort.lower() != "off":
+            payload["reasoning_effort"] = effort
+        status, text = self._post(payload)
+        if status == 400 and "reasoning_effort" in payload and _rejects_reasoning(status, text):
+            retry = dict(payload)
+            retry.pop("reasoning_effort", None)
+            status, text = self._post(retry)
+        if int(status or 0) >= 400:
+            raise RuntimeError("HTTP %s" % status)
+        body = text
+        try:
+            decoded = json.loads(text) if isinstance(text, str) else text
+        except Exception:
+            decoded = text
+        content = _assistant_text(decoded if decoded is not None else body)
+        parsed = _extract_json(content)
+        if not isinstance(parsed, dict):
+            return None
+        got = _pack(
+            parsed.get("thought"),
+            parsed.get("status"),
+            parsed.get("plan"),
+        )
+        if got["plan"] or got["status"] in ("done", "escalate"):
+            return got
+        return None
+
+    def _post(self, payload):
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "curl/8.7.1",
+            "x-opencode-session": self.session_id,
+        }
+        if self.api_key:
+            headers["Authorization"] = "Bearer " + self.api_key
+        if self.post_fn is not None:
+            return _normalize_http(self.post_fn(self.url, payload, headers, self.timeout))
+        return _urllib_post(self.url, payload, headers, self.timeout)

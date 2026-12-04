@@ -1,0 +1,1331 @@
+#!/usr/bin/env python3
+"""小脑：0-token 肌肉记忆。6 个参数化宏 + 路过顺手采 + 步间脊髓快反射。
+
+不自己识图、不调 adb。空间记忆复用 skill_pack.MapExplorer / BlockedSectorMemory，
+动作复用注册表里已经验证过的技能。反射命中就干净停，把决定权交回上层。
+黄昏末段 prep_torch 例外：现场造 1 根火把后继续当前宏，不叫皮层。
+"""
+import math
+import time
+from dataclasses import dataclass, field
+
+import skill_pack
+import waterline
+
+
+MACRO_NAMES = (
+    "harvest_forest",
+    "explore_and_replenish",
+    "goto_landmark",
+    "craft_gear",
+    "home_pitstop",
+    "travel",
+)
+_STOPS = {
+    "DONE", "REFLEX", "BAG_FULL", "BATCH_REACHED", "WATERLINE_LOW",
+    "NO_TARGET", "NO_TOOL", "BLOCKED", "WRONG_SCENE",
+}
+_CRAFTABLE = ("axe", "torch", "shovel")
+_AXES = ("axe", "goldenaxe")
+_BASICS = ("cutgrass", "twigs", "flint")
+# 出门线，与 rule_engine / campaign 的 (hp, sanity, hunger) 一致。
+_REST_FLOOR = (("hp", 130), ("sanity", 120), ("hunger", 130))
+_SEGMENT = 16.0
+_ARRIVE_LANDMARK = 6.0
+_BLACKLIST_S = 60.0
+_NIGHT_HP = 60
+_TORCH_RELIGHT = 25
+
+
+@dataclass
+class MacroResult:
+    ok: bool
+    stop_reason: str
+    summary: str
+    delta: dict = field(default_factory=dict)
+    reflex: object = None
+    steps: int = 0
+
+
+def _num(value, default=None):
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _code(result):
+    if result is None:
+        return ""
+    if isinstance(result, dict):
+        return str(result.get("code") or result.get("stop_reason") or "")
+    return str(getattr(result, "code", "") or "")
+
+
+def _ok(result):
+    if result is None:
+        return False
+    if isinstance(result, dict):
+        return bool(result.get("ok"))
+    return bool(getattr(result, "ok", False))
+
+
+def _delta(result):
+    if result is None:
+        return {}
+    raw = result.get("delta") if isinstance(result, dict) else getattr(result, "delta", None)
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _reason(result):
+    if result is None:
+        return ""
+    if isinstance(result, dict):
+        return str(result.get("reason") or result.get("summary") or "")
+    return str(getattr(result, "reason", "") or "")
+
+
+def _map_stop(code):
+    code = str(code or "")
+    if code in _STOPS:
+        return code
+    if code in ("NO_MATERIAL", "NO_DURABILITY_DROP", "NO_TORCH_MATERIAL"):
+        return "NO_TOOL"
+    if code in ("STUCK", "UNVERIFIED_COORDS", "UNKNOWN_UI", "TIMEOUT"):
+        return "BLOCKED"
+    return "BLOCKED" if code else "BLOCKED"
+
+
+def _off_route(walked):
+    return isinstance(walked, dict) and walked.get("off_route") is True
+
+
+def _failed_arrive(walked):
+    return isinstance(walked, dict) and walked.get("arrived") is False
+
+
+def _skill(registry, name):
+    if registry is None or not hasattr(registry, "get"):
+        return None
+    try:
+        return registry.get(name)
+    except Exception:
+        return None
+
+
+def _call(skill, method, *args, **kwargs):
+    if skill is None:
+        return None
+    fn = getattr(skill, method, None) if method else None
+    if not callable(fn):
+        fn = getattr(skill, "execute", None)
+    if not callable(fn):
+        return None
+    try:
+        return fn(*args, **kwargs)
+    except TypeError:
+        try:
+            return fn(*args)
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def _reflex_action(act):
+    if act is None:
+        return ""
+    if isinstance(act, dict):
+        return str(act.get("action") or "")
+    return str(getattr(act, "action", "") or "")
+
+
+def _reflex_params(act):
+    if act is None:
+        return {}
+    raw = act.get("params") if isinstance(act, dict) else getattr(act, "params", None)
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _reflex_text(act):
+    if act is None:
+        return ""
+    if isinstance(act, dict):
+        return str(act.get("reason") or act.get("action") or "")
+    return str(getattr(act, "reason", "") or getattr(act, "action", "") or "")
+
+
+def _free_slots(obs):
+    if not isinstance(obs, dict):
+        return None
+    return _num(obs.get("bag_free_slots"))
+
+
+def _has_axe(obs):
+    if not isinstance(obs, dict):
+        return False
+    for name in _AXES:
+        if waterline.carried_count(obs, name) > 0:
+            return True
+    return False
+
+
+def _unit_dist(obs, unit):
+    raw = unit.get("dist") if isinstance(unit, dict) else None
+    dist = _num(raw)
+    if dist is not None and dist >= 0:
+        return dist
+    return skill_pack._xz_dist(
+        skill_pack._xyz_pos((obs or {}).get("position")),
+        skill_pack._xyz(unit),
+    )
+
+
+def _match_wanted(unit, wanted):
+    if not isinstance(unit, dict) or not wanted:
+        return None
+    pref = str(unit.get("prefab") or "")
+    if "log" in wanted and pref == "log":
+        return "log"
+    for name in wanted:
+        if name == "log":
+            continue
+        try:
+            if skill_pack._gather_ok(name, unit):
+                return name
+        except Exception:
+            continue
+    return None
+
+
+def _at_safe(obs, prefab):
+    spec = waterline.DEFAULT_WATERLINES.get(prefab)
+    if not spec:
+        return False
+    try:
+        safe = int(spec.get("safe") or 40)
+    except (TypeError, ValueError):
+        safe = 40
+    return waterline.carried_count(obs, prefab) >= safe
+
+
+def _add_carry(obs, prefab, n):
+    if not isinstance(obs, dict) or not prefab or not n:
+        return
+    inv = obs.get("inventory")
+    if not isinstance(inv, dict):
+        inv = {}
+        obs["inventory"] = inv
+    inv[str(prefab)] = int(inv.get(prefab) or 0) + int(n)
+
+
+def _approach(pos, target, step):
+    if not pos:
+        return list(target)
+    dx = target[0] - pos[0]
+    dz = target[2] - pos[2]
+    dist = math.hypot(dx, dz)
+    if dist <= step or dist < 1e-6:
+        return list(target)
+    scale = float(step) / dist
+    return [pos[0] + dx * scale, 0.0, pos[2] + dz * scale]
+
+
+def _stat(obs, name):
+    if not isinstance(obs, dict):
+        return None
+    if name == "hp":
+        return _num(obs.get("hp", obs.get("health")))
+    return _num(obs.get(name))
+
+
+def _vitals_ready(obs):
+    if not isinstance(obs, dict) or not obs:
+        return False
+    return all(_stat(obs, name) is not None for name, _floor in _REST_FLOOR)
+
+
+def _below_floor(obs):
+    saw = False
+    for name, floor in _REST_FLOOR:
+        val = _stat(obs, name)
+        if val is None:
+            continue
+        saw = True
+        if val < floor:
+            return True
+    return False
+
+
+def _stats_key(obs):
+    return tuple(_stat(obs, name) for name, _floor in _REST_FLOOR)
+
+
+class Cerebellum(object):
+    def __init__(self, sensory, reflex_shield, hippocampus, registry,
+                 move_skill=None, tap_fn=None, coords=None, explorer=None,
+                 walls=None, now_fn=None, night_poll_s=0.0, max_night_polls=60,
+                 rest_poll_s=0.0, sweep_settle_s=0.0):
+        self.sensory = sensory
+        self.reflex_shield = reflex_shield
+        self.hippocampus = hippocampus
+        self.registry = registry
+        self.move_skill = move_skill
+        self.tap_fn = tap_fn
+        self.coords = coords
+        self.now_fn = now_fn or time.time
+        try:
+            self.night_poll_s = float(night_poll_s or 0.0)
+        except (TypeError, ValueError):
+            self.night_poll_s = 0.0
+        try:
+            self.max_night_polls = max(1, int(max_night_polls or 60))
+        except (TypeError, ValueError):
+            self.max_night_polls = 60
+        try:
+            self.rest_poll_s = float(rest_poll_s or 0.0)
+        except (TypeError, ValueError):
+            self.rest_poll_s = 0.0
+        try:
+            self.sweep_settle_s = float(sweep_settle_s or 0.0)
+        except (TypeError, ValueError):
+            self.sweep_settle_s = 0.0
+        self._blacklist = {}
+        wood = _skill(registry, "woodcut")
+        if explorer is not None:
+            self.explorer = explorer
+        elif wood is not None and getattr(wood, "explorer", None) is not None:
+            self.explorer = wood.explorer
+        else:
+            self.explorer = skill_pack.MapExplorer()
+        if walls is not None:
+            self.walls = walls
+        elif wood is not None and getattr(wood, "walls", None) is not None:
+            self.walls = wood.walls
+        else:
+            self.walls = skill_pack.BlockedSectorMemory()
+        if hippocampus is not None and hasattr(hippocampus, "hydrate_explorer"):
+            hippocampus.hydrate_explorer(self.explorer)
+
+    def run_macro(self, tool, args=None):
+        """皮层入口。只认 6 个宏名，参数按 JSON args 展开。
+
+        cortex_calls 留给 Step 3 在真正调用 LLM 时累加。一次思考会下发多个宏，这里不计。
+        """
+        name = str(tool or "")
+        fn = getattr(self, name, None) if name in MACRO_NAMES else None
+        if fn is None:
+            return MacroResult(False, "BLOCKED", "未知宏 %s" % name)
+        try:
+            return fn(**dict(args or {}))
+        except TypeError:
+            return MacroResult(False, "BLOCKED", "宏参数不匹配 %s" % name)
+
+    def sweep_nearby(self, obs, radius=8.0, max_picks=4):
+        """路过顺手采。满组 40 立刻停，不占第 2 格；墙后和 8 格外不绕。"""
+        if not isinstance(obs, dict):
+            obs = {}
+        wanted = set(waterline.sweep_targets(obs))
+        free = _free_slots(obs)
+        if free is None or free >= 2:
+            wanted.add("log")
+        wanted = {name for name in wanted if not _at_safe(obs, name)}
+        try:
+            radius = float(radius)
+        except (TypeError, ValueError):
+            radius = 8.0
+        try:
+            limit = max(0, int(max_picks))
+        except (TypeError, ValueError):
+            limit = 4
+        now = self._now()
+        cur = skill_pack._as_xz(obs.get("position"))
+        rows = []
+        for unit in obs.get("nearby") or []:
+            if not isinstance(unit, dict):
+                continue
+            if self._blacklisted(unit, now):
+                continue
+            dist = _unit_dist(obs, unit)
+            if dist is None or dist > radius + 1e-6:
+                continue
+            pref = _match_wanted(unit, wanted)
+            if not pref:
+                continue
+            xyz = skill_pack._xyz(unit)
+            if xyz and self.walls is not None and hasattr(self.walls, "is_blocked"):
+                try:
+                    if self.walls.is_blocked(cur, xyz, now):
+                        continue
+                except Exception:
+                    pass
+            rows.append((dist, pref, unit, xyz))
+        rows.sort(key=lambda item: (item[0], str(item[1])))
+        swept = {}
+        picks = 0
+        reflex = None
+        for _dist, pref, unit, xyz in rows:
+            if picks >= limit or pref not in wanted or _at_safe(obs, pref):
+                if _at_safe(obs, pref):
+                    wanted.discard(pref)
+                continue
+            reflex = self._check_reflex(obs, clock_only=True)
+            if reflex is not None:
+                break
+            if not self._reach(obs, unit, xyz, arrive=1.2):
+                continue
+            before = waterline.carried_count(obs, pref)
+            self._tap_interact()
+            if self.sweep_settle_s > 0:
+                time.sleep(self.sweep_settle_s)
+            self._invalidate()
+            fresh = self._observe(force=True)
+            live_bag = _has_live_bag(fresh)
+            if isinstance(fresh, dict) and fresh:
+                obs = self._merge_obs(obs, fresh)
+            gain = waterline.carried_count(obs, pref) - before
+            if gain <= 0:
+                # 真机快照证明没捡到就拉黑。只有离线 mock 或没读到背包时才轻量 +1。
+                if self.tap_fn is not None and live_bag:
+                    self._blacklist_unit(unit, _BLACKLIST_S)
+                    continue
+                _add_carry(obs, pref, 1)
+                gain = 1
+            swept[pref] = swept.get(pref, 0) + gain
+            if self.hippocampus is not None:
+                self.hippocampus.record_sweep(pref, gain)
+            picks += 1
+            if _at_safe(obs, pref):
+                wanted.discard(pref)
+            free_now = _free_slots(obs)
+            if free_now is not None and free_now < 2:
+                wanted.discard("log")
+        return {"swept": swept, "picks": picks, "reflex": reflex, "obs": obs}
+
+    def harvest_forest(self, target_logs=None, dig_stumps=True, sweep=True, max_trees=10):
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != "sandbox":
+            return self._finish("harvest_forest", False, "WRONG_SCENE", "砍树只在沙盒", steps=0)
+        try:
+            loops = max(0, int(max_trees))
+        except (TypeError, ValueError):
+            loops = 10
+        chopped = 0
+        fails = 0
+        log_gain = 0
+        stumps = 0
+        last_fail = "NO_TARGET"
+        for _i in range(loops):
+            obs = self._observe(force=True) or obs
+            if obs.get("scene_kind") not in (None, "sandbox"):
+                return self._harvest_stop(
+                    False, "WRONG_SCENE", "已离开沙盒", chopped, log_gain, stumps, obs,
+                )
+            reflex = self._check_reflex(obs, clock_only=True)
+            if reflex is not None:
+                return self._harvest_stop(
+                    False, "REFLEX", _reflex_text(reflex), chopped, log_gain, stumps,
+                    obs, reflex=reflex,
+                )
+            free = _free_slots(obs)
+            if free is not None and free <= 2:
+                return self._harvest_stop(
+                    True, "BAG_FULL", "背包空格 %s≤2" % int(free),
+                    chopped, log_gain, stumps, obs,
+                )
+            carried = waterline.carried_count(obs, "log")
+            if target_logs is not None and carried >= _as_target(target_logs):
+                return self._harvest_stop(
+                    True, "BATCH_REACHED", "随身圆木 %s 达到本批" % carried,
+                    chopped, log_gain, stumps, obs,
+                )
+            if not _has_axe(obs):
+                if not self._try_recraft_axe(obs):
+                    return self._harvest_stop(
+                        False, "NO_TOOL", "没有斧，树枝或燧石不够续造",
+                        chopped, log_gain, stumps, obs,
+                    )
+                obs = self._observe(force=True) or obs
+                if not _has_axe(obs):
+                    _add_carry(obs, "axe", 1)
+            if sweep:
+                got = self.sweep_nearby(obs, radius=8.0, max_picks=3)
+                if got.get("reflex") is not None:
+                    return self._harvest_stop(
+                        False, "REFLEX", _reflex_text(got.get("reflex")),
+                        chopped, log_gain, stumps, got.get("obs") or obs,
+                        reflex=got.get("reflex"),
+                    )
+                obs = got.get("obs") or obs
+                free = _free_slots(obs)
+                if free is not None and free <= 2:
+                    return self._harvest_stop(
+                        True, "BAG_FULL", "顺手采后背包空格≤2",
+                        chopped, log_gain, stumps, obs,
+                    )
+                carried = waterline.carried_count(obs, "log")
+                if target_logs is not None and carried >= _as_target(target_logs):
+                    return self._harvest_stop(
+                        True, "BATCH_REACHED", "顺手捡木达到本批",
+                        chopped, log_gain, stumps, obs,
+                    )
+            trees = obs.get("choppable_trees") or []
+            if not isinstance(trees, list) or not trees:
+                if self.hippocampus is not None:
+                    self.hippocampus.record_forest(obs.get("position"), 0, now=self._now())
+                return self._harvest_stop(
+                    chopped > 0, "NO_TARGET", "附近没有可砍的活树",
+                    chopped, log_gain, stumps, obs,
+                )
+            wood = _skill(self.registry, "woodcut")
+            result = _call(wood, "execute", snap=obs)
+            if self._chop_succeeded(result):
+                fails = 0
+                chopped += 1
+                gain, dug = self._note_chop(result, dig_stumps)
+                log_gain += gain
+                stumps += dug
+                seen = len(trees)
+                if self.hippocampus is not None:
+                    self.hippocampus.record_forest(
+                        obs.get("position"), max(seen, 2), now=self._now(),
+                    )
+                self._sync_explorer()
+                obs = self._observe(force=True) or obs
+                if self._axe_dead_and_dry(obs, target_logs, chopped):
+                    return self._harvest_stop(
+                        False, "NO_TOOL", "斧断且没有续造原料",
+                        chopped, log_gain, stumps, obs,
+                    )
+                continue
+            fails += 1
+            last_fail = _map_stop(_code(result)) or "BLOCKED"
+            self._sync_explorer()
+            if fails >= 2:
+                return self._harvest_stop(
+                    False, last_fail, _reason(result) or "连续砍树失败",
+                    chopped, log_gain, stumps, obs,
+                )
+        if chopped:
+            return self._harvest_stop(
+                True, "DONE", "砍完本轮 %s 棵" % chopped, chopped, log_gain, stumps, obs,
+            )
+        return self._harvest_stop(
+            False, last_fail, "没有砍到树", chopped, log_gain, stumps, obs,
+        )
+
+    def explore_and_replenish(self, mode="forest", focus=None, max_steps=8, sweep_radius=8.0):
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != "sandbox":
+            return self._finish("explore_and_replenish", False, "WRONG_SCENE", "探图只在沙盒")
+        try:
+            loops = max(0, int(max_steps))
+        except (TypeError, ValueError):
+            loops = 8
+        mode = str(mode or "forest")
+        try:
+            base_radius = float(sweep_radius)
+        except (TypeError, ValueError):
+            base_radius = 8.0
+        # 探林保持调用方半径（默认 8）。专程补货先扫开到至少 24 格，别放过视野里的料。
+        pick_radius = max(base_radius, 24.0) if mode == "replenish" else base_radius
+        steps = 0
+        if mode == "replenish":
+            reflex = self._check_reflex(obs, clock_only=True)
+            if reflex is not None:
+                return self._finish(
+                    "explore_and_replenish", False, "REFLEX", _reflex_text(reflex),
+                    reflex=reflex, steps=steps,
+                )
+            got = self.sweep_nearby(obs, radius=pick_radius, max_picks=6)
+            if got.get("reflex") is not None:
+                return self._finish(
+                    "explore_and_replenish", False, "REFLEX", _reflex_text(got.get("reflex")),
+                    reflex=got.get("reflex"), steps=steps,
+                )
+            obs = got.get("obs") or obs
+            done, text = self._explore_done(obs, mode, focus)
+            if done:
+                return self._finish("explore_and_replenish", True, "DONE", text, steps=steps)
+        for _i in range(loops):
+            obs = self._observe(force=True) or obs
+            reflex = self._check_reflex(obs, clock_only=True)
+            if reflex is not None:
+                return self._finish(
+                    "explore_and_replenish", False, "REFLEX", _reflex_text(reflex),
+                    reflex=reflex, steps=steps,
+                )
+            done, text = self._explore_done(obs, mode, focus)
+            if done:
+                return self._finish("explore_and_replenish", True, "DONE", text, steps=steps)
+            moved = self._step_frontier(obs)
+            self._sync_explorer()
+            obs = self._observe(force=True) or obs
+            steps += 1
+            reflex = self._check_reflex(obs, clock_only=True)
+            if reflex is not None:
+                return self._finish(
+                    "explore_and_replenish", False, "REFLEX", _reflex_text(reflex),
+                    reflex=reflex, steps=steps,
+                )
+            step_picks = 6 if mode == "replenish" else 5
+            got = self.sweep_nearby(obs, radius=pick_radius, max_picks=step_picks)
+            if got.get("reflex") is not None:
+                return self._finish(
+                    "explore_and_replenish", False, "REFLEX", _reflex_text(got.get("reflex")),
+                    reflex=got.get("reflex"), steps=steps,
+                )
+            obs = got.get("obs") or obs
+            trees = obs.get("choppable_trees") or []
+            n_trees = len(trees) if isinstance(trees, list) else 0
+            if self.hippocampus is not None:
+                self.hippocampus.record_forest(obs.get("position"), n_trees, now=self._now())
+            if self.explorer is not None:
+                self.explorer.mark_pos(obs.get("position"), n_trees)
+            self._sync_explorer()
+            done, text = self._explore_done(obs, mode, focus)
+            if done:
+                return self._finish("explore_and_replenish", True, "DONE", text, steps=steps)
+            free = _free_slots(obs)
+            if free is not None and free <= 2:
+                return self._finish(
+                    "explore_and_replenish", True, "BAG_FULL", "探图时背包空格≤2",
+                    steps=steps,
+                )
+            if not moved:
+                return self._finish(
+                    "explore_and_replenish", False, "BLOCKED", "前沿被墙堵住",
+                    steps=steps,
+                )
+        if mode == "replenish":
+            return self._finish(
+                "explore_and_replenish", False, "WATERLINE_LOW", "步数用尽仍未补齐",
+                steps=steps,
+            )
+        return self._finish(
+            "explore_and_replenish", False, "NO_TARGET", "没找到活树林", steps=steps,
+        )
+
+    def goto_landmark(self, xy, sweep=True, max_steps=10):
+        obs = self._observe(force=True)
+        scene = obs.get("scene_kind")
+        if scene and scene != "sandbox":
+            return self._finish("goto_landmark", False, "WRONG_SCENE", "不在沙盒")
+        target = _landmark_xyz(xy)
+        if target is None:
+            return self._finish("goto_landmark", False, "NO_TARGET", "没有地标坐标")
+        try:
+            loops = max(1, int(max_steps or 1))
+        except (TypeError, ValueError):
+            loops = 10
+        steps = 0
+        for _i in range(loops):
+            reflex = self._check_reflex(obs, clock_only=True)
+            if reflex is not None:
+                return self._finish(
+                    "goto_landmark", False, "REFLEX", _reflex_text(reflex),
+                    reflex=reflex, steps=steps,
+                )
+            pos = skill_pack._xyz_pos(obs.get("position"))
+            dist = skill_pack._xz_dist(pos, target)
+            if dist is not None and dist <= _ARRIVE_LANDMARK:
+                return self._finish(
+                    "goto_landmark", True, "DONE", "到达地标 %.1f" % dist,
+                    delta={"dist": round(dist, 2)}, steps=steps,
+                )
+            dest = _approach(pos, target, _SEGMENT)
+            walked = self._walk(obs, dest, arrive=1.6, max_steps=6)
+            steps += 1
+            if _off_route(walked):
+                self._note_wall(obs.get("position"), dest)
+                return self._finish(
+                    "goto_landmark", False, "BLOCKED", "去地标撞墙", steps=steps,
+                )
+            self._land(obs, walked, dest)
+            if sweep:
+                got = self.sweep_nearby(obs, radius=8.0, max_picks=3)
+                if got.get("reflex") is not None:
+                    return self._finish(
+                        "goto_landmark", False, "REFLEX", _reflex_text(got.get("reflex")),
+                        reflex=got.get("reflex"), steps=steps,
+                    )
+                obs = got.get("obs") or obs
+            obs = self._observe(force=True) or obs
+        pos = skill_pack._xyz_pos(obs.get("position"))
+        dist = skill_pack._xz_dist(pos, target)
+        if dist is not None and dist <= _ARRIVE_LANDMARK:
+            return self._finish(
+                "goto_landmark", True, "DONE", "到达地标 %.1f" % dist, steps=steps,
+            )
+        return self._finish("goto_landmark", False, "BLOCKED", "步数用尽未到地标", steps=steps)
+
+    def craft_gear(self, items):
+        obs = self._observe(force=True)
+        made = {}
+        for raw in items or []:
+            name = str(raw or "")
+            if name not in _CRAFTABLE:
+                return self._finish(
+                    "craft_gear", False, "NO_TOOL", "不允许制造 %s" % name,
+                    delta={"crafted": made},
+                )
+            reflex = self._check_reflex(obs, clock_only=True)
+            if reflex is not None:
+                return self._finish(
+                    "craft_gear", False, "REFLEX", _reflex_text(reflex),
+                    delta={"crafted": made}, reflex=reflex,
+                )
+            if not self._craft_one(name, obs):
+                return self._finish(
+                    "craft_gear", False, "NO_TOOL", "造 %s 失败" % name,
+                    delta={"crafted": made},
+                )
+            made[name] = made.get(name, 0) + 1
+            obs = self._observe(force=True) or obs
+        return self._finish("craft_gear", True, "DONE", "制造完成", delta={"crafted": made})
+
+    def home_pitstop(self, deposit_logs=True, clear_junk=True, rest=True, max_rest_polls=25):
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != "home":
+            return self._finish("home_pitstop", False, "WRONG_SCENE", "整备只在家园")
+        deposited = 0
+        if deposit_logs and waterline.carried_count(obs, "log") > 0:
+            house = _skill(self.registry, "warehouse_deposit")
+            got = _call(house, "execute", snap=obs)
+            deposited = self._deposit_actual(got)
+            if self.hippocampus is not None:
+                self.hippocampus.record_deposit(deposited)
+            obs = self._observe(force=True) or obs
+        if clear_junk:
+            free = _free_slots(obs)
+            if free is None or free < 6:
+                bag = _skill(self.registry, "free_bag_slots")
+                # 只把清杂物交给技能。技能自己跳过 RESERVE_PROTECTED，这里不另开存仓清单。
+                _call(bag, "execute", snap=obs)
+                obs = self._observe(force=True) or obs
+        rested = 0
+        if rest and self._home_can_rest(obs) and _below_floor(obs):
+            try:
+                polls = max(1, int(max_rest_polls or 25))
+            except (TypeError, ValueError):
+                polls = 25
+            skill = _skill(self.registry, "rest_home")
+            last = None
+            for _i in range(polls):
+                # 家园连扫全量会堆。有三维的快读就够判断还要不要等。
+                fast = self._read_fast()
+                if _vitals_ready(fast):
+                    poll = fast
+                else:
+                    obs = self._observe(force=True) or obs
+                    poll = obs
+                cur = _stats_key(poll)
+                # 低于出门线就继续等。过线之后三维还在涨，就再等到不再涨，避免停在 130 就当回满。
+                if not _below_floor(poll) and (last is None or cur == last):
+                    break
+                last = cur
+                if hasattr(skill, "rest_home"):
+                    _call(skill, "rest_home", snap=poll)
+                else:
+                    _call(skill, "execute", snap=poll)
+                rested += 1
+                if self.rest_poll_s > 0:
+                    time.sleep(self.rest_poll_s)
+            obs = self._observe(force=True) or obs
+        if self.hippocampus is not None:
+            self.hippocampus.mark_waterline_audit(self._now())
+        return self._finish(
+            "home_pitstop", True, "DONE", "家园整备完成",
+            delta={"deposited": deposited, "rested": rested},
+        )
+
+    def travel(self, dest="sandbox"):
+        obs = self._observe(force=False)
+        dest = str(dest or "")
+        if dest == "sandbox":
+            got = _call(_skill(self.registry, "enter_sandbox"), "execute", snap=obs)
+        elif dest == "home":
+            skill = _skill(self.registry, "escape_home")
+            if skill is not None and hasattr(skill, "escape_home"):
+                got = _call(skill, "escape_home", snap=obs)
+            else:
+                got = _call(skill, "execute", snap=obs)
+            if self.hippocampus is not None and hasattr(self.hippocampus, "note_trip"):
+                self.hippocampus.note_trip()
+        else:
+            return self._finish("travel", False, "BLOCKED", "未知目的地 %s" % dest)
+        self._invalidate()
+        if _ok(got):
+            return self._finish(
+                "travel", True, "DONE", _reason(got) or ("前往 %s" % dest),
+                delta=_delta(got),
+            )
+        return self._finish(
+            "travel", False, _map_stop(_code(got)), _reason(got) or ("前往 %s 失败" % dest),
+            delta=_delta(got),
+        )
+
+    def _check_reflex(self, obs=None, clock_only=False):
+        """每一步、每一棵树、每一次顺手采之前。命中就执行反射并交还调用方。"""
+        if not isinstance(obs, dict):
+            obs = {}
+        if clock_only and obs.get("scene_kind") == "sandbox":
+            clock = self._clock_only()
+            if isinstance(clock, dict):
+                obs["clock"] = clock
+                phase = clock.get("phase")
+                if phase:
+                    obs["time_phase"] = phase
+        shield = self.reflex_shield
+        if shield is None or not hasattr(shield, "evaluate"):
+            return None
+        try:
+            act = shield.evaluate(obs)
+        except Exception:
+            return None
+        if act is None:
+            return None
+        if _reflex_action(act) == "prep_torch":
+            # 黄昏末段静默备火把。造成就地刷新，不把正在跑的宏交回去。
+            ok = self._craft_one("torch", obs)
+            if ok:
+                self._adopt(obs, force=True)
+                if self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
+                    self.hippocampus.add_stat("reflex_interrupts", 1)
+                return None
+            if self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
+                self.hippocampus.add_stat("reflex_interrupts", 1)
+            return act
+        self._run_reflex(act, obs)
+        if self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
+            self.hippocampus.add_stat("reflex_interrupts", 1)
+        return act
+
+    def _run_reflex(self, act, obs):
+        action = _reflex_action(act)
+        params = _reflex_params(act)
+        if action == "escape_home":
+            self._escape(obs)
+            return
+        if action == "eat_recovery":
+            skill = _skill(self.registry, "eat_recovery")
+            if skill is not None and hasattr(skill, "eat_recovery"):
+                got = _call(
+                    skill, "eat_recovery",
+                    params.get("stat") or "sanity", params.get("prefab"), snap=obs,
+                )
+            else:
+                got = _call(
+                    skill, "execute", snap=obs,
+                    stat=params.get("stat"), prefab=params.get("prefab"),
+                )
+            # 点不动、拒绝食用或技能缺失都算失败。不许在沙盒原地挨饿掉血。
+            if not _ok(got):
+                self._escape(obs)
+            return
+        if action == "clear_panel":
+            _call(
+                _skill(self.registry, "clear_panel"), "execute",
+                snap=obs, panel=params.get("panel") or obs.get("panel"),
+            )
+            return
+        if action == "prep_torch":
+            if self._craft_one("torch", obs):
+                self._adopt(obs, force=True)
+            return
+        if action == "night_hold":
+            self._night_hold(obs)
+
+    def _night_hold(self, obs):
+        skill = _skill(self.registry, "night_hold")
+        got = _call(skill, "execute", snap=obs)
+        if _code(got) == "NO_TORCH_MATERIAL":
+            self._escape(obs)
+            return
+        for _i in range(self.max_night_polls):
+            if self._night_poll_abort(obs, skill, poll_idx=_i):
+                return
+            if self.night_poll_s > 0:
+                time.sleep(self.night_poll_s)
+            clock = self._clock_only()
+            if not isinstance(clock, dict):
+                return
+            phase = clock.get("phase")
+            if isinstance(obs, dict):
+                obs["clock"] = clock
+                if phase:
+                    obs["time_phase"] = phase
+            if phase == "day":
+                self._sheath_torch_at_dawn(obs)
+                return
+
+    def _escape(self, obs):
+        skill = _skill(self.registry, "escape_home")
+        if skill is not None and hasattr(skill, "escape_home"):
+            _call(skill, "escape_home", snap=obs)
+        else:
+            _call(skill, "execute", snap=obs)
+        if self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
+            self.hippocampus.add_stat("escapes", 1)
+        self._invalidate()
+
+    def _try_recraft_axe(self, obs):
+        twigs = waterline.carried_count(obs, "twigs")
+        flint = waterline.carried_count(obs, "flint")
+        if twigs < 1 or flint < 1:
+            return False
+        return self._craft_one("axe", obs)
+
+    def _craft_one(self, item, obs):
+        skill = _skill(self.registry, "craft_%s" % item)
+        got = _call(skill, "execute", snap=obs)
+        if not _ok(got):
+            return False
+        if self.hippocampus is not None:
+            self.hippocampus.record_craft(item, 1)
+        return True
+
+    def _axe_dead_and_dry(self, obs, target_logs, chopped):
+        if chopped < 1 or _has_axe(obs):
+            return False
+        limit = 999 if target_logs is None else _as_target(target_logs)
+        if waterline.carried_count(obs, "log") >= limit:
+            return False
+        if not waterline.low_targets(obs):
+            return False
+        twigs = waterline.carried_count(obs, "twigs")
+        flint = waterline.carried_count(obs, "flint")
+        return twigs < 1 or flint < 1
+
+    def _chop_succeeded(self, result):
+        if not _ok(result):
+            return False
+        delta = _delta(result)
+        if int(delta.get("log") or 0) > 0 or int(delta.get("stumps_dug") or 0) > 0:
+            return True
+        # 没增量的漫游成功不算砍倒。
+        if delta.get("trees_found") or delta.get("roam_dist"):
+            return False
+        return _code(result) in ("", "OK")
+
+    def _note_chop(self, result, dig_stumps):
+        delta = _delta(result)
+        try:
+            gain = max(0, int(delta.get("log") or 0))
+        except (TypeError, ValueError):
+            gain = 0
+        try:
+            dug = max(0, int(delta.get("stumps_dug") or 0))
+        except (TypeError, ValueError):
+            dug = 0
+        if not dig_stumps:
+            dug = 0
+        if self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
+            self.hippocampus.add_stat("trees_chopped", 1)
+            if dug:
+                self.hippocampus.add_stat("stumps_dug", dug)
+        return gain, dug
+
+    def _explore_done(self, obs, mode, focus):
+        trees = obs.get("choppable_trees") or []
+        n_trees = len(trees) if isinstance(trees, list) else 0
+        if mode == "forest" and n_trees >= 2:
+            if self.hippocampus is not None:
+                self.hippocampus.record_forest(obs.get("position"), n_trees, now=self._now())
+            return True, "发现活树林 %d 棵" % n_trees
+        if mode == "replenish" and self._replenish_met(obs, focus):
+            return True, "补货达标"
+        return False, ""
+
+    def _replenish_met(self, obs, focus):
+        if focus:
+            for name in focus:
+                if waterline.carried_count(obs, name) < waterline.replenish_target(name):
+                    return False
+            return True
+        if waterline.low_targets(obs):
+            return False
+        for name in _BASICS:
+            if waterline.carried_count(obs, name) < waterline.replenish_target(name):
+                return False
+        return True
+
+    def _sheath_torch_at_dawn(self, obs):
+        """天亮了还举着火把，包里有斧就切回去，省火把耐久。失败静默。"""
+        try:
+            fast = None
+            sens = self.sensory
+            reader = getattr(sens, "read_fast", None) if sens is not None else None
+            if callable(reader):
+                try:
+                    got = reader()
+                except Exception:
+                    got = None
+                if isinstance(got, dict):
+                    fast = got
+            hands = []
+            for snap in (fast, obs):
+                pref = _equipped_prefab(snap)
+                if pref:
+                    hands.append(pref)
+            if "torch" not in hands:
+                return
+            axe_name = None
+            for name in ("goldenaxe", "axe"):
+                if waterline.carried_count(obs, name) > 0 or waterline.carried_count(fast, name) > 0:
+                    axe_name = name
+                    break
+            if not axe_name:
+                return
+            reg = self.registry
+            getter = getattr(reg, "get", None) if reg is not None else None
+            if not callable(getter):
+                return
+            skill = getter("equip")
+            if skill is None or not hasattr(skill, "execute"):
+                return
+            skill.execute(axe_name, snap=obs if isinstance(obs, dict) else None)
+        except Exception:
+            return
+
+    def _step_frontier(self, obs):
+        """撞海崖当场标封锁并换向，同一步最多 3 个方向。"""
+        now = self._now()
+        moved = False
+        for _attempt in range(3):
+            if self.explorer is None:
+                return False
+            pos = obs.get("position")
+            dest = self.explorer.next_frontier(pos, self.walls, now)
+            if dest is None:
+                return moved
+            walked = self._walk(obs, dest, arrive=2.5, max_steps=6)
+            if _off_route(walked) or (_failed_arrive(walked) and not self._moved_toward(obs, dest)):
+                self.explorer.mark_blocked(dest)
+                if self.walls is not None and hasattr(self.walls, "record"):
+                    self.walls.record(skill_pack._as_xz(pos), dest, now)
+                continue
+            if walked is None and self.move_skill is None:
+                return False
+            self._land(obs, walked, dest)
+            if self.explorer is not None:
+                self.explorer.mark_pos(obs.get("position"), 0)
+            return True
+        return moved
+
+    def _reach(self, obs, unit, xyz, arrive):
+        dist = _unit_dist(obs, unit)
+        if dist is not None and dist <= arrive:
+            return True
+        walked = self._walk(obs, xyz, arrive=arrive, max_steps=6)
+        if _off_route(walked):
+            self._blacklist_unit(unit, _BLACKLIST_S)
+            self._note_wall(obs.get("position"), xyz)
+            return False
+        if _failed_arrive(walked) or walked is None:
+            self._blacklist_unit(unit, _BLACKLIST_S)
+            return False
+        self._land(obs, walked, xyz)
+        return True
+
+    def _walk(self, obs, xyz, arrive=1.2, max_steps=None):
+        if self.move_skill is None or not xyz:
+            return None
+        cur = obs.get("position") if isinstance(obs, dict) else None
+
+        def pos_fn():
+            # 真机 walk_to 每拖一次摇杆就问一次。冻结的 obs 坐标会被判成没动，误报 off_route。
+            return self._live_position(obs, cur)
+
+        return skill_pack._walk(
+            self.move_skill, cur, xyz, arrive=arrive, pos_fn=pos_fn, max_steps=max_steps,
+        )
+
+    def _land(self, obs, walked, dest):
+        if not isinstance(obs, dict) or not dest:
+            return
+        if _off_route(walked) or _failed_arrive(walked):
+            return
+        pos = skill_pack._xyz_pos(obs.get("position"))
+        landed = skill_pack._xyz_pos(dest)
+        moved = skill_pack._xz_dist(pos, landed)
+        if moved is None or moved > 1.0:
+            # 真机下一帧 observe 会盖掉；离线 mock 没改坐标时按目标落点推进。
+            if isinstance(walked, dict) and walked.get("position"):
+                obs["position"] = list(walked.get("position"))
+            elif pos is None or moved is None or moved > 1.0:
+                obs["position"] = list(dest)
+
+    def _moved_toward(self, obs, dest):
+        pos = skill_pack._xyz_pos(obs.get("position") if isinstance(obs, dict) else None)
+        return (skill_pack._xz_dist(pos, skill_pack._xyz_pos(dest)) or 99) <= 3.0
+
+    def _note_wall(self, origin, target):
+        now = self._now()
+        if self.walls is not None and hasattr(self.walls, "record"):
+            self.walls.record(skill_pack._as_xz(origin), target, now)
+        if self.explorer is not None:
+            self.explorer.mark_blocked(target)
+        self._sync_explorer()
+
+    def _tap_interact(self):
+        if self.tap_fn is None:
+            return
+        skill_pack._tap(self.tap_fn, skill_pack._interact_xy(self.coords, None))
+
+    def _blacklisted(self, unit, now):
+        uid = skill_pack._uid(unit)
+        if uid is None:
+            return False
+        exp = self._blacklist.get(uid)
+        if exp is None:
+            return False
+        try:
+            return float(now) < float(exp)
+        except (TypeError, ValueError):
+            return False
+
+    def _blacklist_unit(self, unit, seconds):
+        uid = skill_pack._uid(unit)
+        if uid is None:
+            return
+        try:
+            span = float(seconds)
+        except (TypeError, ValueError):
+            span = _BLACKLIST_S
+        self._blacklist[uid] = self._now() + span
+
+    def _sync_explorer(self):
+        if self.hippocampus is None or self.explorer is None:
+            return
+        if hasattr(self.hippocampus, "sync_from_explorer"):
+            self.hippocampus.sync_from_explorer(self.explorer)
+
+    def _night_poll_abort(self, obs, skill, poll_idx=0):
+        """守夜中途复查。离开沙盒就停；血低逃跑；火把熄了或耐久见底就再举一次。
+
+        真机 read_fast 不扫背包，equipped 固定 None。那种帧不要每 2 秒全量扫堆，
+        只在 poll_idx % 4 == 3（约 8 秒）force observe 一次，残血再交给 NightHold 换装。
+        快读真的给了装备（离线 mock）时仍立即判断。
+        """
+        fast = self._read_fast()
+        if not isinstance(fast, dict) or not fast:
+            return False
+        scene = fast.get("scene_kind")
+        if (scene and scene != "sandbox") or fast.get("in_world") is False:
+            return True
+        hp = _num(fast.get("hp", fast.get("health")))
+        if hp is not None and hp <= _NIGHT_HP:
+            self._escape(obs)
+            return True
+        if fast.get("equipped") is None:
+            try:
+                idx = int(poll_idx)
+            except (TypeError, ValueError):
+                idx = 0
+            if idx % 4 != 3:
+                return False
+            fresh = self._observe(force=True)
+            hold = obs
+            if isinstance(fresh, dict) and fresh:
+                hold = self._merge_obs(obs, fresh)
+            if not _torch_fading(fresh if isinstance(fresh, dict) else {}):
+                return False
+            got = _call(skill, "execute", snap=hold)
+            if _code(got) == "NO_TORCH_MATERIAL":
+                self._escape(hold if isinstance(hold, dict) else obs)
+                return True
+            return False
+        if not _torch_fading(fast):
+            return False
+        fresh = self._observe(force=True)
+        hold = obs
+        if isinstance(fresh, dict) and fresh:
+            hold = self._merge_obs(obs, fresh)
+        got = _call(skill, "execute", snap=hold)
+        if _code(got) == "NO_TORCH_MATERIAL":
+            self._escape(hold if isinstance(hold, dict) else obs)
+            return True
+        return False
+
+    def _live_position(self, obs, fallback):
+        fast = self._read_fast()
+        if isinstance(fast, dict):
+            pos = fast.get("position")
+            if skill_pack._xyz_pos(pos) is not None:
+                return pos
+        if isinstance(obs, dict):
+            pos = obs.get("position")
+            if skill_pack._xyz_pos(pos) is not None:
+                return pos
+        return fallback
+
+    def _read_fast(self):
+        fn = getattr(self.sensory, "read_fast", None)
+        if not callable(fn):
+            return None
+        try:
+            got = fn()
+        except Exception:
+            return None
+        return got if isinstance(got, dict) else None
+
+    def _merge_obs(self, obs, fresh):
+        if not isinstance(fresh, dict) or not fresh:
+            return obs if isinstance(obs, dict) else {}
+        if fresh is obs or not isinstance(obs, dict):
+            return fresh if not isinstance(obs, dict) else obs
+        obs.clear()
+        obs.update(fresh)
+        return obs
+
+    def _observe(self, force=False):
+        sens = self.sensory
+        fn = getattr(sens, "observe", None) if sens is not None else None
+        if not callable(fn):
+            return {}
+        try:
+            snap = fn(force=force)
+        except TypeError:
+            try:
+                snap = fn()
+            except Exception:
+                return {}
+        except Exception:
+            return {}
+        return snap if isinstance(snap, dict) else {}
+
+    def _adopt(self, obs, force=True):
+        fresh = self._observe(force=force)
+        if not isinstance(fresh, dict) or not fresh:
+            return obs if isinstance(obs, dict) else {}
+        if fresh is obs:
+            return obs
+        if isinstance(obs, dict):
+            # 保留调用方手里的同一份字典，测试里的世界状态才不会丢。
+            obs.clear()
+            obs.update(fresh)
+            return obs
+        return fresh
+
+    def _clock_only(self):
+        fn = getattr(self.sensory, "check_clock_only", None)
+        if not callable(fn):
+            return None
+        try:
+            got = fn()
+        except Exception:
+            return None
+        return got if isinstance(got, dict) else None
+
+    def _invalidate(self):
+        perc = getattr(self.sensory, "perception", None)
+        if perc is not None and hasattr(perc, "invalidate"):
+            try:
+                perc.invalidate()
+            except Exception:
+                pass
+
+    def _now(self):
+        try:
+            return float(self.now_fn())
+        except Exception:
+            return time.time()
+
+    def _home_can_rest(self, obs):
+        level = obs.get("home_level") if isinstance(obs, dict) else None
+        if level is None:
+            return True
+        try:
+            return float(level) <= 5
+        except (TypeError, ValueError):
+            return True
+
+    def _deposit_actual(self, got):
+        delta = _delta(got)
+        if "deposited" not in delta:
+            return 0
+        try:
+            return int(delta.get("deposited") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _harvest_stop(self, ok, stop, summary, chopped, log_gain, stumps, obs, reflex=None):
+        return self._finish(
+            "harvest_forest", ok, stop, summary,
+            delta={"log": log_gain, "trees": chopped, "stumps_dug": stumps},
+            reflex=reflex, steps=chopped,
+        )
+
+    def _finish(self, kind, ok, stop, summary, delta=None, reflex=None, steps=0):
+        if stop not in _STOPS:
+            stop = _map_stop(stop)
+        text = str(summary or stop)
+        if self.hippocampus is not None and hasattr(self.hippocampus, "record_event"):
+            self.hippocampus.record_event(kind, text, ok=bool(ok), now=self._now())
+        return MacroResult(
+            ok=bool(ok), stop_reason=stop, summary=text,
+            delta=dict(delta or {}), reflex=reflex, steps=int(steps or 0),
+        )
+
+
+def _has_live_bag(snap):
+    if not isinstance(snap, dict) or not snap:
+        return False
+    if isinstance(snap.get("inventory"), dict):
+        return True
+    return isinstance(snap.get("inventory_items"), list)
+
+
+def _equipped_prefab(snap):
+    if not isinstance(snap, dict):
+        return ""
+    eq = snap.get("equipped")
+    if isinstance(eq, str):
+        return eq
+    if isinstance(eq, dict):
+        return str(eq.get("prefab") or eq.get("name") or "")
+    return ""
+
+
+def _torch_fading(fast):
+    if not isinstance(fast, dict) or "equipped" not in fast:
+        return False
+    eq = fast.get("equipped")
+    pref = None
+    dur = None
+    if isinstance(eq, str):
+        pref = eq
+    elif isinstance(eq, dict):
+        pref = eq.get("prefab") or eq.get("name")
+        for key in ("dur", "durability", "left", "useLeft", "uses"):
+            if eq.get(key) is not None:
+                dur = _num(eq.get(key))
+                break
+    if pref != "torch":
+        return True
+    if dur is None:
+        dur = _num(fast.get("equipped_dur"))
+    if dur is None:
+        return False
+    return dur <= _TORCH_RELIGHT
+
+
+def _as_target(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _landmark_xyz(xy):
+    if isinstance(xy, dict):
+        x = xy.get("x")
+        z = xy.get("z", xy.get("y"))
+        try:
+            return [float(x), 0.0, float(z)]
+        except (TypeError, ValueError):
+            return None
+    return skill_pack._xyz_pos(xy)

@@ -1,0 +1,138 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  offline:
+    name: offline (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # Windows runner 自带 Git Bash。用 bash 保证 heredoc 在 Linux/macOS/Windows 行为一致。
+      # 所有 open() 显式 encoding="utf-8"，路径统一 os.path.join，不依赖平台分隔符。
+      - name: Guardrail Checks
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          ROOT = os.getcwd()
+
+          def fail(msg):
+              print("GUARDRAIL FAIL: " + msg, file=sys.stderr)
+              errors.append(msg)
+
+          errors = []
+
+          coords_path = os.path.join(ROOT, "config", "coords.json")
+          try:
+              with open(coords_path, encoding="utf-8") as handle:
+                  coords = json.load(handle)
+          except Exception as exc:
+              fail("cannot read config/coords.json: %s" % exc)
+              coords = None
+          if isinstance(coords, dict):
+              slot = coords.get("craft_slot_6")
+              if not isinstance(slot, dict) or slot.get("verified") is not False:
+                  fail("config/coords.json craft_slot_6.verified must be false")
+
+          required = [
+              "AGENTS.md",
+              "CLAUDE.md",
+              ".agents/skills/dontstarve-dev/SKILL.md",
+              ".agents/skills/dontstarve-coords-calibration/SKILL.md",
+              ".agents/skills/dontstarve-live-verify/SKILL.md",
+          ]
+          for rel in required:
+              path = os.path.join(ROOT, rel)
+              if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+                  fail("missing or empty: " + rel)
+                  continue
+              with open(path, encoding="utf-8") as handle:
+                  if not handle.read().strip():
+                      fail("missing or empty: " + rel)
+
+          # Real key shapes only. A dotted placeholder does not match:
+          # the dot is outside the character class, and the run is shorter than 12.
+          key_re = re.compile(r"oc_sk_[A-Za-z0-9_]{12,}|ghp_[A-Za-z0-9]{20,}")
+          skip_ext = {
+              ".png", ".jpg", ".jpeg", ".gif", ".webp", ".so", ".bin", ".ab",
+              ".dat", ".pyc", ".zip", ".apk",
+          }
+
+          def consider(rel):
+              ext = os.path.splitext(rel)[1].lower()
+              if ext in skip_ext:
+                  return
+              path = os.path.join(ROOT, rel)
+              if not os.path.isfile(path):
+                  return
+              try:
+                  with open(path, "rb") as handle:
+                      blob = handle.read()
+              except OSError as exc:
+                  fail("cannot read %s: %s" % (rel, exc))
+                  return
+              if b"\0" in blob[:8192]:
+                  return
+              try:
+                  text = blob.decode("utf-8")
+              except UnicodeDecodeError:
+                  return
+              match = key_re.search(text)
+              if match:
+                  kind = "oc_sk" if match.group(0).startswith("oc_sk_") else "ghp"
+                  fail("suspected %s secret in %s" % (kind, rel))
+
+          listed = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT)
+          seen = set()
+          for raw in listed.split(b"\0"):
+              if not raw:
+                  continue
+              rel = raw.decode("utf-8", "surrogateescape")
+              seen.add(rel)
+              consider(rel)
+          # Governance files may still be untracked in a local pre-commit run.
+          # CI sees them via git ls-files after they land; scanning twice is harmless.
+          for rel in required:
+              if rel not in seen:
+                  consider(rel)
+
+          if errors:
+              sys.exit(1)
+          print("GUARDRAIL OK")
+          PY
+
+      # env: 传环境变量，Linux bash 与 Windows PowerShell 都通用；
+      # python -m unittest 在 Windows 上也接受正斜杠路径。
+      - name: Offline unit tests
+        env:
+          DS_COORDS_NO_PROBE: "1"
+          PYTHONPATH: ${{ github.workspace }}/ts
+          PYTHONUTF8: "1"
+        run: python -m unittest ts/test_v2_nervous.py ts/test_phase1_arch.py ts/test_domain_kb.py ts/test_refactor.py

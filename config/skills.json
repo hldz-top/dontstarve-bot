@@ -1,0 +1,74 @@
+{
+  "看指南并跟进任务": {
+    "desc": "打开冒险指南，点第一条任务的『前往』看目标详情，然后关掉；用于确定下一步做什么",
+    "steps": [
+      "open_guide",
+      "goto_guide_task",
+      "close_panel"
+    ]
+  },
+  "查看任务列表": {
+    "desc": "打开任务面板看已接/可接任务，然后关掉",
+    "steps": [
+      "open_quest",
+      "close_panel"
+    ]
+  },
+  "查看背包": {
+    "desc": "打开背包确认手上有什么，然后关掉",
+    "steps": [
+      "open_bag",
+      "close_panel"
+    ]
+  },
+  "打开地图": {
+    "desc": "打开家园地图，看能不能传送到家园之门或仓库",
+    "steps": [
+      "open_map"
+    ]
+  },
+  "采集附近资源": {
+    "desc": "与身边最近的对象互动采集（连续几次），用于获取花草/石头等",
+    "steps": [
+      "interact",
+      "interact",
+      "interact"
+    ]
+  },
+  "砍伐资源": {
+    "desc": "对身边的树/矿砍伐采集，连续几次",
+    "steps": [
+      "chop",
+      "chop",
+      "chop"
+    ]
+  },
+  "去沙盒世界": {
+    "desc": "先开地图，再点家园之门进入沙盒世界选择",
+    "steps": [
+      "open_map",
+      "enter_gate"
+    ]
+  },
+  "打开活动中心": {
+    "desc": "打开活动中心看当前活动（内有充值入口，只看不点）",
+    "steps": [
+      "open_activity",
+      "close_panel"
+    ]
+  },
+  "领取活跃度宝箱": {
+    "desc": "打开活跃度宝箱面板领取可领的奖励，然后关掉（活跃度攒够才有可领）",
+    "steps": [
+      "open_reward",
+      "claim_reward",
+      "close_panel"
+    ]
+  },
+  "什么都不做": {
+    "desc": "原地等待一个周期，让游戏状态自然推进",
+    "steps": [
+      "idle"
+    ]
+  }
+}

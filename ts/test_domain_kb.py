@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""领域知识库离线单测。不连 adb、不碰模拟器。"""
+import json
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+KB = os.path.join(ROOT, "knowledge")
+sys.path.insert(0, HERE)
+
+import domain_kb as D  # noqa: E402
+
+
+def _doc(name):
+    with open(os.path.join(KB, name), encoding="utf-8") as f:
+        return json.load(f)
+
+
+class CatalogFiles(unittest.TestCase):
+    def test_four_json_load_and_not_empty(self):
+        for name in ("recovery_catalog.json", "tools_catalog.json",
+                     "world_rules.json", "entity_catalog.json"):
+            doc = _doc(name)
+            self.assertTrue(doc, name)
+            self.assertIn("_meta", doc)
+            self.assertTrue(doc["_meta"].get("gaps") is not None)
+            blob = json.dumps(doc, ensure_ascii=False)
+            for bad in ("TODO", "placeholder", "待填", "拍脑袋", "TBD"):
+                self.assertNotIn(bad, blob, name)
+
+    def test_no_fake_food_placeholder(self):
+        foods = _doc("recovery_catalog.json")["foods"]
+        self.assertGreater(len(foods), 100)
+        self.assertNotIn("example_food", foods)
+        self.assertNotIn("unknown_sanity_food", foods)
+
+
+class StacksAndRecipes(unittest.TestCase):
+    def test_stack_sizes(self):
+        self.assertEqual(D.stack_size("log"), 20)
+        self.assertEqual(D.stack_size("twigs"), 40)
+        self.assertEqual(D.stack_size("flint"), 40)
+        self.assertEqual(D.stack_size("cutgrass"), 40)
+        self.assertEqual(D.stack_size("axe"), 0)
+        self.assertEqual(D.stack_size("torch"), 0)
+
+    def test_axe_and_torch_recipes(self):
+        axe = D.get_tool_info("axe")
+        torch = D.get_tool_info("torch")
+        self.assertEqual(axe["recipe"], {"twigs": 1, "flint": 1})
+        self.assertEqual(torch["recipe"], {"cutgrass": 2, "twigs": 2})
+        self.assertEqual(axe["durabilityUses"], 100)
+        self.assertFalse(axe["isBuilding"])
+        self.assertFalse(torch["isBuilding"])
+        self.assertIsNone(torch["durabilityUses"])
+
+
+class FoodsAndSanity(unittest.TestCase):
+    def test_key_foods_exist_and_sane(self):
+        cap = D.get_food_info("green_cap_cooked")
+        berries = D.get_food_info("berries_cooked")
+        balls = D.get_food_info("meatballs")
+        taffy = D.get_food_info("taffy")
+        petals = D.get_food_info("petals")
+        for f in (cap, berries, balls, taffy, petals):
+            self.assertIsNotNone(f)
+        self.assertEqual(cap["sanity"], 15.0)
+        self.assertEqual(cap["health"], -1.0)
+        self.assertEqual(berries["health"], 1.0)
+        self.assertEqual(berries["hunger"], 12.5)
+        self.assertEqual(balls["hunger"], 62.5)
+        self.assertEqual(taffy["sanity"], 15.0)
+        self.assertGreater(taffy["hunger"], 0)
+        # 花瓣食物理智是 0，不能再当成回理智食物
+        self.assertEqual(petals["sanity"], 0.0)
+        self.assertEqual(petals["health"], 1.0)
+
+    def test_hats_in_sanity_plan(self):
+        rec = _doc("recovery_catalog.json")
+        prefs = {e["prefab"] for e in rec["sanityEquips"]}
+        self.assertIn("tophat", prefs)
+        self.assertIn("flowerhat", prefs)
+        ids = {o["id"] for o in rec["bestSanityOptions"]}
+        self.assertIn("equip:tophat", ids)
+        self.assertIn("equip:flowerhat", ids)
+
+
+class RecoveryPlan(unittest.TestCase):
+    def test_home_level_4_prefers_free_fill_and_not_only_petals(self):
+        plan = D.get_recovery_plan("sanity", home_level=4, in_sandbox=True)
+        self.assertTrue(plan)
+        self.assertEqual(plan[0]["id"], "home_free_fill")
+        ids = [p["id"] for p in plan]
+        self.assertIn("equip:flowerhat", ids)
+        self.assertIn("equip:tophat", ids)
+        self.assertIn("eat:green_cap_cooked", ids)
+        self.assertNotIn("eat:petals", ids)
+        kinds = {p["kind"] for p in plan}
+        self.assertGreaterEqual(len(kinds), 3)
+
+    def test_home_level_6_drops_free_fill(self):
+        plan = D.get_recovery_plan("sanity", home_level=6)
+        ids = [p["id"] for p in plan]
+        self.assertNotIn("home_free_fill", ids)
+        self.assertTrue(ids)
+        self.assertIn("equip:flowerhat", ids)
+
+    def test_inventory_is_used(self):
+        plan = D.get_recovery_plan(
+            "sanity", home_level=4, inventory={"taffy": 2, "green_cap_cooked": 1})
+        bag = [p for p in plan if p["kind"] == "inventory"]
+        prefs = {p["prefab"] for p in bag}
+        self.assertIn("taffy", prefs)
+        self.assertIn("green_cap_cooked", prefs)
+        self.assertLess(plan.index(bag[0]),
+                        [p["id"] for p in plan].index("eat:icecream"))
+
+
+class WoodAndTrees(unittest.TestCase):
+    def test_wood_campaign_400_and_slot_save(self):
+        est = D.estimate_wood_campaign(20, home_level=4)
+        self.assertEqual(est["logsNeeded"], 400)
+        self.assertEqual(est["logStackSize"], 20)
+        self.assertIsNone(est["treesEstimate"])
+        carry = est["carry"]
+        self.assertGreater(carry["slotSave"], 0)
+        self.assertLess(carry["stackedMaterials"]["slots"],
+                        carry["finishedSpares"]["slots"])
+        trips = est["trips"]
+        self.assertGreaterEqual(trips["logsOnlyIfToolsEquipped"], 1)
+        self.assertGreaterEqual(trips["logsPlusFinishedSpares"],
+                                trips["logsOnlyIfToolsEquipped"])
+        # 原料堆叠后的格数少于成品，趟数不应比成品方案更多
+        self.assertLessEqual(trips["logsPlusStackedMaterials"],
+                             trips["logsPlusFinishedSpares"])
+
+    def test_choppable_tree(self):
+        # 5 = CHOP 活树；11 = DIG，树桩/树苗都有，不能当砍伐。
+        self.assertTrue(D.is_choppable_tree(
+            {"prefab": "evergreen", "actions": [5, 248, 322]}))
+        self.assertTrue(D.is_choppable_tree(
+            {"prefab": "evergreen_new", "actions": [5, 248, 322]}))
+        self.assertTrue(D.is_choppable_tree(
+            {"prefab": "tree_marsh", "actions": [5, 248]}))
+        self.assertFalse(D.is_choppable_tree(
+            {"prefab": "evergreen_stump", "actions": [11]}))
+        self.assertFalse(D.is_choppable_tree(
+            {"prefab": "stump", "actions": [11]}))
+        self.assertFalse(D.is_choppable_tree(
+            {"prefab": "evergreen", "actions": [11]}))
+        self.assertFalse(D.is_choppable_tree(
+            {"prefab": "evergreen", "actions": [9]}))
+        self.assertFalse(D.is_choppable_tree(
+            {"prefab": "sapling", "actions": [8, 11, 344]}))
+        self.assertFalse(D.is_choppable_tree(
+            {"prefab": "marble_tree", "actions": [5]}))
+        self.assertFalse(D.is_choppable_tree({"prefab": "flower", "actions": [9]}))
+        text = D.summary_for_prompt()
+        self.assertIn("含 5", text)
+        self.assertNotIn("含 11", text)
+
+
+class World(unittest.TestCase):
+    def test_world_rule_and_hostile(self):
+        home = D.get_world_rule("home")
+        self.assertEqual(home["freeFillMaxLevel"], 5)
+        self.assertTrue(home["sandboxTimePausesOnLeave"])
+        self.assertTrue(D.is_hostile("hound"))
+        self.assertTrue(D.is_hostile("crawlinghorror"))
+        self.assertTrue(D.is_hostile("shadow_skittish"))
+        self.assertFalse(D.is_hostile("pigman"))
+
+    def test_summary_fits(self):
+        text = D.summary_for_prompt(home_level=4, max_chars=900)
+        self.assertLessEqual(len(text), 900)
+        self.assertIn("花环", text)
+        self.assertIn("高礼帽", text)
+        self.assertIn("15.0", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

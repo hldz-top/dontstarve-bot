@@ -1,0 +1,3243 @@
+#!/usr/bin/env python3
+"""v2 仿生神经离线单测。不点屏幕、不调 adb。"""
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+os.environ["DS_COORDS_NO_PROBE"] = "1"
+
+import clock
+import cortex
+import hippocampus
+import muscle_memory
+import reflex_shield
+import run_brain
+import sensory
+import skill_base as SB
+import skill_pack as SP
+import waterline
+
+
+def _ang_err(got, expect):
+    d = abs(float(got) - float(expect)) % 360.0
+    return min(d, 360.0 - d)
+
+
+def _paint_sector(arr, cx, cy, radius, d0, d1, color):
+    import numpy as np
+    h, w = arr.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w]
+    dx = xx - cx
+    dy = yy - cy
+    dist = np.sqrt(dx * dx + dy * dy)
+    ang = (np.degrees(np.arctan2(dx, -dy)) + 360.0) % 360.0
+    if d0 <= d1:
+        sel = (dist <= radius) & (ang >= d0) & (ang < d1)
+    else:
+        sel = (dist <= radius) & ((ang >= d0) | (ang < d1))
+    arr[sel, 0] = color[0]
+    arr[sel, 1] = color[1]
+    arr[sel, 2] = color[2]
+
+
+def _paint_pointer(arr, cx, cy, radius, tip):
+    import numpy as np
+    cream = (200, 190, 160)
+    for end, fill in ((tip, True), ((tip + 180.0) % 360.0, False)):
+        for f in np.linspace(0.46, 0.86, 28):
+            rad = radius * float(f)
+            for da in np.linspace(-7.0, 7.0, 15):
+                th = math.radians(end + float(da) - 90.0)
+                x = int(round(cx + rad * math.cos(th)))
+                y = int(round(cy + rad * math.sin(th)))
+                if 0 <= y < arr.shape[0] and 0 <= x < arr.shape[1]:
+                    arr[y, x, 0] = 8
+                    arr[y, x, 1] = 8
+                    arr[y, x, 2] = 8
+        if not fill:
+            continue
+        for f in np.linspace(0.52, 0.80, 20):
+            rad = radius * float(f)
+            for da in np.linspace(-3.2, 3.2, 9):
+                th = math.radians(end + float(da) - 90.0)
+                x = int(round(cx + rad * math.cos(th)))
+                y = int(round(cy + rad * math.sin(th)))
+                if 0 <= y < arr.shape[0] and 0 <= x < arr.shape[1]:
+                    arr[y, x, 0] = cream[0]
+                    arr[y, x, 1] = cream[1]
+                    arr[y, x, 2] = cream[2]
+
+
+def _synth_dial(tip):
+    """右半黄 day，左下红褐 dusk 180~306，左上蓝 night 306~360。"""
+    import numpy as np
+    cx, cy = clock.DIAL_CENTER
+    radius = clock.DIAL_RADIUS
+    arr = np.zeros((400, 400, 3), dtype=np.uint8)
+    _paint_sector(arr, cx, cy, radius + 2, 0, 180, (196, 167, 66))
+    _paint_sector(arr, cx, cy, radius + 2, 180, 306, (164, 90, 82))
+    _paint_sector(arr, cx, cy, radius + 2, 306, 360, (55, 62, 82))
+    _paint_pointer(arr, cx, cy, radius, tip)
+    return arr
+
+
+class ClockCountdownTests(unittest.TestCase):
+    def test_day_dusk_imminent_night_and_blank(self):
+        day = clock.night_countdown(_synth_dial(90))
+        self.assertTrue(day["dial"])
+        self.assertEqual(day["phase"], "day")
+        self.assertLessEqual(_ang_err(day["pointer_deg"], 90), 15.0)
+        self.assertGreater(day["deg_to_night"], 100)
+        self.assertEqual(
+            day["est_secs_to_night"],
+            round(day["deg_to_night"] * (clock.DAY_SECONDS / 360.0), 1),
+        )
+        # phase() 仍只报 day，不认识 imminent_night。
+        self.assertEqual(clock.phase(_synth_dial(90))[0], clock.DAY)
+
+        dusk = clock.night_countdown(_synth_dial(240))
+        self.assertEqual(dusk["phase"], "dusk")
+        self.assertGreater(dusk["deg_to_night"], 12)
+        self.assertAlmostEqual(dusk["deg_to_night"], 66, delta=16)
+        self.assertEqual(clock.phase(_synth_dial(240))[0], clock.DUSK)
+
+        imminent = clock.night_countdown(_synth_dial(298))
+        self.assertEqual(imminent["phase"], "imminent_night")
+        self.assertLessEqual(imminent["deg_to_night"], 12)
+        self.assertGreater(imminent["deg_to_night"], 0)
+        # 正常黄昏接口不提前改名。298° 对 phase() 仍是 dusk。
+        self.assertEqual(clock.phase(_synth_dial(298))[0], clock.DUSK)
+
+        night = clock.night_countdown(_synth_dial(330))
+        self.assertEqual(night["phase"], "night")
+        self.assertEqual(night["deg_to_night"], 0.0)
+        self.assertEqual(night["est_secs_to_night"], 0.0)
+        self.assertEqual(clock.phase(_synth_dial(330))[0], clock.NIGHT)
+
+        import numpy as np
+        blank = clock.night_countdown(np.zeros((400, 400, 3), dtype=np.uint8))
+        self.assertFalse(blank["dial"])
+        self.assertEqual(blank["phase"], "unknown")
+        self.assertIsNone(blank["pointer_deg"])
+        self.assertIsNone(blank["deg_to_night"])
+        self.assertIsNone(blank["est_secs_to_night"])
+        self.assertIsNone(blank["color"])
+
+    def test_no_pointer_falls_back_without_countdown(self):
+        import numpy as np
+        cx, cy = clock.DIAL_CENTER
+        radius = clock.DIAL_RADIUS
+        arr = np.zeros((400, 400, 3), dtype=np.uint8)
+        _paint_sector(arr, cx, cy, radius + 2, 330, 150, (196, 167, 66))
+        _paint_sector(arr, cx, cy, radius + 2, 150, 330, (164, 90, 82))
+        self.assertIsNone(clock.pointer_angle(arr))
+        got = clock.night_countdown(arr)
+        self.assertTrue(got["dial"])
+        self.assertIsNone(got["pointer_deg"])
+        self.assertEqual(got["phase"], "day")
+        self.assertIsNone(got["deg_to_night"])
+        self.assertIsNone(got["est_secs_to_night"])
+
+    def test_noon_pointer_ignores_bottom_day_label(self):
+        """12 点指针 + 底部 180° 白字，不能翻成 6 点。"""
+        arr = _synth_dial(0.0)
+        _paint_day_label(arr)
+        ang = clock.pointer_angle(arr)
+        self.assertIsNotNone(ang)
+        self.assertLessEqual(_ang_err(ang, 0.0), 20.0, ang)
+        self.assertGreater(_ang_err(ang, 180.0), 45.0, ang)
+        self.assertEqual(clock.phase(arr)[0], clock.DAY)
+
+        # 真箭头就在 6 点、外缘再印白字时，仍认暖米白尖端，不改判到 12 点。
+        six = _synth_dial(180.0)
+        _paint_day_label(six, outer_only=True)
+        six_ang = clock.pointer_angle(six)
+        self.assertIsNotNone(six_ang)
+        self.assertLessEqual(_ang_err(six_ang, 180.0), 20.0, six_ang)
+
+    def test_bottom_text_does_not_flip_pointer_into_night(self):
+        """尖端穿过底部「1天」，尾端在 12 点夜/昼交界，不能被邻域扫描翻成夜。"""
+        for tip in (166.0, 180.0, 192.0, 194.0):
+            arr = _synth_dial(tip)
+            _paint_day_label(arr)
+            ang = clock.pointer_angle(arr)
+            cd = clock.night_countdown(arr)
+            self.assertIsNotNone(ang, tip)
+            self.assertLessEqual(_ang_err(ang, tip), 20.0, (tip, ang, cd))
+            self.assertNotEqual(cd["phase"], "night", (tip, ang, cd))
+            self.assertGreater(_ang_err(ang, (tip + 180.0) % 360.0), 45.0, (tip, ang))
+
+        for tip in (352.0, 0.0):
+            noon = _synth_dial(tip)
+            _paint_day_label(noon)
+            ang = clock.pointer_angle(noon)
+            cd = clock.night_countdown(noon)
+            self.assertLessEqual(_ang_err(ang, tip), 20.0, (tip, ang))
+            self.assertEqual(cd["phase"], "day", (tip, cd))
+            self.assertGreater(cd["deg_to_night"], 280, (tip, cd))
+
+        bleed = _synth_dial(166.0)
+        _paint_false_cream(bleed, 8.0)
+        _paint_day_label(bleed)
+        bang = clock.pointer_angle(bleed)
+        bcd = clock.night_countdown(bleed)
+        self.assertLessEqual(_ang_err(bang, 166.0), 20.0, (bang, bcd))
+        self.assertNotEqual(bcd["phase"], "night", bcd)
+        self.assertGreater(_ang_err(bang, 346.0), 45.0, bang)
+        a = clock._rgb(bleed)
+        cx, cy = clock.DIAL_CENTER
+        radius = clock.DIAL_RADIUS
+        self.assertGreaterEqual(clock._inner_tip_score(a, cx, cy, radius, 166.0), 3)
+        self.assertEqual(clock._inner_tip_score(a, cx, cy, radius, 346.0), 0)
+
+    def test_v2_r5_saved_dials_match_countdown(self):
+        shots = (
+            ("/tmp/fresh-sandbox-day1.png", "day", 352.0, 280.0),
+            ("/tmp/v2-r5-start.png", "day", 138.0, 150.0),
+            # 底部「N天」盖住箭头、上方是空心尾。真角度在正下，不是 _arrowhead_deg 的 212°/214°。
+            ("/tmp/v2-r3-180s.png", "day", 170.0, 90.0),
+            ("/tmp/debug-sandbox-craft.png", "day", 188.0, 90.0),
+            ("/tmp/v2-r3-stop.png", "dusk", 270.0, None),
+            ("/tmp/v2-r4-start.png", "dusk", 270.0, None),
+            ("/tmp/v2-r1-stop.png", "dusk", 280.0, None),
+            ("/tmp/v2-r2-start.png", "dusk", 280.0, None),
+            ("/tmp/v2-r5-90s.png", "imminent_night", 304.0, None),
+            ("/tmp/v2-r6-120s.png", "day", 98.0, 180.0),
+            ("/tmp/v2-r6-300s.png", "imminent_night", 312.0, None),
+            ("/tmp/v2-r6-600s.png", "day", 44.0, 200.0),
+            ("/tmp/v2-r7-exact-moment.png", "day", 164.0, 90.0),
+        )
+        if not all(os.path.exists(path) for path, _ph, _ang, _deg in shots):
+            self.skipTest("真机截图不在本机")
+        from PIL import Image
+        import numpy as np
+        for path, phase, ang, deg_min in shots:
+            cd = clock.night_countdown(np.asarray(Image.open(path)))
+            self.assertEqual(cd["phase"], phase, (path, cd))
+            self.assertLessEqual(_ang_err(cd["pointer_deg"], ang), 15.0, (path, cd))
+            if path.endswith("fresh-sandbox-day1.png"):
+                self.assertEqual(cd["phase"], "day")
+                self.assertEqual(cd["pointer_deg"], 352.0, cd)
+            if phase == "day":
+                self.assertGreater(cd["deg_to_night"], deg_min, (path, cd))
+            if phase == "imminent_night":
+                self.assertLessEqual(cd["deg_to_night"], 12.0, (path, cd))
+
+    def test_saved_dials_match_visual_angles(self):
+        shots = (
+            ("/tmp/fresh-sandbox-day1.png", 0.0, 20.0),
+            ("/tmp/debug-r5-end.png", 42.0, 15.0),
+            ("/tmp/debug-r6-end.png", 294.0, 15.0),
+            ("/tmp/debug-r7-check.png", 144.0, 15.0),
+            ("/tmp/r11-start.png", 168.0, 15.0),
+        )
+        if not all(os.path.exists(path) for path, _want, _tol in shots):
+            self.skipTest("真机截图不在本机")
+        from PIL import Image
+        import numpy as np
+        for path, want, tol in shots:
+            ang = clock.pointer_angle(np.asarray(Image.open(path)))
+            self.assertIsNotNone(ang, path)
+            self.assertLessEqual(_ang_err(ang, want), tol, (path, ang, want))
+
+    def test_exact_moment_covered_arrow_is_not_night(self):
+        """初黄昏箭头被底部「6天」盖住，不能翻进黑夜扇区去举火把。"""
+        path = "/tmp/v2-r7-exact-moment.png"
+        fresh = "/tmp/fresh-sandbox-day1.png"
+        if not (os.path.exists(path) and os.path.exists(fresh)):
+            self.skipTest("真机截图不在本机")
+        from PIL import Image
+        import numpy as np
+        cd = clock.night_countdown(np.asarray(Image.open(path)))
+        self.assertIn(cd["phase"], ("day", "dusk"), cd)
+        self.assertNotIn(cd["phase"], ("night", "imminent_night"), cd)
+        self.assertIsNotNone(cd["deg_to_night"], cd)
+        self.assertGreaterEqual(cd["deg_to_night"], 90, cd)
+        self.assertLessEqual(_ang_err(cd["pointer_deg"], 170.0), 20.0, cd)
+        self.assertGreater(_ang_err(cd["pointer_deg"], 350.0), 45.0, cd)
+        dawn = clock.night_countdown(np.asarray(Image.open(fresh)))
+        self.assertEqual(dawn["phase"], "day")
+        self.assertEqual(dawn["pointer_deg"], 352.0, dawn)
+
+    def test_covered_bottom_hollow_tail_stays_down(self):
+        """底部 166°..194° 被白字盖死、上方 346°..14° 是空心黑尾，必须返回下方。"""
+        for tip in range(166, 195, 2):
+            arr = _covered_hollow_dial(float(tip))
+            ang = clock.pointer_angle(arr)
+            cd = clock.night_countdown(arr)
+            self.assertIsNotNone(ang, tip)
+            self.assertLessEqual(_ang_err(ang, tip), 20.0, (tip, ang, cd))
+            self.assertGreater(_ang_err(ang, (tip + 180.0) % 360.0), 45.0, (tip, ang))
+            self.assertNotIn(cd["phase"], ("night", "imminent_night"), (tip, ang, cd))
+            self.assertGreaterEqual(cd["deg_to_night"], 90, (tip, ang, cd))
+            self.assertTrue(clock._text_band(ang), (tip, ang))
+            top = (float(ang) + 180.0) % 360.0
+            self.assertTrue(clock._noon_band(top), (tip, ang, top))
+
+    def test_has_red_close_x(self):
+        import numpy as np
+        self.assertFalse(clock.has_red_close_x(None))
+        self.assertFalse(clock.has_red_close_x(np.zeros((4, 4, 3), dtype=np.uint8)))
+        dark = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        self.assertFalse(clock.has_red_close_x(dark))
+        red = dark.copy()
+        cx, cy = int(2400 * 0.9187), int(1080 * 0.0509)
+        red[cy - 20:cy + 21, cx - 20:cx + 21] = (220, 30, 30)
+        self.assertTrue(clock.has_red_close_x(red))
+        # 不够红的暗块不能当成关闭叉。
+        dull = dark.copy()
+        dull[cy - 20:cy + 21, cx - 20:cx + 21] = (80, 40, 40)
+        self.assertFalse(clock.has_red_close_x(dull))
+        shots = (
+            ("/tmp/v2-r7-dusk-torch.png", True),
+            ("/tmp/dbg-c1-open.png", True),
+            ("/tmp/dbg-c4-slot.png", True),
+            ("/tmp/v2-r7-exact-moment.png", False),
+            ("/tmp/v2-r7-start.png", False),
+            ("/tmp/v2-r5-start.png", False),
+            ("/tmp/v2-r6-600s.png", False),
+        )
+        if not all(os.path.exists(path) for path, _want in shots):
+            self.skipTest("红叉截图不在本机")
+        from PIL import Image
+        for path, want in shots:
+            got = clock.has_red_close_x(np.asarray(Image.open(path)))
+            self.assertEqual(got, want, path)
+
+
+def _paint_false_cream(arr, deg):
+    """在指定角度涂暖米白，模拟 ±26° 扫进白天扇区的假尖端。"""
+    import numpy as np
+    cx, cy = clock.DIAL_CENTER
+    radius = clock.DIAL_RADIUS
+    for frac in np.linspace(0.50, 0.80, 12):
+        for da in np.linspace(-6.0, 6.0, 9):
+            th = math.radians(float(deg) + float(da) - 90.0)
+            x = int(round(cx + radius * float(frac) * math.cos(th)))
+            y = int(round(cy + radius * float(frac) * math.sin(th)))
+            if 0 <= y < arr.shape[0] and 0 <= x < arr.shape[1]:
+                arr[y, x, 0] = 200
+                arr[y, x, 1] = 190
+                arr[y, x, 2] = 160
+
+
+def _covered_hollow_dial(tip):
+    """合成轮盘：箭头在底部被白字盖死，对侧 346°..14° 只留空心黑勾。"""
+    import numpy as np
+    cx, cy = clock.DIAL_CENTER
+    radius = clock.DIAL_RADIUS
+    arr = np.zeros((400, 400, 3), dtype=np.uint8)
+    _paint_sector(arr, cx, cy, radius + 2, 0, 180, (196, 167, 66))
+    _paint_sector(arr, cx, cy, radius + 2, 180, 306, (164, 90, 82))
+    _paint_sector(arr, cx, cy, radius + 2, 306, 360, (55, 62, 82))
+    tail = (float(tip) + 180.0) % 360.0
+
+    def _black(deg, da, frac):
+        th = math.radians(float(deg) + float(da) - 90.0)
+        x = int(round(cx + radius * float(frac) * math.cos(th)))
+        y = int(round(cy + radius * float(frac) * math.sin(th)))
+        if 0 <= y < arr.shape[0] and 0 <= x < arr.shape[1]:
+            arr[y, x, 0] = 8
+            arr[y, x, 1] = 8
+            arr[y, x, 2] = 8
+
+    for end in (float(tip), tail):
+        for frac in np.linspace(0.46, 0.86, 22):
+            for da in (-6.5, -5.5, -4.5, 4.5, 5.5, 6.5):
+                _black(end, da, frac)
+    for frac in np.linspace(0.50, 0.80, 16):
+        for da in np.linspace(-3.0, 3.0, 9):
+            th = math.radians(float(tip) + float(da) - 90.0)
+            x = int(round(cx + radius * float(frac) * math.cos(th)))
+            y = int(round(cy + radius * float(frac) * math.sin(th)))
+            if 0 <= y < arr.shape[0] and 0 <= x < arr.shape[1]:
+                arr[y, x, 0] = 200
+                arr[y, x, 1] = 190
+                arr[y, x, 2] = 160
+    for deg in range(156, 206):
+        for frac in np.linspace(0.40, 0.78, 16):
+            th = math.radians(float(deg) - 90.0)
+            x = int(round(cx + radius * float(frac) * math.cos(th)))
+            y = int(round(cy + radius * float(frac) * math.sin(th)))
+            if 0 <= y < arr.shape[0] and 0 <= x < arr.shape[1]:
+                arr[y, x, 0] = 245
+                arr[y, x, 1] = 245
+                arr[y, x, 2] = 245
+    for end in (float(tip), tail):
+        for frac in np.linspace(0.46, 0.86, 22):
+            for da in (-6.5, -5.5, -4.5, 4.5, 5.5, 6.5):
+                _black(end, da, frac)
+    return arr
+
+
+def _paint_day_label(arr, outer_only=False):
+    """底部 160°..200° 印中性白字，模拟「1天」。"""
+    import numpy as np
+    cx, cy = clock.DIAL_CENTER
+    radius = clock.DIAL_RADIUS
+    span = np.linspace(0.72, 0.96, 12) if outer_only else np.linspace(0.52, 0.96, 18)
+    for deg in range(158, 204):
+        for f in span:
+            th = math.radians(float(deg) - 90.0)
+            x = int(round(cx + radius * float(f) * math.cos(th)))
+            y = int(round(cy + radius * float(f) * math.sin(th)))
+            if 0 <= y < arr.shape[0] and 0 <= x < arr.shape[1]:
+                arr[y, x, 0] = 240
+                arr[y, x, 1] = 240
+                arr[y, x, 2] = 240
+
+
+class WaterlineTests(unittest.TestCase):
+    def test_three_bands(self):
+        cases = (
+            ("cutgrass", 9, "LOW"),
+            ("cutgrass", 10, "SWEEP"),
+            ("cutgrass", 39, "SWEEP"),
+            ("cutgrass", 40, "FULL"),
+            ("cutgrass", 45, "FULL"),
+            ("flint", 2, "LOW"),
+            ("flint", 3, "SWEEP"),
+            ("flint", 40, "FULL"),
+        )
+        for pref, n, status in cases:
+            row = waterline.evaluate_waterlines({"inventory": {pref: n}})[pref]
+            self.assertEqual(row["status"], status, (pref, n, row))
+            self.assertEqual(row["have"], n)
+            self.assertEqual(row["need_to_safe"], max(0, row["safe"] - n))
+
+    def test_sweep_and_low_drop_full_stack(self):
+        snap = {"inventory": {"cutgrass": 9, "twigs": 40, "flint": 7}}
+        self.assertEqual(waterline.sweep_targets(snap), {"cutgrass", "flint"})
+        self.assertNotIn("twigs", waterline.sweep_targets(snap))
+        # 燧石 low=3，7 已是顺手采，只有草还在紧缺线以下。
+        self.assertEqual(waterline.low_targets(snap), ["cutgrass"])
+        full = {"inventory": {"cutgrass": 40, "twigs": 45, "flint": 40}}
+        self.assertEqual(waterline.sweep_targets(full), set())
+        self.assertEqual(waterline.low_targets(full), [])
+        # 缺口比例：燧石空比草缺 1 根更紧，树枝居中。
+        ranked = waterline.low_targets({
+            "inventory": {"flint": 0, "twigs": 5, "cutgrass": 9},
+        })
+        self.assertEqual(ranked, ["flint", "twigs", "cutgrass"])
+
+    def test_protected_and_warehouse_not_carried(self):
+        for pref in (
+            "cutgrass", "twigs", "flint",
+            "axe", "goldenaxe", "shovel", "goldenshovel", "torch",
+            "cane", "orangestaff", "yellowamulet",
+        ):
+            self.assertTrue(waterline.is_protected(pref), pref)
+        for pref in ("pinecone", "seeds", "spoiled_food"):
+            self.assertFalse(waterline.is_protected(pref), pref)
+        snap = {
+            "inventory": {"torch": 1, "cutgrass": 12},
+            "equipped": "torch",
+            "warehouse": {"torch": 9, "cutgrass": 100, "flint": 40},
+        }
+        self.assertEqual(waterline.carried_count(snap, "torch"), 1)
+        self.assertEqual(waterline.carried_count(snap, "cutgrass"), 12)
+        self.assertEqual(waterline.carried_count(snap, "flint"), 0)
+        hand = {"inventory": {}, "equipped": {"prefab": "axe", "dur": 10}}
+        self.assertEqual(waterline.carried_count(hand, "axe"), 1)
+        items = {
+            "inventory_items": [
+                {"prefab": "flint", "num": 7},
+                {"prefab": "flint", "num": 30, "bag_type": 10},
+            ],
+        }
+        self.assertEqual(waterline.carried_count(items, "flint"), 7)
+
+    def test_format_brief(self):
+        snap = {"inventory": {"cutgrass": 12, "twigs": 40, "flint": 5}}
+        text = waterline.format_brief(waterline.evaluate_waterlines(snap))
+        self.assertEqual(text, "草12(顺) 枝40(满) 燧5(顺)")
+        self.assertEqual(waterline.replenish_target("cutgrass"), 16)
+        self.assertEqual(waterline.replenish_target("twigs"), 16)
+        self.assertEqual(waterline.replenish_target("flint"), 6)
+        self.assertEqual(waterline.replenish_target("log"), 12)
+        self.assertEqual(waterline.DEFAULT_WATERLINES["flint"]["safe"], 40)
+        self.assertIn("燧<3", cortex.SYSTEM_PROMPT)
+        self.assertNotIn("燧<8", cortex.SYSTEM_PROMPT)
+
+
+class _Perc(object):
+    def __init__(self, fast=None, full=None):
+        self.fast = dict(fast or {})
+        self.full = dict(full or {})
+        self.full_args = []
+        self.fast_calls = 0
+
+    def read_fast(self):
+        self.fast_calls += 1
+        return dict(self.fast)
+
+    def read_full(self, force=False, ttl=12.0):
+        self.full_args.append((force, ttl))
+        return dict(self.full)
+
+
+def _sandbox_world():
+    tree_near = {"id": 1, "prefab": "evergreen", "actions": [5], "dist": 3.0, "x": 1, "z": 2}
+    tree_far = {"id": 2, "prefab": "evergreen", "actions": [5], "dist": 8.0, "x": 9, "z": 0}
+    stump = {"id": 3, "prefab": "evergreen_stump", "actions": [11], "dist": 4.5, "x": 2, "z": 2}
+    grass = {"id": 4, "prefab": "grass", "actions": [8], "dist": 1.2, "x": 0, "z": 1}
+    twig = {"id": 5, "prefab": "sapling", "actions": [8], "dist": 2.4, "x": 2, "z": 0}
+    flint = {"id": 6, "prefab": "flint", "actions": [9], "dist": 6.0, "x": 5, "z": 1}
+    log = {"id": 7, "prefab": "log", "actions": [9], "dist": 1.0, "x": 0, "z": 0}
+    berries = {"id": 8, "prefab": "berries", "actions": [8], "dist": 5.5, "x": 4, "z": 4}
+    carrot = {"id": 9, "prefab": "carrot", "actions": [9], "dist": 3.3, "x": 3, "z": 1}
+    dead = {"id": 10, "prefab": "grass_withered", "actions": [8], "dist": 0.4, "x": 0, "z": 0}
+    rock = {"id": 11, "prefab": "rock1", "actions": [5], "dist": 2.0, "x": 8, "z": 8}
+    bare_carrot = {"id": 12, "prefab": "carrot", "dist": 0.8, "x": 1, "z": 1}
+    spider = {"id": 14, "prefab": "spider", "dist": 7.0, "hostile": True, "x": 6, "z": 6}
+    hound = {"id": 13, "prefab": "hound", "dist": 9.0, "cls": "UnitCreature"}
+    canary = {"id": 99, "prefab": "CANARY_NEARBY_UNIT", "dist": 1.1, "x": 3, "z": 3}
+    nearby = [
+        tree_near, stump, grass, twig, flint, log, berries, carrot,
+        dead, rock, bare_carrot, spider, canary,
+    ]
+    items = [{"prefab": "CANARY_ITEM", "num": 1, "slot": i} for i in range(30)]
+    items.append({"prefab": "axe", "num": 1, "dur": 40, "slot": 30})
+    return {
+        "scene_kind": "sandbox",
+        "in_world": True,
+        "hp": 140,
+        "hunger": 160,
+        "sanity": 120,
+        "position": [10, 0, 20],
+        "time_phase": "day",
+        "equipped": {"prefab": "axe", "dur": 56},
+        "inventory": {"cutgrass": 12, "twigs": 40, "flint": 5, "axe": 1, "log": 3},
+        "inventory_items": items,
+        "nearby": nearby,
+        "choppable_trees": [tree_near, tree_far],
+        "diggable_stumps": [stump],
+        "hostiles": [hound],
+        "bag_free_slots": 4,
+        "warehouse": {"log": 20, "cutgrass": 80},
+        "panel": None,
+    }
+
+
+class SensoryTests(unittest.TestCase):
+    def test_observe_summary_clock_and_home_forced_none(self):
+        calls = []
+
+        def countdown():
+            calls.append(1)
+            return {
+                "dial": True,
+                "phase": "imminent_night",
+                "pointer_deg": 298.0,
+                "deg_to_night": 8.0,
+                "est_secs_to_night": 10.7,
+                "color": (164, 90, 82),
+            }
+
+        full = _sandbox_world()
+        perc = _Perc(
+            fast={"scene_kind": "sandbox", "hp": 140, "nearby": [{"prefab": "SHOULD_NOT_LEAK"}]},
+            full=full,
+        )
+        sens = sensory.Sensory(perc, clock_countdown_fn=countdown)
+        fast = sens.read_fast()
+        self.assertNotIn("nearby", fast)
+        self.assertEqual(perc.full_args, [])
+        obs = sens.observe()
+        self.assertEqual(perc.full_args, [(False, 8.0)])
+        self.assertEqual(calls, [1])
+        self.assertEqual(obs["time_phase"], "imminent_night")
+        self.assertEqual(obs["clock"]["deg_to_night"], 8.0)
+        self.assertEqual(obs["clock"]["est_secs_to_night"], 10.7)
+        summary = obs["nearby_summary"]
+        self.assertEqual(summary["trees"], {"count": 2, "nearest_dist": 3.0})
+        self.assertEqual(summary["stumps"], {"count": 1, "nearest_dist": 4.5})
+        self.assertEqual(summary["cutgrass"], {"count": 1, "nearest_dist": 1.2})
+        self.assertEqual(summary["twigs"], {"count": 1, "nearest_dist": 2.4})
+        self.assertEqual(summary["flint"], {"count": 1, "nearest_dist": 6.0})
+        self.assertEqual(summary["log"], {"count": 1, "nearest_dist": 1.0})
+        self.assertEqual(summary["food"], {"count": 2, "nearest_dist": 3.3})
+        self.assertEqual(summary["hostiles"], {"count": 2, "nearest_dist": 7.0})
+        self.assertEqual(obs["waterlines"]["flint"]["status"], "SWEEP")
+        self.assertEqual(obs["low_prefabs"], [])
+        self.assertIn("cutgrass", obs["sweep_prefabs"])
+        self.assertNotIn("twigs", obs["sweep_prefabs"])
+        # 原数组还在 observe 里，给小脑用；简报必须丢掉。
+        self.assertIn("nearby", obs)
+        self.assertIn("inventory_items", obs)
+
+        home_calls = []
+
+        def home_clock():
+            home_calls.append(1)
+            return {"dial": True, "phase": "night", "deg_to_night": 0.0}
+
+        home = _Perc(full={
+            "scene_kind": "home",
+            "time_phase": "night",
+            "hp": 40,
+            "inventory": {"cutgrass": 5},
+            "nearby": [{"prefab": "home_warehouse", "dist": 4}],
+        })
+        home_obs = sensory.Sensory(home, clock_countdown_fn=home_clock).observe()
+        self.assertEqual(home_calls, [])
+        self.assertIsNone(home_obs["time_phase"])
+        self.assertIsNone(home_obs["clock"])
+
+    def test_brief_drops_raw_arrays_and_keeps_signals(self):
+        full = _sandbox_world()
+        perc = _Perc(full=full)
+        sens = sensory.Sensory(perc, clock_countdown_fn=lambda: {
+            "dial": True, "phase": "dusk", "pointer_deg": 240.0,
+            "deg_to_night": 66.0, "est_secs_to_night": 88.0,
+        })
+        obs = sens.observe()
+        brief = sens.brief_for_cortex(obs)
+        dumped = json.dumps(brief, ensure_ascii=False)
+        self.assertNotIn("nearby", brief)
+        self.assertNotIn("inventory_items", brief)
+        self.assertNotIn("CANARY", dumped)
+        self.assertIn("nearby_summary", brief)
+        self.assertEqual(brief["nearby_summary"]["trees"]["count"], 2)
+        self.assertEqual(brief["nearby_summary"]["trees"]["nearest_dist"], 3.0)
+        self.assertEqual(brief["waterline"], "草12(顺) 枝40(满) 燧5(顺)")
+        self.assertEqual(brief["warehouse_log"], 20)
+        self.assertEqual(brief["free_slots"], 4)
+        self.assertEqual(brief["tool_dur"].get("axe"), 56.0)
+        self.assertEqual(brief["clock"]["deg_to_night"], 66.0)
+        self.assertEqual(brief["phase"], "dusk")
+        self.assertLess(len(dumped), 1200)
+        self.assertLess(len(dumped), len(json.dumps(obs, ensure_ascii=False, default=str)) / 2)
+
+    def test_check_clock_only_sandbox(self):
+        got = {"dial": True, "phase": "day", "deg_to_night": 200.0,
+               "pointer_deg": 90.0, "est_secs_to_night": 266.7}
+        sand = sensory.Sensory(
+            _Perc(fast={"scene_kind": "sandbox"}),
+            clock_countdown_fn=lambda: got,
+        )
+        self.assertEqual(sand.check_clock_only(), got)
+        home = sensory.Sensory(
+            _Perc(fast={"scene_kind": "home"}),
+            clock_countdown_fn=lambda: got,
+        )
+        self.assertIsNone(home.check_clock_only())
+
+
+def _healthy(**over):
+    snap = {
+        "scene_kind": "sandbox",
+        "time_phase": "day",
+        "hp": 140,
+        "hunger": 160,
+        "sanity": 140,
+        "hostiles": [],
+        "nearby": [],
+        "panel": None,
+        "inventory": {},
+        "bag_free_slots": 10,
+        "equipped": None,
+    }
+    snap.update(over)
+    return snap
+
+
+class ReflexShieldTests(unittest.TestCase):
+    def setUp(self):
+        self.shield = reflex_shield.ReflexShield()
+
+    def test_day_and_normal_dusk_do_not_interrupt(self):
+        day = _healthy(time_phase="day", inventory={"cutgrass": 0, "twigs": 0})
+        self.assertIsNone(self.shield.evaluate(day))
+        dusk = _healthy(
+            time_phase="night",
+            clock={"phase": "dusk", "deg_to_night": 40},
+            inventory={"cutgrass": 0, "twigs": 0},
+            equipped=None,
+        )
+        self.assertIsNone(self.shield.evaluate(dusk))
+        # 新鲜轮盘说白天时，过期的 time_phase=night 也不许打断。
+        stale = _healthy(
+            time_phase="night",
+            clock={"phase": "day", "deg_to_night": 200},
+            inventory={},
+        )
+        self.assertIsNone(self.shield.evaluate(stale))
+
+    def test_dusk_end_preps_one_torch_without_stopping_day(self):
+        self.assertEqual(reflex_shield.PREP_TORCH_DEG, 30.0)
+        day = _healthy(
+            time_phase="day",
+            clock={"phase": "day", "deg_to_night": 5},
+            inventory={"cutgrass": 4, "twigs": 4},
+            equipped=None,
+        )
+        # 距夜 5° 的 day 是盛夏极短黄昏，不是普通白天，要静默备火把。
+        near = self.shield.evaluate(day)
+        self.assertEqual(near.action, "prep_torch")
+        self.assertIn("30", near.reason)
+        early = _healthy(
+            time_phase="dusk",
+            clock={"phase": "dusk", "deg_to_night": 45},
+            inventory={"cutgrass": 4, "twigs": 4},
+            equipped=None,
+        )
+        self.assertIsNone(self.shield.evaluate(early))
+        missing_clock = _healthy(
+            time_phase="dusk",
+            inventory={"cutgrass": 4, "twigs": 4},
+            equipped=None,
+        )
+        self.assertIsNone(self.shield.evaluate(missing_clock))
+        late = _healthy(
+            time_phase="dusk",
+            clock={"phase": "dusk", "deg_to_night": 25},
+            inventory={"cutgrass": 4, "twigs": 4},
+            equipped=None,
+        )
+        act = self.shield.evaluate(late)
+        self.assertEqual(act.rule_id, "R1")
+        self.assertEqual(act.action, "prep_torch")
+        self.assertEqual(act.params.get("reason"), "craft_torch_before_night")
+        self.assertIn("30", act.reason)
+        lit = _healthy(
+            time_phase="dusk",
+            clock={"phase": "dusk", "deg_to_night": 25},
+            inventory={"torch": 1, "cutgrass": 4, "twigs": 4},
+        )
+        self.assertIsNone(self.shield.evaluate(lit))
+        dry = _healthy(
+            time_phase="dusk",
+            clock={"phase": "dusk", "deg_to_night": 25},
+            inventory={"cutgrass": 1, "twigs": 0},
+            equipped=None,
+        )
+        self.assertIsNone(self.shield.evaluate(dry))
+
+    def test_imminent_and_night_hold_or_escape(self):
+        lit = _healthy(
+            time_phase="dusk",
+            clock={"phase": "imminent_night", "deg_to_night": 8},
+            inventory={"torch": 1, "cutgrass": 0, "twigs": 0},
+        )
+        act = self.shield.evaluate(lit)
+        self.assertEqual(act.rule_id, "R1")
+        self.assertEqual(act.action, "night_hold")
+        self.assertEqual(act.params.get("reason"), "torch")
+
+        mats = _healthy(
+            time_phase="imminent_night",
+            inventory={"cutgrass": 2, "twigs": 2},
+            equipped=None,
+        )
+        act = self.shield.evaluate(mats)
+        self.assertEqual(act.rule_id, "R1")
+        self.assertEqual(act.action, "night_hold")
+        self.assertEqual(act.params.get("reason"), "craft_torch")
+
+        for phase in ("imminent_night", "night"):
+            stranded = _healthy(
+                time_phase=phase,
+                inventory={"cutgrass": 1, "twigs": 0},
+                equipped=None,
+            )
+            act = self.shield.evaluate(stranded)
+            self.assertEqual(act.rule_id, "R1", phase)
+            self.assertEqual(act.action, "escape_home", phase)
+
+    def test_r0_face_hp_and_cooked_cap_not_raw(self):
+        face = _healthy(
+            hp=140, sanity=20,
+            hostiles=[{"prefab": "hound", "dist": 4.5}],
+            inventory={"green_cap_cooked": 1},
+        )
+        act = self.shield.evaluate(face)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+
+        low = _healthy(hp=60, hostiles=[], time_phase="day", sanity=140)
+        act = self.shield.evaluate(low)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+        self.assertIsNone(self.shield.evaluate(_healthy(hp=61)))
+
+        cooked = _healthy(sanity=45, hp=140, hunger=100, hostiles=[],
+                          inventory={"green_cap_cooked": 1})
+        act = self.shield.evaluate(cooked)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "eat_recovery")
+        self.assertEqual(act.params.get("stat"), "sanity")
+        self.assertEqual(act.params.get("prefab"), "green_cap_cooked")
+
+        raw = _healthy(sanity=40, hp=140, hunger=100, hostiles=[],
+                       inventory={"green_cap": 3})
+        act = self.shield.evaluate(raw)
+        self.assertEqual(act.action, "escape_home")
+        self.assertNotEqual(act.params.get("prefab"), "green_cap")
+
+        hungry_raw = _healthy(hunger=25, sanity=140, inventory={"green_cap": 3})
+        act = self.shield.evaluate(hungry_raw)
+        self.assertEqual(act.action, "escape_home")
+        self.assertNotEqual(act.params.get("prefab"), "green_cap")
+
+        fed = _healthy(hunger=25, inventory={"meatballs": 1})
+        act = self.shield.evaluate(fed)
+        self.assertEqual(act.action, "eat_recovery")
+        self.assertEqual(act.params.get("prefab"), "meatballs")
+        self.assertEqual(act.params.get("stat"), "hunger")
+
+    def test_r2_panel_and_no_policy_coupling(self):
+        blocked = _healthy(panel="craft")
+        act = self.shield.evaluate(blocked)
+        self.assertEqual(act.rule_id, "R2")
+        self.assertEqual(act.action, "clear_panel")
+        self.assertEqual(act.params.get("panel"), "craft")
+        self.assertIsNone(self.shield.evaluate(_healthy(panel="waiting")))
+        self.assertIsNone(self.shield.evaluate(_healthy(panel="loading")))
+
+        home = {
+            "scene_kind": "home",
+            "home_level": 4,
+            "hp": 20,
+            "sanity": 10,
+            "hunger": 10,
+            "time_phase": "night",
+            "panel": None,
+            "hostiles": [{"prefab": "hound", "dist": 1.0}],
+            "inventory": {},
+        }
+        self.assertIsNone(self.shield.evaluate(home))
+
+        full = _healthy(
+            bag_free_slots=0,
+            inventory={"log": 400, "axe": 1, "twigs": 4, "flint": 4},
+        )
+        self.assertIsNone(self.shield.evaluate(full))
+
+    def test_ground_unitcreature_is_not_r0_but_real_monster_is(self):
+        decoys = []
+        uid = 1
+        for pref in (
+            "flint", "flowers", "crow_build", "gold_nugget", "bee_build",
+            "butterfly", "rabbit",
+        ):
+            for n in range(2):
+                decoys.append({
+                    "id": uid, "prefab": pref, "cls": "UnitCreature",
+                    "dist": 1.5, "x": float(n), "z": 0.0,
+                })
+                uid += 1
+        calm = _healthy(hp=140, sanity=140, hunger=160, nearby=decoys, hostiles=[])
+        self.assertIsNone(self.shield.evaluate(calm))
+        listed = _healthy(hostiles=[
+            {"prefab": "flint", "cls": "UnitCreature", "dist": 1.0},
+            {"prefab": "flowers", "cls": "UnitCreature", "dist": 1.2},
+        ])
+        self.assertIsNone(self.shield.evaluate(listed))
+        legacy = _healthy(hostiles=[{"dist": 2.0}])
+        legacy_act = self.shield.evaluate(legacy)
+        self.assertEqual(legacy_act.rule_id, "R0")
+        self.assertEqual(legacy_act.action, "escape_home")
+
+        for pref in ("hound", "spider"):
+            foe = _healthy(
+                hp=140, sanity=140, hunger=160, hostiles=[],
+                nearby=[{
+                    "id": 1, "prefab": pref, "cls": "UnitCreature",
+                    "dist": 3.0, "x": 3.0, "z": 0.0,
+                }],
+            )
+            act = self.shield.evaluate(foe)
+            self.assertIsNotNone(act, pref)
+            self.assertEqual(act.rule_id, "R0", pref)
+            self.assertEqual(act.action, "escape_home", pref)
+        far = _healthy(nearby=[{
+            "prefab": "hound", "cls": "UnitCreature", "dist": 6.0,
+        }])
+        self.assertIsNone(self.shield.evaluate(far))
+
+    def test_r0_hunger_does_not_eat_twigs_or_raw_materials(self):
+        shield = reflex_shield.ReflexShield(can_eat=True)
+        snap = _healthy(
+            hunger=20, sanity=140, hp=140, hostiles=[],
+            inventory={
+                "twigs": 16,
+                "cutgrass": 33,
+                "pinecone": 17,
+                "acorn": 4,
+                "spoiled_food": 6,
+            },
+        )
+        act = shield.evaluate(snap)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+        self.assertNotEqual(act.params.get("prefab"), "twigs")
+        self.assertNotIn(act.params.get("prefab"), {
+            "twigs", "cutgrass", "pinecone", "acorn", "spoiled_food",
+        })
+
+    def test_can_eat_false_goes_home_even_with_real_food(self):
+        shield = reflex_shield.ReflexShield(can_eat=False)
+        bag = {"green_cap_cooked": 2, "meatballs": 1}
+        hungry = _healthy(hunger=20, sanity=140, hp=140, hostiles=[], inventory=bag)
+        act = shield.evaluate(hungry)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+        self.assertNotIn(act.params.get("prefab"), ("green_cap_cooked", "meatballs"))
+
+        low_san = _healthy(sanity=30, hunger=160, hp=140, hostiles=[], inventory=dict(bag))
+        act = shield.evaluate(low_san)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+        self.assertNotIn(act.params.get("prefab"), ("green_cap_cooked", "meatballs"))
+
+
+def _res(ok=True, code="OK", reason="", delta=None):
+    return SB.SkillResult(ok=ok, code=code, reason=reason, delta=delta or {})
+
+
+class _Reg(object):
+    def __init__(self, **skills):
+        self._skills = skills
+
+    def get(self, name):
+        return self._skills.get(name)
+
+
+class _FnSkill(object):
+    def __init__(self, fn=None, name="skill"):
+        self.fn = fn
+        self.name = name
+        self.calls = []
+
+    def execute(self, snap=None, **kwargs):
+        self.calls.append(("execute", kwargs))
+        if self.fn is None:
+            return _res(reason=self.name)
+        return self.fn(snap, **kwargs)
+
+    def escape_home(self, snap=None, **kwargs):
+        self.calls.append(("escape_home", kwargs))
+        if self.fn is None:
+            return _res(reason="回家")
+        return self.fn(snap, **kwargs)
+
+    def eat_recovery(self, stat, prefab, snap=None, **kwargs):
+        self.calls.append(("eat", stat, prefab))
+        return _res(reason="吃 %s" % prefab, delta={stat: 1, "prefab": prefab})
+
+    def rest_home(self, snap=None, **kwargs):
+        self.calls.append(("rest_home", kwargs))
+        if self.fn is None:
+            return _res(reason="休息")
+        return self.fn(snap, **kwargs)
+
+
+class _World(object):
+    def __init__(self, snap, phase="day"):
+        self.snap = snap
+        self.clock = {
+            "dial": True,
+            "phase": phase,
+            "pointer_deg": 90.0,
+            "deg_to_night": 200.0,
+            "est_secs_to_night": 266.7,
+        }
+        self.invalidated = 0
+
+    def observe(self, force=False, ttl=8.0, check_clock=True):
+        if self.snap.get("scene_kind") == "sandbox":
+            self.snap["clock"] = dict(self.clock)
+            self.snap["time_phase"] = self.clock.get("phase")
+        return self.snap
+
+    def check_clock_only(self):
+        if self.snap.get("scene_kind") != "sandbox":
+            return None
+        return dict(self.clock)
+
+    def invalidate(self):
+        self.invalidated += 1
+
+    def read_fast(self):
+        return {"scene_kind": self.snap.get("scene_kind")}
+
+
+class _Sens(object):
+    def __init__(self, world):
+        self.world = world
+        self.perception = world
+
+    def observe(self, force=False, ttl=8.0, check_clock=True):
+        return self.world.observe(force=force)
+
+    def check_clock_only(self):
+        return self.world.check_clock_only()
+
+
+class _Move(object):
+    def __init__(self, world, mode="ok"):
+        self.world = world
+        self.mode = mode
+        self.calls = []
+        self._walled = False
+
+    def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+        z = target[2] if len(target) > 2 else target[1]
+        point = [float(target[0]), float(z)]
+        self.calls.append(point)
+        if self.mode == "wall" and not self._walled:
+            self._walled = True
+            return {"ok": False, "arrived": False, "off_route": True, "dist": 12.0}
+        if self.mode == "always_wall":
+            return {"ok": False, "arrived": False, "off_route": True, "dist": 8.0}
+        self.world.snap["position"] = [point[0], 0.0, point[1]]
+        if self.mode == "wall":
+            self.world.snap["choppable_trees"] = [
+                _tree(1, point[0] + 1, point[1]),
+                _tree(2, point[0] + 2, point[1]),
+            ]
+        return {"ok": True, "arrived": True, "dist": 0.4}
+
+
+def _tree(uid, x, z, dist=3.0):
+    return {
+        "id": uid, "prefab": "evergreen", "actions": [5],
+        "dist": dist, "x": x, "z": z,
+    }
+
+
+def _unit(uid, pref, x, z, dist, actions=None):
+    if actions is None:
+        actions = [9] if pref in ("flint", "log") else [8]
+    return {
+        "id": uid, "prefab": pref, "actions": actions,
+        "dist": dist, "x": x, "z": z,
+    }
+
+
+def _sandbox(**over):
+    snap = {
+        "scene_kind": "sandbox",
+        "in_world": True,
+        "hp": 140,
+        "hunger": 160,
+        "sanity": 140,
+        "position": [0.0, 0.0, 0.0],
+        "time_phase": "day",
+        "panel": None,
+        "hostiles": [],
+        "nearby": [],
+        "choppable_trees": [],
+        "inventory": {
+            "cutgrass": 20, "twigs": 20, "flint": 20, "axe": 1, "log": 0, "torch": 1,
+        },
+        "bag_free_slots": 8,
+        "equipped": {"prefab": "axe", "dur": 40},
+        "home_level": 4,
+        "warehouse": {"log": 0},
+    }
+    snap.update(over)
+    return snap
+
+
+def _home(**over):
+    snap = _sandbox(scene_kind="home", time_phase=None, choppable_trees=[], nearby=[])
+    snap["clock"] = None
+    snap.update(over)
+    return snap
+
+
+def _cb(world, skills, move=None, walls=None, explorer=None, now=1000.0, **kwargs):
+    sens = _Sens(world)
+    hip = kwargs.pop("hip", None) or hippocampus.Hippocampus(path=False)
+    cb = muscle_memory.Cerebellum(
+        sens, reflex_shield.ReflexShield(), hip, _Reg(**skills),
+        move_skill=move, walls=walls, explorer=explorer,
+        now_fn=lambda: now, night_poll_s=0.0, rest_poll_s=0.0, sweep_settle_s=0.0,
+        **kwargs,
+    )
+    return cb, hip
+
+
+class HippocampusTests(unittest.TestCase):
+    def test_disk_roundtrip_and_memory_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "memory_v2.json")
+            hip = hippocampus.Hippocampus(path=path, load=False)
+            hip.set_goal("wood", 40, batch_logs=10)
+            self.assertEqual(hip.record_deposit(6), 6)
+            self.assertEqual(hip.record_deposit(0), 0)
+            self.assertEqual(hip.record_deposit(-3), 0)
+            self.assertEqual(hip.record_deposit(None), 0)
+            self.assertEqual(hip.goal["deposited_logs"], 6)
+            hip.record_forest([10, 0, 20], 5, now=100)
+            hip.visited_cells = [[1, 2], [3, -4]]
+            hip.blocked_cells = [[8, 8]]
+            hip.record_event("chop", "卡住", ok=False, now=100)
+            hip.save()
+            self.assertFalse(os.path.exists(path + ".tmp"))
+            with open(path, encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            self.assertEqual(loaded["goal"]["deposited_logs"], 6)
+            hip2 = hippocampus.Hippocampus(path=path, load=True)
+            self.assertEqual(hip2.goal["name"], "wood")
+            self.assertEqual(hip2.goal["deposited_logs"], 6)
+            self.assertEqual(hip2.goal["batch_logs"], 10)
+            self.assertEqual(hip2.visited_cells, [[1, 2], [3, -4]])
+            self.assertEqual(len(hip2.forests), 1)
+            self.assertAlmostEqual(hip2.forests[0]["x"], 10.0)
+            self.assertEqual(hip2.recent_events[-1]["kind"], "chop")
+        mem = hippocampus.Hippocampus(path=False)
+        self.assertIsNone(mem.path)
+        mem.set_goal("a", 3)
+        mem.record_deposit(1)
+        self.assertEqual(mem.goal["deposited_logs"], 1)
+        fresh = hippocampus.Hippocampus(load=False)
+        self.assertTrue(str(fresh.path).endswith(os.path.join("config", "memory_v2.json")))
+
+    def test_explorer_roundtrip_and_constructor_hydrate(self):
+        hip = hippocampus.Hippocampus(path=False)
+        ex = SP.MapExplorer()
+        ex.visited.add((1, 2))
+        ex.visited.add((-3, 4))
+        ex.blocked.add((9, 9))
+        ex.forests.append((12.0, 34.0))
+        hip.sync_from_explorer(ex)
+        self.assertIn([1, 2], hip.visited_cells)
+        self.assertIn([-3, 4], hip.visited_cells)
+        self.assertIn([9, 9], hip.blocked_cells)
+        self.assertTrue(any(
+            abs(row["x"] - 12.0) < 1e-6 and abs(row["z"] - 34.0) < 1e-6
+            for row in hip.forests
+        ))
+        ex2 = SP.MapExplorer()
+        hip.hydrate_explorer(ex2)
+        self.assertIn((1, 2), ex2.visited)
+        self.assertIn((-3, 4), ex2.visited)
+        self.assertIn((9, 9), ex2.blocked)
+        self.assertTrue(any(abs(pt[0] - 12.0) < 1e-6 and abs(pt[1] - 34.0) < 1e-6 for pt in ex2.forests))
+
+        wood = SP.WoodcutSkill(swing_sleep=0)
+        world = _World(_sandbox())
+        cb, _hip = _cb(world, {"woodcut": wood}, hip=hip)
+        self.assertIs(cb.explorer, wood.explorer)
+        self.assertIs(cb.walls, wood.walls)
+        self.assertIn((1, 2), cb.explorer.visited)
+        self.assertIn((9, 9), cb.explorer.blocked)
+
+    def test_forest_merge_clear_nearest_and_deposit_goal(self):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.record_forest([0, 0, 0], 4, now=1)
+        hip.record_forest([10, 0, 0], 9, now=2)
+        self.assertEqual(len(hip.forests), 1)
+        self.assertEqual(hip.forests[0]["trees"], 9)
+        self.assertAlmostEqual(hip.forests[0]["x"], 10.0)
+        self.assertEqual(hip.forests[0]["ts"], 2)
+        hip.record_forest([40, 0, 0], 3, now=3)
+        self.assertEqual(len(hip.forests), 2)
+        hip.record_forest([40, 0, 0], 0, now=4)
+        self.assertEqual(len(hip.forests), 1)
+        self.assertAlmostEqual(hip.forests[0]["x"], 10.0)
+        near = hip.nearest_forest([0, 0, 0])
+        self.assertIsNotNone(near)
+        self.assertGreaterEqual(near["trees"], 2)
+        self.assertIsNone(hippocampus.Hippocampus(path=False).nearest_forest([1, 0, 1]))
+
+        hip.set_goal("wood", 10, batch_logs=4)
+        hip.record_deposit(4)
+        hip.add_stat("trees_chopped", 3)
+        hip.set_goal("wood", 12)
+        self.assertEqual(hip.goal["deposited_logs"], 4)
+        self.assertEqual(hip.stats["trees_chopped"], 3)
+        self.assertEqual(hip.goal["target_logs"], 12)
+        self.assertEqual(hip.goal["batch_logs"], 4)
+        self.assertFalse(hip.goal_done())
+        hip.set_goal("stone", 5)
+        self.assertEqual(hip.goal["deposited_logs"], 0)
+        self.assertEqual(hip.stats["trees_chopped"], 0)
+        self.assertEqual(len(hip.forests), 1)
+        hip.record_deposit(5)
+        self.assertTrue(hip.goal_done())
+        hip.set_goal("zero", 0)
+        hip.record_deposit(9)
+        self.assertFalse(hip.goal_done())
+
+    def test_audit_events_and_brief_has_no_cell_arrays(self):
+        hip = hippocampus.Hippocampus(path=False)
+        self.assertTrue(hip.needs_waterline_audit(180, now=1000))
+        hip.mark_waterline_audit(now=1000)
+        self.assertFalse(hip.needs_waterline_audit(180, now=1179))
+        self.assertTrue(hip.needs_waterline_audit(180, now=1180))
+        hip.set_goal("wood", 40, batch_logs=8)
+        for i in range(30):
+            hip.visited_cells.append([i, i])
+        hip.blocked_cells.append([7, 8])
+        hip.record_forest([5, 0, 6], 4, now=1)
+        for i in range(12):
+            hip.record_event("e", "n%d" % i, ok=True, now=i)
+        self.assertEqual(len(hip.recent_events), 10)
+        self.assertEqual(hip.recent_events[-1]["summary"], "n11")
+        brief = hip.brief_for_cortex([0, 0, 0])
+        dumped = json.dumps(brief, ensure_ascii=False)
+        self.assertNotIn("visited_cells", brief)
+        self.assertNotIn("blocked_cells", brief)
+        self.assertNotIn("visited_cells", dumped)
+        self.assertNotIn("[29, 29]", dumped)
+        self.assertEqual(brief["visited_count"], 30)
+        self.assertEqual(brief["blocked_count"], 1)
+        self.assertEqual(brief["forest_count"], 1)
+        self.assertEqual(brief["nearest_forest"]["trees"], 4)
+        self.assertAlmostEqual(brief["nearest_forest"]["x"], 5.0)
+        self.assertEqual(len(brief["recent_events"]), 3)
+        self.assertEqual(brief["recent_events"][-1]["summary"], "n11")
+        self.assertEqual(brief["goal"]["target_logs"], 40)
+        self.assertLess(len(dumped), 2500)
+
+
+class CerebellumTests(unittest.TestCase):
+    def test_sweep_nearby_habits(self):
+        snap = _sandbox(
+            inventory={"cutgrass": 5, "twigs": 5, "flint": 5, "axe": 1, "log": 0},
+            bag_free_slots=6,
+            nearby=[
+                _unit(1, "log", 1, 0, 1.0),
+                _unit(2, "grass", 2, 0, 2.0),
+                _unit(3, "sapling", 0, 3, 3.0),
+                _unit(4, "flint", 0, -4, 4.0),
+                _unit(5, "grass", 0, 15, 15.0),
+                _unit(6, "flint", 6, 0, 6.0),
+            ],
+        )
+        world = _World(snap)
+        walls = SP.BlockedSectorMemory()
+        now = 5000.0
+        walls.record((0, 0), (8, 0), now)
+        move = _Move(world)
+        cb, hip = _cb(world, {}, move=move, walls=walls, now=now)
+        got = cb.sweep_nearby(snap, radius=8.0, max_picks=4)
+        self.assertEqual(got["picks"], 4)
+        self.assertGreaterEqual(got["swept"].get("cutgrass", 0), 1)
+        self.assertGreaterEqual(got["swept"].get("twigs", 0), 1)
+        self.assertGreaterEqual(got["swept"].get("flint", 0), 1)
+        self.assertGreaterEqual(got["swept"].get("log", 0), 1)
+        walked = {(round(p[0], 1), round(p[1], 1)) for p in move.calls}
+        self.assertNotIn((0.0, 15.0), walked)
+        self.assertNotIn((6.0, 0.0), walked)
+        self.assertEqual(hip.stats["swept"]["cutgrass"], got["swept"]["cutgrass"])
+
+        full = _sandbox(
+            inventory={"cutgrass": 39, "twigs": 40, "flint": 40, "axe": 1},
+            bag_free_slots=5,
+            nearby=[
+                _unit(11, "grass", 2, 0, 2.0),
+                _unit(12, "grass", 3, 0, 3.0),
+            ],
+        )
+        world2 = _World(full)
+        move2 = _Move(world2)
+        cb2, _hip2 = _cb(world2, {}, move=move2, now=now)
+        got2 = cb2.sweep_nearby(full, radius=8.0, max_picks=4)
+        self.assertEqual(got2["picks"], 1)
+        self.assertEqual(len(move2.calls), 1)
+        self.assertGreaterEqual(waterline.carried_count(full, "cutgrass"), 40)
+        self.assertIsNone(got2["reflex"])
+
+    def test_sweep_off_route_marks_wall(self):
+        snap = _sandbox(nearby=[_unit(1, "grass", 4, 0, 4.0)])
+        world = _World(snap)
+        walls = SP.BlockedSectorMemory()
+        move = _Move(world, mode="always_wall")
+        cb, hip = _cb(world, {}, move=move, walls=walls, now=5000.0)
+        got = cb.sweep_nearby(snap, radius=8.0, max_picks=2)
+        self.assertEqual(got["picks"], 0)
+        self.assertTrue(walls.is_blocked((0, 0), (4, 0), 5000.0))
+        self.assertTrue(hip.blocked_cells)
+
+    def _chopper(self, world, per_log=2, break_axe=False, night_after=False):
+        def chop(snap=None, **kwargs):
+            trees = world.snap.get("choppable_trees") or []
+            if trees:
+                trees.pop(0)
+            inv = world.snap.setdefault("inventory", {})
+            inv["log"] = int(inv.get("log") or 0) + per_log
+            if break_axe:
+                inv["axe"] = 0
+                world.snap["equipped"] = None
+            if night_after:
+                world.clock["phase"] = "imminent_night"
+                world.clock["deg_to_night"] = 6.0
+            return _res(reason="砍倒", delta={"log": per_log, "stumps_dug": 1})
+        return chop
+
+    def test_harvest_dusk_continues_and_batch_or_bag(self):
+        trees = [_tree(1, 3, 0), _tree(2, 4, 1)]
+        world = _World(_sandbox(
+            choppable_trees=trees,
+            inventory={"cutgrass": 0, "twigs": 0, "flint": 0, "axe": 1, "log": 0},
+            time_phase="dusk",
+        ), phase="dusk")
+        wood = _FnSkill(self._chopper(world), "woodcut")
+        night = _FnSkill(name="night_hold")
+        escape = _FnSkill(name="escape_home")
+        cb, hip = _cb(world, {
+            "woodcut": wood, "night_hold": night, "escape_home": escape,
+            "eat_recovery": _FnSkill(), "clear_panel": _FnSkill(),
+        })
+        got = cb.harvest_forest(target_logs=20, max_trees=5)
+        self.assertNotEqual(got.stop_reason, "REFLEX")
+        self.assertEqual(got.stop_reason, "NO_TARGET")
+        self.assertEqual(len(wood.calls), 2)
+        self.assertEqual(night.calls, [])
+        self.assertEqual(escape.calls, [])
+        self.assertEqual(hip.stats["trees_chopped"], 2)
+        self.assertEqual(hip.stats["stumps_dug"], 2)
+        self.assertEqual(got.delta["log"], 4)
+
+        bag_world = _World(_sandbox(bag_free_slots=2, choppable_trees=[_tree(1, 1, 1)]))
+        bag_wood = _FnSkill(self._chopper(bag_world), "woodcut")
+        cb_bag, _hip = _cb(bag_world, {"woodcut": bag_wood})
+        bag = cb_bag.harvest_forest(target_logs=20)
+        self.assertEqual(bag.stop_reason, "BAG_FULL")
+        self.assertEqual(bag_wood.calls, [])
+
+        batch_world = _World(_sandbox(
+            inventory={"axe": 1, "log": 5, "twigs": 10, "flint": 10, "cutgrass": 10},
+        ))
+        batch_wood = _FnSkill(self._chopper(batch_world), "woodcut")
+        cb_batch, _hip = _cb(batch_world, {"woodcut": batch_wood})
+        batch = cb_batch.harvest_forest(target_logs=5)
+        self.assertEqual(batch.stop_reason, "BATCH_REACHED")
+        self.assertEqual(batch_wood.calls, [])
+
+        mid = _World(_sandbox(
+            choppable_trees=[_tree(1, 1, 0), _tree(2, 2, 0), _tree(3, 3, 0)],
+            inventory={"axe": 1, "log": 0, "twigs": 10, "flint": 10, "cutgrass": 10},
+        ))
+        mid_wood = _FnSkill(self._chopper(mid, per_log=2), "woodcut")
+        cb_mid, _hip = _cb(mid, {"woodcut": mid_wood})
+        mid_got = cb_mid.harvest_forest(target_logs=4, max_trees=6)
+        self.assertEqual(mid_got.stop_reason, "BATCH_REACHED")
+        self.assertEqual(len(mid_wood.calls), 2)
+
+    def test_harvest_recrafts_axe_and_reflex_on_imminent_night(self):
+        world = _World(_sandbox(
+            choppable_trees=[_tree(1, 2, 0), _tree(2, 3, 0), _tree(3, 4, 0)],
+            inventory={"axe": 1, "twigs": 4, "flint": 4, "cutgrass": 12, "log": 0, "torch": 1},
+            equipped={"prefab": "axe", "dur": 8},
+        ))
+        craft = _FnSkill(name="craft_axe")
+
+        def craft_fn(snap=None, **kwargs):
+            inv = world.snap["inventory"]
+            inv["axe"] = int(inv.get("axe") or 0) + 1
+            inv["twigs"] = int(inv.get("twigs") or 0) - 1
+            inv["flint"] = int(inv.get("flint") or 0) - 1
+            world.snap["equipped"] = {"prefab": "axe", "dur": 20}
+            return _res(reason="造斧", delta={"axe": 1})
+
+        craft.fn = craft_fn
+        wood = _FnSkill(self._chopper(world, break_axe=True), "woodcut")
+        cb, hip = _cb(world, {"woodcut": wood, "craft_axe": craft})
+        got = cb.harvest_forest(target_logs=30, max_trees=6)
+        self.assertGreaterEqual(len(wood.calls), 2)
+        self.assertGreaterEqual(len(craft.calls), 1)
+        self.assertGreaterEqual(hip.stats["trees_chopped"], 2)
+        self.assertGreaterEqual(hip.stats["crafted"].get("axe", 0), 1)
+        self.assertNotEqual(got.stop_reason, "REFLEX")
+
+        night_world = _World(_sandbox(
+            choppable_trees=[_tree(1, 2, 0), _tree(2, 3, 1)],
+            inventory={"axe": 1, "twigs": 4, "flint": 4, "cutgrass": 4, "log": 0, "torch": 1},
+        ))
+        night = _FnSkill(name="night_hold")
+        escape = _FnSkill(name="escape_home")
+        night_wood = _FnSkill(self._chopper(night_world, night_after=True), "woodcut")
+        cb_night, hip_night = _cb(
+            night_world,
+            {"woodcut": night_wood, "night_hold": night, "escape_home": escape},
+            max_night_polls=3,
+        )
+        reflex = cb_night.harvest_forest(target_logs=20, max_trees=5)
+        self.assertEqual(reflex.stop_reason, "REFLEX")
+        self.assertEqual(reflex.reflex.action, "night_hold")
+        self.assertEqual(len(night_wood.calls), 1)
+        self.assertEqual(len(night.calls), 1)
+        self.assertEqual(escape.calls, [])
+        self.assertGreaterEqual(hip_night.stats["reflex_interrupts"], 1)
+
+    def test_harvest_preps_torch_then_keeps_chopping(self):
+        world = _World(_sandbox(
+            choppable_trees=[_tree(1, 2, 0), _tree(2, 3, 0)],
+            inventory={"axe": 1, "torch": 0, "cutgrass": 6, "twigs": 6, "flint": 4, "log": 0},
+            equipped={"prefab": "axe", "dur": 40},
+        ), phase="dusk")
+        world.clock["phase"] = "dusk"
+        world.clock["deg_to_night"] = 25.0
+
+        def craft_torch(snap=None, **kwargs):
+            inv = world.snap.setdefault("inventory", {})
+            inv["torch"] = int(inv.get("torch") or 0) + 1
+            return _res(reason="造火把", delta={"torch": 1})
+
+        craft = _FnSkill(craft_torch, "craft_torch")
+        wood = _FnSkill(self._chopper(world), "woodcut")
+        night = _FnSkill(name="night_hold")
+        cb, hip = _cb(world, {
+            "woodcut": wood, "craft_torch": craft, "night_hold": night,
+        })
+        got = cb.harvest_forest(target_logs=20, max_trees=5)
+        self.assertNotEqual(got.stop_reason, "REFLEX", got)
+        self.assertEqual(len(wood.calls), 2)
+        self.assertEqual(len(craft.calls), 1)
+        self.assertEqual(night.calls, [])
+        self.assertGreaterEqual(hip.stats.get("reflex_interrupts", 0), 1)
+        self.assertEqual(hip.stats.get("cortex_calls", 0), 0)
+        self.assertGreaterEqual(waterline.carried_count(world.snap, "torch"), 1)
+
+    def test_explore_cliff_forest_and_replenish(self):
+        cliff = _World(_sandbox(
+            inventory={"cutgrass": 20, "twigs": 20, "flint": 20, "axe": 1, "log": 0},
+            choppable_trees=[],
+        ))
+        move = _Move(cliff, mode="wall")
+        walls = SP.BlockedSectorMemory()
+        cb, hip = _cb(cliff, {}, move=move, walls=walls, now=1000.0)
+        got = cb.explore_and_replenish(mode="forest", max_steps=4)
+        self.assertEqual(got.stop_reason, "DONE")
+        self.assertGreaterEqual(len(move.calls), 2)
+        self.assertTrue(cb.explorer.blocked)
+        self.assertTrue(walls.is_blocked((0, 0), move.calls[0], 1000.0))
+        self.assertTrue(hip.blocked_cells)
+        self.assertGreaterEqual(hip.brief_for_cortex(cliff.snap["position"])["forest_count"], 1)
+        self.assertGreaterEqual(hip.nearest_forest(cliff.snap["position"])["trees"], 2)
+
+        found = _World(_sandbox(choppable_trees=[_tree(1, 2, 1), _tree(2, 3, 1)]))
+        move_found = _Move(found)
+        cb_found, hip_found = _cb(found, {}, move=move_found, now=1000.0)
+        got_found = cb_found.explore_and_replenish(mode="forest", max_steps=4)
+        self.assertEqual(got_found.stop_reason, "DONE")
+        self.assertEqual(move_found.calls, [])
+        self.assertGreaterEqual(len(hip_found.forests), 1)
+
+        replen = _World(_sandbox(
+            inventory={"cutgrass": 9, "twigs": 20, "flint": 18, "axe": 1, "log": 0},
+            nearby=[
+                _unit(1, "grass", 2, 0, 2.0),
+                _unit(2, "flint", 0, 3, 3.0),
+                _unit(3, "flint", 0, -3, 3.2),
+                _unit(4, "flint", 0, 30, 30.0),
+            ],
+            choppable_trees=[],
+        ))
+        move_r = _Move(replen)
+        cb_r, hip_r = _cb(replen, {}, move=move_r, now=1000.0)
+        got_r = cb_r.explore_and_replenish(mode="replenish", focus=["flint"], max_steps=4)
+        self.assertEqual(got_r.stop_reason, "DONE")
+        self.assertGreaterEqual(waterline.carried_count(replen.snap, "flint"), 20)
+        self.assertGreaterEqual(hip_r.stats["swept"].get("cutgrass", 0), 1)
+        self.assertLess(waterline.carried_count(replen.snap, "flint"), 21)
+        self.assertTrue(move_r.calls)
+
+    def test_replenish_picks_visible_19_forest_stays_at_8(self):
+        visible = _unit(1, "flint", 19, 0, 19.0)
+        visible["cls"] = "UnitCreature"
+        world = _World(_sandbox(
+            inventory={"cutgrass": 20, "twigs": 20, "flint": 19, "axe": 1, "log": 0},
+            nearby=[visible],
+            choppable_trees=[],
+        ))
+        move = _Move(world)
+        cb, _hip = _cb(world, {}, move=move, now=1000.0)
+        got = cb.explore_and_replenish(mode="replenish", focus=["flint"], max_steps=4)
+        self.assertEqual(got.stop_reason, "DONE")
+        self.assertGreaterEqual(waterline.carried_count(world.snap, "flint"), 20)
+        self.assertEqual(
+            [(round(p[0], 1), round(p[1], 1)) for p in move.calls],
+            [(19.0, 0.0)],
+        )
+
+        forest = _World(_sandbox(
+            inventory={"cutgrass": 5, "twigs": 20, "flint": 5, "axe": 1, "log": 0},
+            nearby=[
+                _unit(1, "grass", 0, 6, 6.0),
+                _unit(2, "flint", 19, 0, 19.0),
+            ],
+            choppable_trees=[],
+        ))
+        move_f = _Move(forest)
+        cb_f, _hip_f = _cb(forest, {}, move=move_f, now=1000.0)
+        got_f = cb_f.explore_and_replenish(mode="forest", max_steps=1, sweep_radius=8.0)
+        self.assertNotEqual(got_f.stop_reason, "DONE")
+        self.assertEqual(waterline.carried_count(forest.snap, "flint"), 5)
+        self.assertGreaterEqual(waterline.carried_count(forest.snap, "cutgrass"), 6)
+        walked_f = [(round(p[0], 1), round(p[1], 1)) for p in move_f.calls]
+        self.assertNotIn((19.0, 0.0), walked_f)
+
+    def test_replenish_met_at_flint_target_not_twenty(self):
+        short = {"inventory": {"flint": 5, "cutgrass": 16, "twigs": 16}}
+        met = {"inventory": {"flint": 6, "cutgrass": 16, "twigs": 16}}
+        cb, _hip = _cb(_World(_sandbox()), {})
+        self.assertFalse(cb._replenish_met(short, ["flint"]))
+        self.assertTrue(cb._replenish_met(met, ["flint"]))
+        self.assertFalse(cb._replenish_met({"inventory": {"cutgrass": 15}}, None))
+        self.assertTrue(cb._replenish_met(
+            {"inventory": {"cutgrass": 16, "twigs": 16, "flint": 6}}, None,
+        ))
+        world = _World(_sandbox(
+            inventory={"cutgrass": 20, "twigs": 20, "flint": 6, "axe": 1, "log": 0},
+            nearby=[],
+            choppable_trees=[],
+        ))
+        cb_done, _hip_done = _cb(world, {}, now=1000.0)
+        got = cb_done.explore_and_replenish(mode="replenish", focus=["flint"], max_steps=4)
+        self.assertEqual(got.stop_reason, "DONE")
+        self.assertEqual(waterline.carried_count(world.snap, "flint"), 6)
+
+    def test_home_pitstop_deposit_junk_rest_and_wrong_scene(self):
+        home = _World(_home(
+            inventory={
+                "log": 7, "cutgrass": 12, "twigs": 11, "flint": 9,
+                "axe": 1, "pinecone": 4,
+            },
+            bag_free_slots=3,
+            warehouse={"log": 20},
+            hp=50, hunger=50, sanity=50, home_level=4,
+        ))
+
+        def deposit(snap=None, **kwargs):
+            targets = kwargs.get("targets") or kwargs.get("prefabs") or ["log"]
+            for pref in targets:
+                self.assertNotIn(pref, waterline.RESERVE_PROTECTED)
+            n = int(snap["inventory"].get("log") or 0)
+            before = int(snap["warehouse"].get("log") or 0)
+            snap["inventory"]["log"] = 0
+            snap["warehouse"]["log"] = before + n
+            return _res(reason="入库", delta={"deposited": n})
+
+        def clear(snap=None, **kwargs):
+            targets = kwargs.get("targets") or kwargs.get("prefabs") or []
+            for pref in targets:
+                self.assertNotIn(pref, waterline.RESERVE_PROTECTED)
+            for junk in ("pinecone", "seeds", "spoiled_food"):
+                snap["inventory"].pop(junk, None)
+            snap["bag_free_slots"] = 8
+            return _res(reason="清杂物")
+
+        def rest(snap=None, **kwargs):
+            snap["hp"] = min(150, int(snap["hp"]) + 40)
+            snap["hunger"] = min(150, int(snap["hunger"]) + 40)
+            snap["sanity"] = min(200, int(snap["sanity"]) + 40)
+            return _res(reason="休息")
+
+        house = _FnSkill(deposit, "warehouse_deposit")
+        bag = _FnSkill(clear, "free_bag_slots")
+        sleeper = _FnSkill(rest, "rest_home")
+        cb, hip = _cb(home, {
+            "warehouse_deposit": house,
+            "free_bag_slots": bag,
+            "rest_home": sleeper,
+        }, now=2000.0)
+        got = cb.home_pitstop()
+        self.assertEqual(got.stop_reason, "DONE")
+        self.assertTrue(got.ok)
+        self.assertEqual(hip.goal.get("deposited_logs", hip.goal["deposited_logs"]), 7)
+        self.assertEqual(hip.goal["deposited_logs"], 7)
+        self.assertEqual(home.snap["inventory"]["cutgrass"], 12)
+        self.assertEqual(home.snap["inventory"]["twigs"], 11)
+        self.assertEqual(home.snap["inventory"]["flint"], 9)
+        self.assertEqual(home.snap["inventory"]["axe"], 1)
+        self.assertNotIn("pinecone", home.snap["inventory"])
+        self.assertGreaterEqual(home.snap["hp"], 130)
+        self.assertGreaterEqual(home.snap["hunger"], 130)
+        self.assertGreaterEqual(home.snap["sanity"], 120)
+        self.assertGreaterEqual(len(sleeper.calls), 2)
+        self.assertLess(len(sleeper.calls), 25)
+        self.assertFalse(hip.needs_waterline_audit(180, now=2000.0))
+
+        fake_home = _World(_home(
+            inventory={"log": 5, "cutgrass": 10, "twigs": 10, "flint": 10, "axe": 1},
+            bag_free_slots=8,
+            hp=150, hunger=150, sanity=150,
+            warehouse={"log": 3},
+        ))
+        fake = _FnSkill(
+            lambda snap=None, **k: _res(ok=False, code="NO_TARGET", reason="假入库", delta={"deposited": 0}),
+            "warehouse_deposit",
+        )
+        cb_fake, hip_fake = _cb(fake_home, {"warehouse_deposit": fake}, now=2000.0)
+        hip_fake.set_goal("wood", 20)
+        fake_got = cb_fake.home_pitstop(clear_junk=False, rest=False)
+        self.assertEqual(fake_got.stop_reason, "DONE")
+        self.assertEqual(hip_fake.goal["deposited_logs"], 0)
+        self.assertEqual(len(fake.calls), 1)
+
+        sand = _World(_sandbox())
+        house2 = _FnSkill(name="warehouse_deposit")
+        cb_bad, hip_bad = _cb(sand, {"warehouse_deposit": house2})
+        wrong = cb_bad.home_pitstop()
+        self.assertEqual(wrong.stop_reason, "WRONG_SCENE")
+        self.assertEqual(house2.calls, [])
+        self.assertTrue(hip_bad.needs_waterline_audit(180, now=1000.0))
+
+    def test_run_macro_dispatch_and_unknown(self):
+        home = _World(_home(hp=150, hunger=150, sanity=150, bag_free_slots=8, inventory={"log": 0}))
+        cb, hip = _cb(home, {})
+        got = cb.run_macro("home_pitstop", {
+            "deposit_logs": False, "clear_junk": False, "rest": False,
+        })
+        self.assertTrue(got.ok)
+        self.assertEqual(got.stop_reason, "DONE")
+        bad = cb.run_macro("sudo_rm")
+        self.assertFalse(bad.ok)
+        self.assertEqual(bad.stop_reason, "BLOCKED")
+        self.assertIn("未知宏", bad.summary)
+        self.assertIn("sudo_rm", bad.summary)
+        mismatch = cb.run_macro("goto_landmark", {"nope": 1})
+        self.assertEqual(mismatch.stop_reason, "BLOCKED")
+        # cortex_calls 只在真正问大脑时累加，宏分派本身不加。
+        self.assertEqual(hip.stats["cortex_calls"], 0)
+
+    def test_reflex_no_torch_falls_back_home(self):
+        world = _World(_sandbox(
+            inventory={"torch": 1, "axe": 1, "twigs": 0, "flint": 0, "cutgrass": 0, "log": 0},
+            choppable_trees=[_tree(1, 1, 1)],
+        ), phase="imminent_night")
+        night = _FnSkill(
+            lambda snap=None, **k: _res(ok=False, code="NO_TORCH_MATERIAL", reason="没火把"),
+            "night_hold",
+        )
+        escape = _FnSkill(name="escape_home")
+        wood = _FnSkill(name="woodcut")
+        cb, hip = _cb(world, {
+            "night_hold": night, "escape_home": escape, "woodcut": wood,
+        }, max_night_polls=2)
+        got = cb.harvest_forest()
+        self.assertEqual(got.stop_reason, "REFLEX")
+        self.assertEqual(got.reflex.action, "night_hold")
+        self.assertEqual(len(night.calls), 1)
+        self.assertEqual(len(escape.calls), 1)
+        self.assertEqual(wood.calls, [])
+        self.assertGreaterEqual(hip.stats["escapes"], 1)
+
+    def test_walk_pos_fn_reads_live_fast_position(self):
+        class _Live(object):
+            def __init__(self):
+                self.fast_calls = 0
+                self.track = [[0.0, 0.0, 0.0], [4.0, 0.0, 1.0], [8.0, 0.0, 2.0]]
+
+            def read_fast(self):
+                idx = min(self.fast_calls, len(self.track) - 1)
+                pos = self.track[idx]
+                self.fast_calls += 1
+                return {"scene_kind": "sandbox", "position": list(pos), "hp": 140}
+
+            def observe(self, force=False, **kwargs):
+                return {"scene_kind": "sandbox", "position": [0.0, 0.0, 0.0]}
+
+            def check_clock_only(self):
+                return {"dial": True, "phase": "day"}
+
+        class _Probe(object):
+            def __init__(self):
+                self.seen = []
+
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                for _ in range(3):
+                    self.seen.append(list(pos_fn()))
+                return {"ok": True, "arrived": True, "dist": 0.2}
+
+        sens = _Live()
+        move = _Probe()
+        frozen = {"scene_kind": "sandbox", "position": [0.0, 0.0, 0.0], "hp": 140}
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hippocampus.Hippocampus(path=False),
+            _Reg(), move_skill=move, now_fn=lambda: 1000.0,
+        )
+        cb._walk(frozen, [20.0, 0.0, 0.0], arrive=1.2, max_steps=3)
+        self.assertGreaterEqual(sens.fast_calls, 3)
+        self.assertEqual(move.seen[0][0], 0.0)
+        self.assertEqual(move.seen[1][0], 4.0)
+        self.assertEqual(move.seen[2][0], 8.0)
+        self.assertEqual(frozen["position"], [0.0, 0.0, 0.0])
+
+    def test_night_hold_relights_then_escapes_when_torch_dies(self):
+        snap = {
+            "scene_kind": "sandbox", "hp": 140, "hunger": 150, "sanity": 140,
+            "position": [0.0, 0.0, 0.0], "equipped": None,
+            "inventory": {"torch": 0, "cutgrass": 0, "twigs": 0},
+            "time_phase": "night",
+        }
+
+        class _Clock(object):
+            def __init__(self, fast):
+                self.fast = fast
+                self.observes = 0
+
+            def read_fast(self):
+                return dict(self.fast)
+
+            def observe(self, force=False, **kwargs):
+                self.observes += 1
+                return snap
+
+            def check_clock_only(self):
+                return {"dial": True, "phase": "night", "deg_to_night": 0.0}
+
+        night = _FnSkill(name="night_hold")
+
+        def night_fn(obs=None, **kwargs):
+            if len(night.calls) <= 1:
+                return _res(reason="举火把")
+            return _res(ok=False, code="NO_TORCH_MATERIAL", reason="没料续不上")
+
+        night.fn = night_fn
+        escape = _FnSkill(name="escape_home")
+        sens = _Clock({"scene_kind": "sandbox", "hp": 140, "equipped": None})
+        cb, hip = _cb(sens, {"night_hold": night, "escape_home": escape}, max_night_polls=5)
+        # _cb 会再包一层 _Sens，这里要直接用带 read_fast 的感官。
+        cb.sensory = sens
+        cb._night_hold(snap)
+        self.assertEqual(len(night.calls), 2)
+        self.assertGreaterEqual(sens.observes, 1)
+        self.assertEqual(len(escape.calls), 1)
+        self.assertGreaterEqual(hip.stats["escapes"], 1)
+
+        low = _FnSkill(name="night_hold")
+        low_escape = _FnSkill(name="escape_home")
+        low_sens = _Clock({
+            "scene_kind": "sandbox", "hp": 60,
+            "equipped": {"prefab": "torch", "dur": 80},
+        })
+        cb_low, hip_low = _cb(
+            low_sens, {"night_hold": low, "escape_home": low_escape}, max_night_polls=4,
+        )
+        cb_low.sensory = low_sens
+        cb_low._night_hold(dict(snap, hp=140, equipped={"prefab": "torch", "dur": 80}))
+        self.assertEqual(len(low.calls), 1)
+        self.assertEqual(len(low_escape.calls), 1)
+        self.assertGreaterEqual(hip_low.stats["escapes"], 1)
+
+    def test_night_hold_daybreak_swaps_torch_for_axe(self):
+        class _Equip(object):
+            def __init__(self, boom=False):
+                self.calls = []
+                self.boom = boom
+
+            def execute(self, prefab, snap=None, **kwargs):
+                self.calls.append(prefab)
+                if self.boom:
+                    raise RuntimeError("equip failed")
+                if isinstance(snap, dict):
+                    snap["equipped"] = {"prefab": prefab, "dur": 40}
+                return _res(reason="换上 %s" % prefab)
+
+        class _Dawn(object):
+            def __init__(self, phases, fast):
+                self.phases = list(phases)
+                self.fast = fast
+                self.i = 0
+
+            def read_fast(self):
+                return dict(self.fast)
+
+            def observe(self, force=False, **kwargs):
+                return {}
+
+            def check_clock_only(self):
+                phase = self.phases[min(self.i, len(self.phases) - 1)]
+                self.i += 1
+                return {"dial": True, "phase": phase, "deg_to_night": 200.0}
+
+        snap = {
+            "scene_kind": "sandbox", "hp": 140, "hunger": 150, "sanity": 140,
+            "position": [0.0, 0.0, 0.0],
+            "equipped": {"prefab": "torch", "dur": 60},
+            "inventory": {"torch": 1, "axe": 1, "goldenaxe": 0, "cutgrass": 4, "twigs": 4},
+            "time_phase": "night",
+        }
+        equip = _Equip()
+        sens = _Dawn(["night", "day"], {
+            "scene_kind": "sandbox", "hp": 140,
+            "equipped": {"prefab": "torch", "dur": 60},
+            "inventory": {"axe": 1, "torch": 1},
+        })
+        cb, _hip = _cb(sens, {"night_hold": _FnSkill(name="night_hold"), "equip": equip}, max_night_polls=4)
+        cb.sensory = sens
+        cb._night_hold(snap)
+        self.assertEqual(equip.calls, ["axe"])
+        self.assertEqual(snap["equipped"]["prefab"], "axe")
+
+        gold = _Equip()
+        gold_snap = dict(snap, inventory={"torch": 1, "axe": 1, "goldenaxe": 1}, equipped={"prefab": "torch", "dur": 40})
+        gold_sens = _Dawn(["day"], {
+            "equipped": {"prefab": "torch", "dur": 40},
+            "inventory": {"goldenaxe": 1, "axe": 1},
+        })
+        cb_gold, _hip_g = _cb(
+            gold_sens, {"night_hold": _FnSkill(name="night_hold"), "equip": gold}, max_night_polls=2,
+        )
+        cb_gold.sensory = gold_sens
+        cb_gold._night_hold(gold_snap)
+        self.assertEqual(gold.calls, ["goldenaxe"])
+
+        bare = _Equip()
+        bare_snap = dict(snap, inventory={"torch": 1, "axe": 0, "goldenaxe": 0}, equipped={"prefab": "torch", "dur": 40})
+        bare_sens = _Dawn(["day"], {"equipped": "torch", "inventory": {"torch": 1}})
+        cb_bare, _hip_b = _cb(
+            bare_sens, {"night_hold": _FnSkill(name="night_hold"), "equip": bare}, max_night_polls=2,
+        )
+        cb_bare.sensory = bare_sens
+        cb_bare._night_hold(bare_snap)
+        self.assertEqual(bare.calls, [])
+
+        boom = _Equip(boom=True)
+        boom_sens = _Dawn(["day"], {"equipped": {"prefab": "torch", "dur": 20}, "hp": 140})
+        cb_boom, _hip_boom = _cb(
+            boom_sens, {"night_hold": _FnSkill(name="night_hold"), "equip": boom}, max_night_polls=2,
+        )
+        cb_boom.sensory = boom_sens
+        cb_boom._night_hold(dict(snap))
+        self.assertEqual(boom.calls, ["axe"])
+
+    def test_sweep_live_bag_no_gain_blacklists_without_fake_plus(self):
+        snap = _sandbox(
+            inventory={"cutgrass": 5, "twigs": 20, "flint": 20, "axe": 1, "log": 0},
+            bag_free_slots=6,
+            nearby=[_unit(21, "grass", 2, 0, 2.0)],
+        )
+        world = _World(snap)
+        taps = []
+
+        def tap(x, y):
+            taps.append((x, y))
+
+        move = _Move(world)
+        cb, hip = _cb(world, {}, move=move, tap_fn=tap, now=5000.0)
+        got = cb.sweep_nearby(snap, radius=8.0, max_picks=2)
+        self.assertTrue(taps)
+        self.assertEqual(got["picks"], 0)
+        self.assertEqual(got["swept"], {})
+        self.assertEqual(waterline.carried_count(snap, "cutgrass"), 5)
+        self.assertEqual(hip.stats["swept"]["cutgrass"], 0)
+        self.assertTrue(cb._blacklisted(snap["nearby"][0], 5000.0))
+
+    def test_eat_recovery_failure_falls_back_to_escape_home(self):
+        class _FailEat(object):
+            def __init__(self):
+                self.calls = []
+
+            def eat_recovery(self, stat, prefab, snap=None, **kwargs):
+                self.calls.append((stat, prefab))
+                return _res(ok=False, code="EAT_MISS", reason="点不动")
+
+        eat = _FailEat()
+        escape = _FnSkill(name="escape_home")
+        world = _World(_sandbox(hunger=20, inventory={"twigs": 16}))
+        cb, hip = _cb(world, {"eat_recovery": eat, "escape_home": escape})
+        act = reflex_shield.ReflexAction(
+            "R0", "eat_recovery",
+            {"stat": "hunger", "prefab": "twigs"},
+            "饥饿过低试图吃树枝",
+        )
+        cb._run_reflex(act, world.snap)
+        self.assertEqual(eat.calls, [("hunger", "twigs")])
+        self.assertTrue(escape.calls)
+        self.assertEqual(escape.calls[0][0], "escape_home")
+        self.assertGreaterEqual(hip.stats.get("escapes", 0), 1)
+
+
+def _llm_envelope(thought, status, plan):
+    content = json.dumps({
+        "thought": thought, "status": status, "plan": plan,
+    }, ensure_ascii=False)
+    return json.dumps({"choices": [{"message": {"content": content}}]}, ensure_ascii=False)
+
+
+def _cortex_obs():
+    return {
+        "scene_kind": "sandbox",
+        "in_world": True,
+        "hp": 140,
+        "hunger": 150,
+        "sanity": 140,
+        "position": [3.0, 0.0, 4.0],
+        "time_phase": "day",
+        "clock": {
+            "phase": "day", "pointer_deg": 90.0,
+            "deg_to_night": 160.0, "est_secs_to_night": 213.3,
+        },
+        "inventory": {
+            "axe": 1, "torch": 1, "shovel": 1,
+            "cutgrass": 20, "twigs": 20, "flint": 20, "log": 3,
+        },
+        "bag_free_slots": 8,
+        "home_level": 4,
+        "warehouse": {"log": 0},
+        "nearby": [{"prefab": "SECRET_NEARBY_MARKER", "id": i, "dist": 1.0} for i in range(40)],
+        "image": "data:image/png;base64,AAAA_SCREENSHOT_BLOB",
+        "choppable_trees": [_tree(1, 2, 2)],
+        "panel": None,
+        "hostiles": [],
+    }
+
+
+def _empty_home():
+    return _home(
+        inventory={
+            "cutgrass": 0, "twigs": 0, "flint": 0,
+            "axe": 0, "torch": 0, "shovel": 0, "log": 0,
+        },
+        equipped=None,
+        bag_free_slots=10,
+        hp=150, hunger=160, sanity=150,
+        warehouse={"log": 32},
+        home_level=4,
+    )
+
+
+class CortexTests(unittest.TestCase):
+    def test_prompt_splits_new_deposits_from_warehouse_stock(self):
+        text = cortex.SYSTEM_PROMPT
+        self.assertIn("goal.deposited_logs", text)
+        self.assertIn("goal.target_logs", text)
+        self.assertIn("warehouse_log", text)
+        self.assertIn("历史存量", text)
+        self.assertIn("不能把 warehouse_log 当成本轮已完成进度", text)
+
+
+    def _hip(self):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        hip.visited_cells = [[99, 88], [99, 88], [7, 7]]
+        return hip
+
+    def test_parse_json_fence_filter_and_cap(self):
+        calls = []
+        bodies = []
+
+        def post_ok(url, body, headers, timeout):
+            bodies.append(body)
+            calls.append(headers)
+            if len(bodies) == 1:
+                return 200, _llm_envelope("纯 JSON", "continue", [
+                    {"tool": "travel", "args": {"dest": "home"}},
+                ])
+            plan = [
+                {"tool": "sudo_rm", "args": {}},
+                {"tool": "travel", "args": {"dest": "sandbox"}},
+                {"tool": "harvest_forest", "args": {"target_logs": 8}},
+                {"tool": "craft_gear", "args": {"items": "axe"}},
+                {"tool": "home_pitstop", "args": {}},
+            ]
+            content = json.dumps({
+                "thought": "过滤后再截断", "status": "continue", "plan": plan,
+            }, ensure_ascii=False)
+            fenced = "```json\n%s\n```" % content
+            return 200, json.dumps({"choices": [{"message": {"content": fenced}}]})
+
+        hip = self._hip()
+        brain = cortex.Cortex(api_key="test-key-not-real", post_fn=post_ok, offline=False)
+        sens = sensory.Sensory(None)
+        first = brain.think(_cortex_obs(), hip, sensory=sens)
+        self.assertEqual(first["source"], "opencode_go")
+        self.assertEqual(first["thought"], "纯 JSON")
+        self.assertEqual(first["plan"], [
+            {"tool": "travel", "args": {"dest": "home"}},
+        ])
+        second = brain.think(_cortex_obs(), hip, sensory=sens)
+        self.assertEqual(second["source"], "opencode_go")
+        self.assertEqual([step["tool"] for step in second["plan"]], [
+            "travel", "harvest_forest", "craft_gear",
+        ])
+        self.assertEqual(second["plan"][2]["args"]["items"], ["axe"])
+        self.assertEqual(hip.stats["cortex_calls"], 2)
+        blob = json.dumps(bodies, ensure_ascii=False)
+        self.assertNotIn("SECRET_NEARBY_MARKER", blob)
+        self.assertNotIn("AAAA_SCREENSHOT_BLOB", blob)
+        self.assertNotIn("visited_cells", blob)
+        self.assertNotIn("[99, 88]", blob)
+        self.assertNotIn("data:image", blob)
+        self.assertEqual(bodies[0]["temperature"], 0.1)
+        self.assertGreaterEqual(bodies[0]["max_tokens"], 1024)
+        self.assertGreaterEqual(bodies[1]["max_tokens"], 1024)
+        self.assertEqual(bodies[0]["model"], cortex.DEFAULT_MODEL)
+        self.assertIn("reasoning_effort", bodies[0])
+        user = json.loads(bodies[0]["messages"][1]["content"])
+        self.assertEqual(set(user), {"obs", "memory", "last", "audit_due"})
+        self.assertNotIn("nearby", user["obs"])
+        self.assertEqual(calls[0]["User-Agent"], "curl/8.7.1")
+        self.assertEqual(calls[0]["Authorization"], "Bearer test-key-not-real")
+        self.assertTrue(calls[0].get("x-opencode-session"))
+        self.assertEqual(calls[0]["x-opencode-session"], calls[1]["x-opencode-session"])
+        self.assertEqual(calls[0]["x-opencode-session"], brain.session_id)
+        prompt = bodies[0]["messages"][0]["content"]
+        self.assertIn("travel({\"dest\":\"sandbox\"})", prompt)
+        self.assertIn("仅 scene=\"sandbox\"", prompt)
+
+    def test_reasoning_effort_400_retries_without_field(self):
+        seen = []
+
+        def post(url, body, headers, timeout):
+            seen.append(dict(body))
+            if "reasoning_effort" in body:
+                return 400, '{"error":{"message":"unknown field reasoning_effort"}}'
+            return 200, _llm_envelope("重试成功", "continue", [
+                {"tool": "harvest_forest", "args": {"max_trees": 8}},
+            ])
+
+        hip = self._hip()
+        brain = cortex.Cortex(
+            api_key="test-key-not-real", post_fn=post,
+            reasoning_effort="low", offline=False,
+        )
+        got = brain.think(_cortex_obs(), hip, sensory=sensory.Sensory(None))
+        self.assertEqual(got["source"], "opencode_go")
+        self.assertEqual(got["plan"][0]["tool"], "harvest_forest")
+        self.assertEqual(len(seen), 2)
+        self.assertIn("reasoning_effort", seen[0])
+        self.assertNotIn("reasoning_effort", seen[1])
+        self.assertEqual(hip.stats["cortex_calls"], 1)
+
+    def test_session_id_explicit_env_or_generated(self):
+        pinned = cortex.Cortex(api_key="", session_id="sess-fixed", offline=True)
+        self.assertEqual(pinned.session_id, "sess-fixed")
+        again = cortex.Cortex(api_key="", session_id="sess-fixed", offline=True)
+        self.assertEqual(again.session_id, pinned.session_id)
+
+        old = os.environ.get("OPENCODE_GO_SESSION")
+        os.environ["OPENCODE_GO_SESSION"] = "from-env"
+        try:
+            from_env = cortex.Cortex(api_key="", offline=True)
+            self.assertEqual(from_env.session_id, "from-env")
+            os.environ.pop("OPENCODE_GO_SESSION", None)
+            generated = cortex.Cortex(api_key="", offline=True)
+            self.assertTrue(generated.session_id.startswith("ds-v2-"))
+            self.assertGreaterEqual(len(generated.session_id), 16)
+            self.assertEqual(generated.session_id, generated.session_id)
+        finally:
+            if old is None:
+                os.environ.pop("OPENCODE_GO_SESSION", None)
+            else:
+                os.environ["OPENCODE_GO_SESSION"] = old
+
+    def test_errors_fall_back_without_raising(self):
+        hip = self._hip()
+
+        def boom(url, body, headers, timeout):
+            raise OSError("offline network")
+
+        brain = cortex.Cortex(api_key="test-key-not-real", post_fn=boom, offline=False)
+        got = brain.think(_empty_home(), hip)
+        self.assertEqual(got["source"], "fallback")
+        self.assertEqual(got["plan"][0]["tool"], "travel")
+        self.assertEqual(hip.stats["cortex_calls"], 1)
+
+        def bad_json(url, body, headers, timeout):
+            return 200, "this is not json {{{"
+
+        hip2 = self._hip()
+        brain2 = cortex.Cortex(api_key="test-key-not-real", post_fn=bad_json, offline=False)
+        got2 = brain2.think(_empty_home(), hip2)
+        self.assertEqual(got2["source"], "fallback")
+        self.assertEqual(hip2.stats["cortex_calls"], 1)
+
+        hip3 = self._hip()
+        calls = []
+        brain3 = cortex.Cortex(api_key="", post_fn=lambda *a, **k: calls.append(1), offline=False)
+        # 没 key 也没把 post_fn 当通道？注入了 post_fn 仍算可调用。这里测的是显式空 key 且不注入。
+        brain3 = cortex.Cortex(api_key="", offline=False)
+        got3 = brain3.think(_empty_home(), hip3)
+        self.assertEqual(got3["source"], "fallback")
+        self.assertEqual(hip3.stats["cortex_calls"], 0)
+        self.assertEqual(calls, [])
+
+        hip4 = self._hip()
+        hip4.record_deposit(40)
+        self.assertTrue(hip4.goal_done())
+        used = []
+        brain4 = cortex.Cortex(
+            api_key="test-key-not-real",
+            post_fn=lambda *a, **k: used.append(1),
+            offline=False,
+        )
+        got4 = brain4.think(_empty_home(), hip4)
+        self.assertEqual(got4["status"], "done")
+        self.assertEqual(got4["plan"], [])
+        self.assertEqual(got4["source"], "fallback")
+        self.assertEqual(used, [])
+        self.assertEqual(hip4.stats["cortex_calls"], 0)
+
+        brain5 = cortex.Cortex(api_key="test-key-not-real", post_fn=boom, offline=True)
+        got5 = brain5.think(_empty_home(), self._hip())
+        self.assertEqual(got5["source"], "fallback")
+
+    def test_fallback_zero_axe_home_and_sandbox_bank(self):
+        hip = self._hip()
+        home = cortex.fallback_plan(_empty_home(), hip)
+        self.assertEqual(home["status"], "continue")
+        self.assertEqual(home["plan"], [
+            {"tool": "travel", "args": {"dest": "sandbox"}},
+        ])
+        self.assertNotIn("craft_gear", [step["tool"] for step in home["plan"]])
+
+        rich = _sandbox(
+            inventory={"axe": 1, "torch": 1, "shovel": 1, "log": 40,
+                       "cutgrass": 20, "twigs": 20, "flint": 20},
+            bag_free_slots=8,
+            choppable_trees=[_tree(1, 1, 1)],
+        )
+        bank = cortex.fallback_plan(rich, hip)
+        self.assertEqual([step["tool"] for step in bank["plan"]], ["travel", "home_pitstop"])
+        self.assertEqual(bank["plan"][0]["args"]["dest"], "home")
+
+        bare = _sandbox(
+            inventory={"axe": 0, "torch": 0, "shovel": 0, "log": 0,
+                       "cutgrass": 0, "twigs": 0, "flint": 0},
+            choppable_trees=[_tree(1, 1, 1)],
+            bag_free_slots=8,
+        )
+        replen = cortex.fallback_plan(bare, hip)
+        self.assertEqual(replen["plan"][0]["tool"], "explore_and_replenish")
+        self.assertEqual(replen["plan"][0]["args"]["mode"], "replenish")
+
+    def test_default_timeout_is_25(self):
+        self.assertEqual(cortex.DEFAULT_TIMEOUT, 25.0)
+        brain = cortex.Cortex(api_key="", offline=True)
+        self.assertEqual(brain.timeout, 25.0)
+        pinned = cortex.Cortex(api_key="", timeout=8, offline=True)
+        self.assertEqual(pinned.timeout, 8.0)
+        bad = cortex.Cortex(api_key="", timeout="slow", offline=True)
+        self.assertEqual(bad.timeout, 25.0)
+
+
+class _SimWorld(object):
+    """0 斧家园残局。采集靠小脑顺手采的 +1，砍树和昼夜由这里推进。"""
+
+    def __init__(self):
+        self.phase = "day"
+        self.chops = 0
+        self.chop_phases = []
+        self.night_polls = 0
+        self._uid = 100
+        self.snap = _empty_home()
+        self.snap["nearby"] = []
+        self.snap["choppable_trees"] = []
+
+    def next_uid(self):
+        self._uid += 1
+        return self._uid
+
+    def apply_clock(self):
+        if self.snap.get("scene_kind") != "sandbox":
+            self.snap["clock"] = None
+            self.snap["time_phase"] = None
+            return
+        deg = {"day": 180.0, "dusk": 60.0, "imminent_night": 8.0, "night": 0.0}
+        tip = {"day": 90.0, "dusk": 240.0, "imminent_night": 298.0, "night": 330.0}
+        self.snap["clock"] = {
+            "dial": True,
+            "phase": self.phase,
+            "pointer_deg": tip.get(self.phase, 90.0),
+            "deg_to_night": deg.get(self.phase, 0.0),
+            "est_secs_to_night": round(deg.get(self.phase, 0.0) * (clock.DAY_SECONDS / 360.0), 1),
+        }
+        self.snap["time_phase"] = self.phase
+
+    def observe(self, force=False, **kwargs):
+        self.apply_clock()
+        self.snap["waterlines"] = waterline.evaluate_waterlines(self.snap)
+        self.snap["low_prefabs"] = waterline.low_targets(self.snap)
+        self.snap["sweep_prefabs"] = sorted(waterline.sweep_targets(self.snap))
+        self.snap["nearby_summary"] = sensory.nearby_summary(self.snap)
+        return self.snap
+
+    def check_clock_only(self):
+        if self.snap.get("scene_kind") != "sandbox":
+            return None
+        if self.phase in ("imminent_night", "night"):
+            self.night_polls += 1
+            # 第一次仍报临夜，脊髓先命中；守夜轮询再报到天亮。
+            if self.night_polls >= 2:
+                self.phase = "day"
+                self.night_polls = 0
+        self.apply_clock()
+        return dict(self.snap["clock"])
+
+    def read_fast(self):
+        return {
+            "scene_kind": self.snap.get("scene_kind"),
+            "hp": self.snap.get("hp", 150),
+            "position": list(self.snap.get("position") or [0, 0, 0]),
+            "equipped": self.snap.get("equipped"),
+            "in_world": True,
+        }
+
+    def invalidate(self):
+        return None
+
+    def enter_sandbox(self, snap=None, **kwargs):
+        snap = snap if isinstance(snap, dict) else self.snap
+        snap["scene_kind"] = "sandbox"
+        snap["nearby"] = [
+            _unit(1, "grass", 1, 0, 1.0),
+            _unit(2, "sapling", 0, 1, 1.0),
+            _unit(3, "flint", 1, 1, 1.0),
+        ]
+        snap["choppable_trees"] = [_tree(11, 4, 0), _tree(12, 5, 1)]
+        self.apply_clock()
+        return _res(reason="进沙盒")
+
+    def go_home(self, snap=None, **kwargs):
+        snap = snap if isinstance(snap, dict) else self.snap
+        snap["scene_kind"] = "home"
+        snap["nearby"] = []
+        snap["choppable_trees"] = []
+        snap["clock"] = None
+        snap["time_phase"] = None
+        return _res(reason="回家")
+
+    def chop(self, snap=None, **kwargs):
+        snap = snap if isinstance(snap, dict) else self.snap
+        self.chop_phases.append(self.phase)
+        trees = snap.setdefault("choppable_trees", [])
+        if trees:
+            trees.pop(0)
+        while len(trees) < 2:
+            uid = self.next_uid()
+            trees.append(_tree(uid, 4 + uid, 1))
+        dug = 1 if waterline.carried_count(snap, "shovel") > 0 else 0
+        gain = 2 if dug else 1
+        inv = snap.setdefault("inventory", {})
+        inv["log"] = int(inv.get("log") or 0) + gain
+        self.chops += 1
+        if self.phase == "day" and self.chops >= 3:
+            self.phase = "dusk"
+        elif self.phase == "dusk" and self.chops >= 7:
+            self.phase = "imminent_night"
+        self.apply_clock()
+        return _res(reason="砍倒", delta={"log": gain, "stumps_dug": dug})
+
+
+def _craft_fn(name, cost):
+    def fn(snap=None, **kwargs):
+        inv = snap.setdefault("inventory", {})
+        for pref, need in cost.items():
+            if int(inv.get(pref) or 0) < need:
+                return _res(ok=False, code="NO_TOOL", reason="缺 %s" % pref)
+        for pref, need in cost.items():
+            inv[pref] = int(inv.get(pref) or 0) - need
+        inv[name] = int(inv.get(name) or 0) + 1
+        if name == "axe":
+            snap["equipped"] = {"prefab": "axe", "dur": 80}
+        return _res(reason="造 %s" % name, delta={name: 1})
+    return fn
+
+
+def _sim_stack(world, hud_state, hud_events, escalation, max_cycles=80, max_stalls=8, logger=None):
+    sens = _Sens(world)
+    sens.read_fast = world.read_fast
+    hip = hippocampus.Hippocampus(path=False)
+    hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+    night = _FnSkill(lambda snap=None, **k: _hold_torch(world, snap), "night_hold")
+    reg = _Reg(**{
+        "enter_sandbox": _FnSkill(world.enter_sandbox, "enter_sandbox"),
+        "escape_home": _FnSkill(world.go_home, "escape_home"),
+        "woodcut": _FnSkill(world.chop, "woodcut"),
+        "craft_axe": _FnSkill(_craft_fn("axe", {"twigs": 1, "flint": 1}), "craft_axe"),
+        "craft_torch": _FnSkill(_craft_fn("torch", {"cutgrass": 2, "twigs": 2}), "craft_torch"),
+        "craft_shovel": _FnSkill(_craft_fn("shovel", {"twigs": 2, "flint": 2}), "craft_shovel"),
+        "warehouse_deposit": _FnSkill(_deposit, "warehouse_deposit"),
+        "night_hold": night,
+        "escape_home_reflex": _FnSkill(name="escape_unused"),
+        "free_bag_slots": _FnSkill(name="free_bag_slots"),
+        "rest_home": _FnSkill(name="rest_home"),
+        "clear_panel": _FnSkill(name="clear_panel"),
+        "eat_recovery": _FnSkill(name="eat_recovery"),
+    })
+    # 反射撤离和旅行回家是同一个技能名。上面 escape_home 已经会切场景。
+    cb = muscle_memory.Cerebellum(
+        sens, reflex_shield.ReflexShield(), hip, reg,
+        move_skill=_Move(world), now_fn=lambda: 5000.0,
+        night_poll_s=0.0, rest_poll_s=0.0, sweep_settle_s=0.0,
+    )
+    brain = cortex.Cortex(offline=True, api_key="")
+    runner = run_brain.NervousRunner(
+        sens, reflex_shield.ReflexShield(), hip, cb, brain,
+        hud_state_path=hud_state, hud_events_path=hud_events,
+        escalation_path=escalation,
+        max_cycles=max_cycles, max_stalls=max_stalls, logger=logger,
+    )
+    return runner, hip, night
+
+
+def _hold_torch(world, snap):
+    world.night_holds = getattr(world, "night_holds", 0) + 1
+    if isinstance(snap, dict) and int((snap.get("inventory") or {}).get("torch") or 0) > 0:
+        snap["equipped"] = {"prefab": "torch", "dur": 80}
+    return _res(reason="举火把")
+
+
+def _deposit(snap=None, **kwargs):
+    inv = snap.setdefault("inventory", {})
+    house = snap.setdefault("warehouse", {})
+    n = int(inv.get("log") or 0)
+    house["log"] = int(house.get("log") or 0) + n
+    inv["log"] = 0
+    return _res(reason="入库", delta={"deposited": n})
+
+
+class _ListLog(object):
+    def __init__(self):
+        self.lines = []
+
+    def __call__(self, line):
+        self.lines.append(line)
+
+
+class RunnerTests(unittest.TestCase):
+    def test_zero_axe_to_forty_logs_offline(self):
+        world = _SimWorld()
+        logs = _ListLog()
+        with tempfile.TemporaryDirectory() as folder:
+            state_path = os.path.join(folder, "hud_state.json")
+            events_path = os.path.join(folder, "hud_events.jsonl")
+            esc_path = os.path.join(folder, "escalation_v2.json")
+            runner, hip, night = _sim_stack(
+                world, state_path, events_path, esc_path, logger=logs,
+            )
+            result = runner.run()
+            events = []
+            with open(events_path, encoding="utf-8") as handle:
+                for line in handle:
+                    if line.strip():
+                        events.append(json.loads(line))
+            tools = [row.get("tool") for row in events if row.get("kind") == "macro"]
+            detail = "reason=%s cycles=%s tools=%s phases=%s inv=%s stats=%s" % (
+                result.get("reason"), result.get("cycles"), tools,
+                world.chop_phases, world.snap.get("inventory"), hip.stats,
+            )
+            self.assertTrue(result["done"], detail)
+            self.assertEqual(result["reason"], "GOAL_DONE", detail)
+            self.assertGreaterEqual(result["deposited_logs"], 40, detail)
+            self.assertGreaterEqual(result["reflex_interrupts"], 1, detail)
+            self.assertGreaterEqual(world.snap["warehouse"]["log"], 72, detail)
+            self.assertEqual(world.snap["warehouse"]["log"], 32 + result["deposited_logs"])
+            self.assertGreaterEqual(hip.stats["crafted"].get("axe", 0), 1, detail)
+            self.assertGreaterEqual(hip.stats["crafted"].get("torch", 0), 1, detail)
+            self.assertGreaterEqual(hip.stats["crafted"].get("shovel", 0), 1, detail)
+            self.assertGreaterEqual(hip.stats["stumps_dug"], 1, detail)
+            self.assertIn("day", world.chop_phases, detail)
+            self.assertIn("dusk", world.chop_phases, detail)
+            self.assertGreaterEqual(getattr(world, "night_holds", 0), 1, detail)
+            self.assertEqual(tools[0], "travel", detail)
+            self.assertEqual(events[0]["args"].get("dest"), "sandbox", detail)
+            self.assertLess(tools.index("explore_and_replenish"), tools.index("craft_gear"), detail)
+            self.assertLess(tools.index("craft_gear"), tools.index("harvest_forest"), detail)
+            self.assertLess(tools.index("harvest_forest"), tools.index("home_pitstop"), detail)
+            self.assertIn("home", [
+                row.get("args", {}).get("dest") for row in events if row.get("tool") == "travel"
+            ], detail)
+            self.assertLess(result["cortex_calls"] * 4, max(4, len(tools)), detail)
+            self.assertFalse(os.path.exists(esc_path), detail)
+            with open(state_path, encoding="utf-8") as handle:
+                state = json.load(handle)
+            self.assertFalse(os.path.exists(state_path + ".tmp"))
+            self.assertTrue(state["done"])
+            self.assertGreaterEqual(state["goal"]["deposited_logs"], 40)
+            self.assertIn("waterline", state)
+            self.assertIn("thought", state)
+            self.assertIn("clock", state)
+            self.assertTrue(events)
+            self.assertIn("waterline", events[-1])
+            self.assertIn("deg_to_night", events[0])
+
+    def test_hud_roundtrip_and_dry_run(self):
+        world = _World(_empty_home())
+        entered = []
+
+        def enter(snap=None, **kwargs):
+            entered.append(1)
+            snap["scene_kind"] = "sandbox"
+            snap["time_phase"] = "day"
+            snap["clock"] = {
+                "phase": "day", "pointer_deg": 90.0,
+                "deg_to_night": 120.0, "est_secs_to_night": 160.0,
+            }
+            return _res(reason="进沙盒")
+
+        sens = _Sens(world)
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hip,
+            _Reg(**{"enter_sandbox": _FnSkill(enter, "enter_sandbox")}),
+            now_fn=lambda: 1000.0, night_poll_s=0.0,
+        )
+        brain = cortex.Cortex(offline=True, api_key="")
+        with tempfile.TemporaryDirectory() as folder:
+            state_path = os.path.join(folder, "hud_state.json")
+            events_path = os.path.join(folder, "hud_events.jsonl")
+            runner = run_brain.NervousRunner(
+                sens, reflex_shield.ReflexShield(), hip, cb, brain,
+                hud_state_path=state_path, hud_events_path=events_path,
+                escalation_path=False, max_cycles=2, max_stalls=6,
+                logger=lambda line: None,
+            )
+            result = runner.run()
+            self.assertEqual(result["reason"], "MAX_CYCLES")
+            self.assertTrue(entered)
+            self.assertFalse(os.path.exists(state_path + ".tmp"))
+            with open(state_path, encoding="utf-8") as handle:
+                state = json.load(handle)
+            self.assertEqual(state["goal"]["name"], "wood_2_stacks")
+            self.assertEqual(state["goal"]["target_logs"], 40)
+            self.assertIn("waterline", state)
+            self.assertIn("thought", state)
+            self.assertIn("macro", state)
+            with open(events_path, encoding="utf-8") as handle:
+                lines = handle.read().strip().splitlines()
+            self.assertGreaterEqual(len(lines), 1)
+            row = json.loads(lines[0])
+            self.assertEqual(row["tool"], "travel")
+            self.assertEqual(row["kind"], "macro")
+            self.assertIn("waterline", row)
+            self.assertIn("deposited_logs", row)
+        self.assertEqual(run_brain.main(["--dry-run"]), 0)
+        self.assertEqual(run_brain.resolve_goal("wood_2_stacks")[1:], (40, 40))
+        self.assertEqual(run_brain.resolve_goal("wood_20_stacks")[1:], (400, 140))
+
+    def test_stall_writes_escalation_and_stops(self):
+        world = _World(_empty_home())
+
+        def blocked(snap=None, **kwargs):
+            return _res(ok=False, code="BLOCKED", reason="沙盒门打不开")
+
+        sens = _Sens(world)
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hip,
+            _Reg(**{"enter_sandbox": _FnSkill(blocked, "enter_sandbox")}),
+            now_fn=lambda: 1000.0,
+        )
+        brain = cortex.Cortex(offline=True, api_key="")
+        with tempfile.TemporaryDirectory() as folder:
+            esc = os.path.join(folder, "escalation_v2.json")
+            runner = run_brain.NervousRunner(
+                sens, reflex_shield.ReflexShield(), hip, cb, brain,
+                hud_state_path=False, hud_events_path=False,
+                escalation_path=esc, max_cycles=20, max_stalls=3,
+                logger=lambda line: None,
+            )
+            result = runner.run()
+            self.assertFalse(result["done"])
+            self.assertEqual(result["reason"], "STALL_ESCALATE")
+            self.assertEqual(result["cycles"], 3)
+            self.assertFalse(os.path.exists(esc + ".tmp"))
+            with open(esc, encoding="utf-8") as handle:
+                doc = json.load(handle)
+            self.assertEqual(doc["reason"], "STALL_ESCALATE")
+            self.assertEqual(doc["cycles"], 3)
+            self.assertEqual(doc["goal"]["deposited_logs"], 0)
+            self.assertEqual(doc["last_result"]["stop_reason"], "BLOCKED")
+
+    def test_travel_escape_pingpong_stalls(self):
+        world = _World(_empty_home())
+
+        def enter(snap=None, **kwargs):
+            snap["scene_kind"] = "sandbox"
+            snap["inventory"]["torch"] = 0
+            snap["inventory"]["cutgrass"] = 0
+            snap["inventory"]["twigs"] = 0
+            world.clock["phase"] = "imminent_night"
+            world.clock["deg_to_night"] = 4.0
+            return _res(reason="进沙盒")
+
+        def go_home(snap=None, **kwargs):
+            snap["scene_kind"] = "home"
+            snap["time_phase"] = None
+            snap["clock"] = None
+            world.clock["phase"] = "day"
+            return _res(reason="回家")
+
+        sens = _Sens(world)
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hip,
+            _Reg(**{
+                "enter_sandbox": _FnSkill(enter, "enter_sandbox"),
+                "escape_home": _FnSkill(go_home, "escape_home"),
+            }),
+            now_fn=lambda: 1000.0, night_poll_s=0.0,
+        )
+        brain = cortex.Cortex(offline=True, api_key="")
+        runner = run_brain.NervousRunner(
+            sens, reflex_shield.ReflexShield(), hip, cb, brain,
+            hud_state_path=False, hud_events_path=False, escalation_path=False,
+            max_cycles=20, max_stalls=3, logger=lambda line: None,
+        )
+        travel = {"tool": "travel", "ok": True, "stop_reason": "DONE", "reflex": None}
+        escape = {
+            "tool": "REFLEX", "ok": True, "stop_reason": "REFLEX",
+            "reflex": reflex_shield.ReflexAction("R1", "escape_home", {}, "临夜撤离"),
+        }
+        hold = {
+            "tool": "harvest_forest", "ok": False, "stop_reason": "REFLEX",
+            "reflex": reflex_shield.ReflexAction("R1", "night_hold", {}, "守夜"),
+        }
+        self.assertFalse(runner._stall_cycle([travel]))
+        self.assertTrue(runner._stall_cycle([travel, escape]))
+        self.assertTrue(runner._stall_cycle([escape]))
+        self.assertFalse(runner._stall_cycle([hold]))
+        self.assertFalse(runner._stall_cycle([travel, hold]))
+        result = runner.run()
+        self.assertFalse(result["done"])
+        self.assertEqual(result["reason"], "STALL_ESCALATE")
+        self.assertEqual(result["cycles"], 6)
+
+    def test_night_hold_reflex_does_not_stall(self):
+        world = _World(_sandbox(
+            inventory={"torch": 1, "axe": 1, "cutgrass": 8, "twigs": 8, "flint": 6, "log": 0},
+            choppable_trees=[_tree(1, 2, 1)],
+        ), phase="night")
+        sens = _Sens(world)
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hip,
+            _Reg(**{"night_hold": _FnSkill(name="night_hold")}),
+            now_fn=lambda: 1000.0, night_poll_s=0.0, max_night_polls=2,
+        )
+        brain = cortex.Cortex(offline=True, api_key="")
+        runner = run_brain.NervousRunner(
+            sens, reflex_shield.ReflexShield(), hip, cb, brain,
+            hud_state_path=False, hud_events_path=False, escalation_path=False,
+            max_cycles=4, max_stalls=2, logger=lambda line: None,
+        )
+        result = runner.run()
+        self.assertEqual(result["reason"], "MAX_CYCLES")
+        self.assertEqual(result["cycles"], 4)
+
+    def test_prep_torch_reflex_does_not_stall(self):
+        class _Prep(object):
+            def __init__(self):
+                self.ran = []
+
+            def _check_reflex(self, obs):
+                return reflex_shield.ReflexAction(
+                    "R1", "prep_torch",
+                    {"reason": "craft_torch_before_night"},
+                    "黄昏末段备火把",
+                )
+
+            def _run_reflex(self, act, obs):
+                self.ran.append(getattr(act, "action", None))
+
+        world = _World(_sandbox())
+        sens = _Sens(world)
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        cb = _Prep()
+        brain = cortex.Cortex(offline=True, api_key="")
+        runner = run_brain.NervousRunner(
+            sens, reflex_shield.ReflexShield(), hip, cb, brain,
+            hud_state_path=False, hud_events_path=False, escalation_path=False,
+            max_cycles=3, max_stalls=2, logger=lambda line: None,
+        )
+        result = runner.run()
+        self.assertEqual(result["reason"], "MAX_CYCLES")
+        self.assertEqual(result["cycles"], 3)
+        self.assertEqual(cb.ran, ["prep_torch", "prep_torch", "prep_torch"])
+        self.assertNotEqual(result["reason"], "STALL_ESCALATE")
+
+
+class V2R5FixTests(unittest.TestCase):
+    def test_night_hold_equips_real_slot_not_forged_len(self):
+        seen = []
+
+        class Equip(object):
+            def execute(self, prefab, snap=None, **kwargs):
+                seen.append(snap)
+                return SB.SkillResult(True, "OK", {}, 0.0, "eq", False)
+
+        fresh = {
+            "inventory": {"torch": 1, "cutgrass": 2, "twigs": 2},
+            "inventory_items": [
+                {"prefab": "twigs", "slot": 0, "num": 2},
+                {"prefab": "cutgrass", "slot": 1, "num": 2},
+                {"prefab": "torch", "slot": 2, "dur": 100, "num": 1},
+            ],
+            "hotbar_items": [{"slot": 1, "prefab": "torch", "dur": 100}],
+            "equipped": {"prefab": "axe", "dur": 40},
+        }
+        skill = SP.NightHoldSkill(
+            tap_fn=lambda *a: None,
+            craft_fn=lambda name, snap=None: {"ok": True},
+            equip_skill=Equip(),
+            read_full_fn=lambda: fresh,
+            hold_s=0,
+        )
+        before = [
+            {"prefab": "twigs", "slot": 0},
+            {"prefab": "cutgrass", "slot": 1},
+            {"prefab": "flint", "slot": 5},
+            {"prefab": "rocks", "slot": 6},
+        ]
+        with mock.patch("skill_pack.time.sleep") as slept:
+            result = skill.execute({
+                "equipped": None,
+                "inventory": {"cutgrass": 4, "twigs": 4},
+                "inventory_items": before,
+            })
+        self.assertTrue(result.ok, result)
+        self.assertIn((0.5,), [c.args for c in slept.call_args_list])
+        torches = [it for it in seen[0]["inventory_items"] if it.get("prefab") == "torch"]
+        self.assertEqual(len(torches), 1)
+        self.assertEqual(torches[0]["slot"], 2)
+        self.assertNotEqual(torches[0]["slot"], len(before))
+        self.assertEqual(seen[0]["hotbar_items"][0]["slot"], 1)
+
+    def test_night_hold_keeps_fake_slot_when_reread_has_no_torch(self):
+        seen = []
+
+        class Equip(object):
+            def execute(self, prefab, snap=None, **kwargs):
+                seen.append(snap)
+                return SB.SkillResult(True, "OK", {}, 0.0, "eq", False)
+
+        skill = SP.NightHoldSkill(
+            craft_fn=lambda name, snap=None: {"ok": True},
+            equip_skill=Equip(),
+            read_full_fn=lambda: {"inventory": {"cutgrass": 2, "twigs": 2}},
+            hold_s=0,
+        )
+        result = skill.execute({
+            "equipped": None,
+            "inventory": {"cutgrass": 4, "twigs": 4},
+            "inventory_items": [{"prefab": "twigs", "slot": 0}],
+        })
+        self.assertTrue(result.ok, result)
+        torches = [it for it in seen[0]["inventory_items"] if it.get("prefab") == "torch"]
+        self.assertEqual(torches[0]["slot"], 1)
+
+    def test_warehouse_hydrates_before_house_after_open(self):
+        queue = [
+            {
+                "inventory": {"log": 20, "axe": 1},
+                "warehouse": {"log": 33},
+                "inventory_items": [
+                    {"prefab": "log", "slot": 0, "num": 20, "bag_type": 1},
+                ],
+                "scene_kind": "home",
+            },
+            {
+                "inventory": {"log": 0, "axe": 1},
+                "warehouse": {"log": 45},
+                "scene_kind": "home",
+            },
+        ]
+
+        def read_full():
+            return queue.pop(0)
+
+        coords = {
+            "btn_map": {"x": 2140, "y": 115, "verified": True},
+            "warehouse_open": {"x": 585, "y": 860, "verified": True},
+            "warehouse_deposit_log": {"x": 1860, "y": 214, "verified": True},
+            "panel_close": {"x": 2205, "y": 55, "verified": True},
+        }
+        skill = SP.WarehouseSkill(
+            tap_fn=lambda *a: None,
+            read_full_fn=read_full,
+            settle_s=0.05,
+            coords=coords,
+        )
+        with mock.patch("skill_pack.time.sleep"):
+            result = skill.execute(snap={
+                "inventory": {"log": 20, "axe": 1},
+                "warehouse": {"log": 13},
+                "inventory_items": [
+                    {"prefab": "log", "slot": 0, "num": 20, "bag_type": 1},
+                ],
+                "scene_kind": "home",
+                "position": [0, 0, 0],
+            }, coords=coords)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.delta["warehouse_log_before"], 33)
+        self.assertEqual(result.delta["warehouse_log_after"], 45)
+        self.assertEqual(result.delta["deposited"], 12)
+        self.assertEqual(queue, [])
+
+    def test_warehouse_offline_settle_zero_does_not_extra_read(self):
+        calls = []
+
+        def read_full():
+            calls.append(1)
+            return {"inventory": {"log": 0}, "scene_kind": "home"}
+
+        skill = SP.WarehouseSkill(
+            tap_fn=lambda *a: None,
+            read_full_fn=read_full,
+            settle_s=0,
+        )
+        result = skill.execute(
+            snap={"inventory": {"log": 20}, "scene_kind": "home", "position": [0, 0, 8]},
+            coords={
+                "warehouse_open": {"xf": 0.2, "yf": 0.3, "verified": True},
+                "warehouse_deposit_log": {"xf": 0.4, "yf": 0.5, "verified": True},
+            },
+        )
+        self.assertEqual(calls, [1])
+        self.assertEqual(result.delta.get("deposited"), 20)
+        self.assertNotIn("warehouse_log_before", result.delta)
+
+
+class V2R6FixTests(unittest.TestCase):
+    def test_tool_durability_keeps_max_not_first_axe(self):
+        obs = {
+            "equipped": {"prefab": "axe", "dur": 10},
+            "equipped_items": [{"prefab": "axe", "dur": 10}],
+            "inventory_items": [
+                {"prefab": "axe", "dur": 10},
+                {"prefab": "axe", "dur": 100},
+                {"prefab": "axe", "dur": 96},
+            ],
+            "hotbar_items": [{"prefab": "axe", "durability": 40}],
+        }
+        self.assertEqual(sensory.tool_durability(obs), {"axe": 100.0})
+
+    def test_night_hold_swaps_dying_hand_torch_for_fresh_one(self):
+        taps = []
+
+        def read_fast():
+            return {"scene_kind": "sandbox", "hp": 140, "equipped": None}
+
+        def read_full():
+            return {
+                "scene_kind": "sandbox",
+                "equipped": {"prefab": "torch", "dur": 100},
+            }
+
+        equip = SP.EquipSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_fast_fn=read_fast,
+            read_full_fn=read_full,
+            bag_xy=(2112, 347), menu_xy=(2005, 61), close_xy=(2205, 55),
+            origin_x=1591, origin_y=216, step_x=134, step_y=131,
+            settle_s=0, hotbar_settle_s=0,
+        )
+        night = SP.NightHoldSkill(
+            craft_fn=lambda name, snap=None: {"ok": True},
+            equip_skill=equip,
+            hold_s=0,
+        )
+        result = night.execute({
+            "equipped": {"prefab": "torch", "dur": 20},
+            "inventory": {"torch": 1, "cutgrass": 4, "twigs": 4},
+            "inventory_items": [{"prefab": "torch", "dur": 20, "slot": 0}],
+            "hotbar_items": [{
+                "slot": 0, "prefab": "torch", "dur": 20, "kind": "quick",
+            }],
+        })
+        self.assertTrue(result.ok, result)
+        # 造出的 100% 在 slot 1，不能早退，也不能去点手上那把 20%。
+        self.assertIn((1725, 216), taps)
+        self.assertNotIn((1591, 216), taps)
+        self.assertNotIn((748, 980), taps)
+
+    def test_equip_falls_back_to_full_when_fast_equipped_is_none(self):
+        taps = []
+        skill = SP.EquipSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_fast_fn=lambda: {"hp": 140, "equipped": None},
+            read_full_fn=lambda: {"equipped": {"prefab": "torch", "dur": 100}},
+            bag_xy=(2112, 347), menu_xy=(2005, 61), close_xy=(2205, 55),
+            origin_x=1591, origin_y=216, step_x=134, step_y=131, settle_s=0,
+        )
+        snap = {
+            "equipped": {"prefab": "axe", "dur": 56},
+            "inventory": {"torch": 1},
+            "inventory_items": [{"prefab": "torch", "slot": 3, "dur": 100}],
+        }
+        result = skill.execute("torch", snap=snap)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        self.assertEqual(result.delta.get("equipped"), "torch")
+        self.assertTrue(taps)
+
+        bare = SP.EquipSkill(
+            tap_fn=lambda x, y=None: None,
+            read_fast_fn=lambda: {"hp": 140},
+            bag_xy=(2112, 347), menu_xy=(2005, 61), close_xy=(2205, 55),
+            origin_x=1591, origin_y=216, step_x=134, step_y=131, settle_s=0,
+        )
+        missed = bare.execute("torch", snap=snap)
+        self.assertFalse(missed.ok)
+        self.assertEqual(missed.code, "EQUIP_UNVERIFIED")
+
+    def test_night_hold_tolerates_equip_mock_without_force_swap(self):
+        class OldEquip(object):
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, prefab, snap=None):
+                self.calls.append(prefab)
+                return SB.SkillResult(True, "OK", {}, 0.0, "eq", False)
+
+        equip = OldEquip()
+        night = SP.NightHoldSkill(equip_skill=equip, hold_s=0)
+        result = night.execute({
+            "equipped": {"prefab": "torch", "dur": 20},
+            "inventory": {"torch": 2, "cutgrass": 0, "twigs": 0},
+            "inventory_items": [
+                {"prefab": "torch", "dur": 20, "slot": 0},
+                {"prefab": "torch", "dur": 100, "slot": 1},
+            ],
+        })
+        self.assertTrue(result.ok, result)
+        self.assertEqual(equip.calls, ["torch"])
+
+    def test_night_poll_full_scan_only_on_fourth_when_fast_equipped_is_none(self):
+        class Sens(object):
+            def __init__(self, dur):
+                self.dur = dur
+                self.observes = 0
+
+            def read_fast(self):
+                return {
+                    "scene_kind": "sandbox", "hp": 140,
+                    "equipped": None, "in_world": True,
+                }
+
+            def observe(self, force=False, **kwargs):
+                self.observes += 1
+                return {
+                    "scene_kind": "sandbox",
+                    "hp": 140,
+                    "equipped": {"prefab": "torch", "dur": self.dur},
+                    "inventory": {"torch": 2},
+                    "inventory_items": [
+                        {"prefab": "torch", "dur": self.dur, "slot": 0},
+                        {"prefab": "torch", "dur": 100, "slot": 1},
+                    ],
+                }
+
+            def check_clock_only(self):
+                return {"dial": True, "phase": "night", "pointer_deg": 330.0}
+
+        night = _FnSkill(name="night_hold")
+        sens = Sens(20)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hippocampus.Hippocampus(path=False),
+            _Reg(**{"night_hold": night}),
+            now_fn=lambda: 1000.0, night_poll_s=0.0,
+        )
+        obs = {"scene_kind": "sandbox", "hp": 140, "equipped": None}
+        for idx in (0, 1, 2):
+            self.assertFalse(cb._night_poll_abort(obs, night, poll_idx=idx), idx)
+        self.assertEqual(sens.observes, 0)
+        self.assertEqual(night.calls, [])
+        self.assertFalse(cb._night_poll_abort(obs, night, poll_idx=3))
+        self.assertEqual(sens.observes, 1)
+        self.assertEqual(len(night.calls), 1)
+        held = night.calls[0][0]
+        self.assertEqual(held, "execute")
+
+        healthy = _FnSkill(name="night_hold")
+        calm = Sens(80)
+        cb_calm = muscle_memory.Cerebellum(
+            calm, reflex_shield.ReflexShield(), hippocampus.Hippocampus(path=False),
+            _Reg(**{"night_hold": healthy}),
+            now_fn=lambda: 1000.0, night_poll_s=0.0,
+        )
+        self.assertFalse(cb_calm._night_poll_abort(dict(obs), healthy, poll_idx=3))
+        self.assertEqual(calm.observes, 1)
+        self.assertEqual(healthy.calls, [])
+
+    def test_clock_text_flip_does_not_report_night(self):
+        class Perc(object):
+            def __init__(self):
+                self.scene = "sandbox"
+                self.full = {"scene_kind": "sandbox", "hp": 140}
+
+            def read_fast(self):
+                return {"scene_kind": self.scene, "hp": 140}
+
+            def read_full(self, force=False, ttl=8.0):
+                return dict(self.full, scene_kind=self.scene)
+
+        class Frames(object):
+            def __init__(self, rows):
+                self.rows = list(rows)
+                self.i = 0
+
+            def __call__(self):
+                row = self.rows[min(self.i, len(self.rows) - 1)]
+                self.i += 1
+                return dict(row)
+
+        now = {"t": 1000.0}
+        day = {
+            "dial": True, "phase": "day", "pointer_deg": 146.0,
+            "deg_to_night": 164.0, "est_secs_to_night": 218.7,
+        }
+        flipped = {
+            "dial": True, "phase": "night", "pointer_deg": 326.0,
+            "deg_to_night": 0.0, "est_secs_to_night": 0.0,
+        }
+        perc = Perc()
+        frames = Frames([day])
+        sens = sensory.Sensory(perc, clock_countdown_fn=frames, now_fn=lambda: now["t"])
+        first = sens.check_clock_only()
+        self.assertEqual(first["phase"], "day")
+        self.assertEqual(frames.i, 1)
+
+        now["t"] = 1010.0
+        frames.rows = [flipped, flipped]
+        frames.i = 0
+        got = sens.check_clock_only()
+        self.assertEqual(got["phase"], "day")
+        self.assertNotIn(got["phase"], ("night", "imminent_night"))
+        self.assertAlmostEqual(got["deg_to_night"], max(40.0, 164.0 - 10 * 0.75))
+        self.assertEqual(frames.i, 2)
+        self.assertEqual(sens._last_clock[1], "day")
+        self.assertEqual(sens._last_clock[2], 146.0)
+
+        # 超过 60 秒的真跳变不再当文字翻转。上次记住的是 t=1000 的白天。
+        now["t"] = 1061.0
+        frames.rows = [flipped]
+        frames.i = 0
+        late = sens.check_clock_only()
+        self.assertEqual(late["phase"], "night")
+        self.assertEqual(frames.i, 1)
+
+        dusk_frames = Frames([{
+            "dial": True, "phase": "dusk", "pointer_deg": 240.0,
+            "deg_to_night": 66.0,
+        }])
+        dusk_sens = sensory.Sensory(
+            Perc(), clock_countdown_fn=dusk_frames, now_fn=lambda: 2000.0,
+        )
+        self.assertEqual(dusk_sens.check_clock_only()["phase"], "dusk")
+        dusk_frames.rows = [{
+            "dial": True, "phase": "night", "pointer_deg": 320.0,
+            "deg_to_night": 0.0,
+        }]
+        dusk_frames.i = 0
+        self.assertEqual(dusk_sens.check_clock_only()["phase"], "night")
+        self.assertEqual(dusk_frames.i, 1)
+
+        fresh = sensory.Sensory(
+            Perc(),
+            clock_countdown_fn=lambda: {
+                "dial": True, "phase": "night", "pointer_deg": 330.0,
+                "deg_to_night": 0.0,
+            },
+            now_fn=lambda: 3000.0,
+        )
+        self.assertEqual(fresh.check_clock_only()["phase"], "night")
+        self.assertIsNotNone(fresh._last_clock)
+
+        # 离开沙盒清掉白天记录，回来直接报夜，不被旧 day 按住。
+        held = sensory.Sensory(
+            perc, clock_countdown_fn=Frames([day]), now_fn=lambda: 4000.0,
+        )
+        self.assertEqual(held.check_clock_only()["phase"], "day")
+        perc.scene = "home"
+        self.assertIsNone(held.check_clock_only())
+        self.assertIsNone(held._last_clock)
+        home_obs = held.observe()
+        self.assertIsNone(home_obs["time_phase"])
+        self.assertIsNone(held._last_clock)
+        perc.scene = "sandbox"
+        perc.full = {"scene_kind": "sandbox", "hp": 140}
+        held.clock_countdown_fn = lambda: {
+            "dial": True, "phase": "night", "pointer_deg": 330.0,
+            "deg_to_night": 0.0,
+        }
+        self.assertEqual(held.check_clock_only()["phase"], "night")
+
+    def test_short_summer_day_preps_torch_normal_day_does_not(self):
+        shield = reflex_shield.ReflexShield()
+        late = _healthy(
+            time_phase="day",
+            clock={"phase": "day", "deg_to_night": 24.0},
+            inventory={"cutgrass": 4, "twigs": 4},
+            equipped=None,
+        )
+        act = shield.evaluate(late)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.rule_id, "R1")
+        self.assertEqual(act.action, "prep_torch")
+        normal = _healthy(
+            time_phase="day",
+            clock={"phase": "day", "deg_to_night": 180.0},
+            inventory={"cutgrass": 4, "twigs": 4},
+            equipped=None,
+        )
+        self.assertIsNone(shield.evaluate(normal))
+        missing = _healthy(
+            time_phase="day",
+            inventory={"cutgrass": 4, "twigs": 4},
+            equipped=None,
+        )
+        self.assertIsNone(shield.evaluate(missing))
+
+    def test_prompt_chops_with_high_dur_axe_before_third_flint(self):
+        text = cortex.SYSTEM_PROMPT
+        self.assertIn("tool_dur.axe≥50", text)
+        self.assertIn("即使燧石暂时仅 1~2 颗也优先直接 harvest_forest", text)
+        self.assertIn("绝不为凑第 3 颗燧石放弃眼前树林", text)
+        self.assertIn("最佳斧耐久<30", text)
+        self.assertIn("燧<3", text)
+
+
+class V2R7FixTests(unittest.TestCase):
+    def test_dusk_text_flip_within_60s_stays_dusk(self):
+        """黄昏距夜 100°，40 秒后单帧翻 180° 进夜，必须拦住，不能举火把。"""
+        class Perc(object):
+            def read_fast(self):
+                return {"scene_kind": "sandbox", "hp": 140}
+
+            def read_full(self, force=False, ttl=8.0):
+                return {"scene_kind": "sandbox", "hp": 140}
+
+        class Frames(object):
+            def __init__(self, rows):
+                self.rows = list(rows)
+                self.i = 0
+
+            def __call__(self):
+                row = self.rows[min(self.i, len(self.rows) - 1)]
+                self.i += 1
+                return dict(row)
+
+        now = {"t": 5000.0}
+        dusk = {
+            "dial": True, "phase": "dusk", "pointer_deg": 200.0,
+            "deg_to_night": 100.0, "est_secs_to_night": 133.3,
+        }
+        flipped = {
+            "dial": True, "phase": "night", "pointer_deg": 20.0,
+            "deg_to_night": 0.0, "est_secs_to_night": 0.0,
+        }
+        frames = Frames([dusk])
+        sens = sensory.Sensory(
+            Perc(), clock_countdown_fn=frames, now_fn=lambda: now["t"],
+        )
+        self.assertEqual(sens.check_clock_only()["phase"], "dusk")
+        now["t"] = 5040.0
+        frames.rows = [flipped, flipped]
+        frames.i = 0
+        got = sens.check_clock_only()
+        self.assertEqual(got["phase"], "dusk")
+        self.assertNotIn(got["phase"], ("night", "imminent_night"))
+        self.assertAlmostEqual(got["deg_to_night"], max(40.0, 100.0 - 40 * 0.75))
+        self.assertEqual(got["pointer_deg"], 200.0)
+        self.assertEqual(sens._last_clock[1], "dusk")
+        self.assertEqual(frames.i, 2)
+
+    def test_overlay_panel_detect_triggers_r2(self):
+        calls = []
+
+        def detect():
+            calls.append(1)
+            return "overlay"
+
+        perc = _Perc(full={
+            "scene_kind": "sandbox",
+            "hp": 140,
+            "hunger": 160,
+            "sanity": 140,
+            "hostiles": [],
+            "inventory": {},
+            "panel": None,
+            "time_phase": "day",
+        })
+        sens = sensory.Sensory(
+            perc,
+            clock_countdown_fn=lambda: {
+                "dial": False, "phase": "unknown", "pointer_deg": None,
+            },
+            panel_detect_fn=detect,
+        )
+        obs = sens.observe()
+        self.assertEqual(obs["panel"], "overlay")
+        self.assertEqual(calls, [1])
+        act = reflex_shield.ReflexShield().evaluate(obs)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.rule_id, "R2")
+        self.assertEqual(act.action, "clear_panel")
+        self.assertEqual(act.params.get("panel"), "overlay")
+
+        perc.full["panel"] = "craft"
+        calls.clear()
+        kept = sens.observe()
+        self.assertEqual(kept["panel"], "craft")
+        self.assertEqual(calls, [])
+
+    def test_equip_skips_close_without_red_x(self):
+        snap = {
+            "equipped": None,
+            "inventory": {"torch": 1},
+            "inventory_items": [{"prefab": "torch", "slot": 0, "dur": 100}],
+        }
+        close = (2205, 55)
+
+        def run(has_x):
+            taps = []
+            skill = SP.EquipSkill(
+                tap_fn=lambda x, y=None: taps.append((x, y)),
+                read_fast_fn=lambda: {"equipped": {"prefab": "torch", "dur": 100}},
+                bag_xy=(2112, 347), menu_xy=(2005, 61), close_xy=close,
+                origin_x=1591, origin_y=216, step_x=134, step_y=131, settle_s=0,
+                has_close_x_fn=has_x,
+            )
+            result = skill.execute("torch", snap=snap)
+            return result, taps
+
+        missed, taps = run(lambda: False)
+        self.assertTrue(missed.ok, missed)
+        self.assertNotIn(close, taps)
+        self.assertIn((2112, 347), taps)
+        self.assertIn((2005, 61), taps)
+
+        hit, taps = run(lambda: True)
+        self.assertTrue(hit.ok, hit)
+        self.assertIn(close, taps)
+
+        plain, taps = run(None)
+        self.assertTrue(plain.ok, plain)
+        self.assertIn(close, taps)
+
+        flag = {"n": 0}
+
+        def wired():
+            flag["n"] += 1
+            return True
+
+        reg = SP.build_registry(has_close_x_fn=wired)
+        self.assertIs(reg.get("equip").has_close_x_fn, wired)
+        self.assertTrue(reg.get("equip").has_close_x_fn())
+        self.assertEqual(flag["n"], 1)
+
+
+class WindowsCompatTests(unittest.TestCase):
+    """Windows 协作者克隆后零报错：adb 解析、临时目录、UTF-8 坐标表。"""
+
+    def _adb_probe(self, env):
+        code = (
+            "import actions, hud_locator, os, shutil, state;"
+            "expected = os.environ.get('ADB') or shutil.which('adb');"
+            "mods = (actions, hud_locator, state);"
+            "print('OK' if expected and all(m.ADB == expected for m in mods) "
+            "else 'FAIL:' + repr([m.ADB for m in mods]))"
+        )
+        return subprocess.run([sys.executable, "-c", code], env=env,
+                              capture_output=True, timeout=60)
+
+    def test_adb_resolution_does_not_assume_homebrew_or_user_path(self):
+        import actions
+        import hud_locator
+        import state
+        for mod in (actions, hud_locator, state):
+            adb = getattr(mod, "ADB", None)
+            self.assertIsInstance(adb, str, mod.__name__)
+            self.assertTrue(adb.strip(), mod.__name__)
+            self.assertNotIn("/Users/", adb, mod.__name__)
+
+        ts_dir = os.path.dirname(os.path.abspath(__file__))
+        # 1) ADB 环境变量优先（子进程隔离，避免污染本进程的模块状态）
+        sentinel = os.path.join(tempfile.gettempdir(), "fake-adb-for-test")
+        env = dict(os.environ)
+        env["ADB"] = sentinel
+        env["PYTHONPATH"] = ts_dir
+        got = self._adb_probe(env)
+        self.assertEqual(got.returncode, 0, got.stderr.decode("utf-8", "replace"))
+        self.assertEqual(got.stdout.decode("utf-8", "replace").strip(), "OK")
+
+        # 2) 没有 ADB 时认 PATH 里的 adb（Windows 为 adb.exe）
+        with tempfile.TemporaryDirectory() as td:
+            name = "adb.exe" if os.name == "nt" else "adb"
+            fake = os.path.join(td, name)
+            with open(fake, "w", encoding="utf-8"):
+                pass
+            if os.name != "nt":
+                os.chmod(fake, 0o755)
+            env = dict(os.environ)
+            env.pop("ADB", None)
+            env["PATH"] = td + os.pathsep + env.get("PATH", "")
+            env["PYTHONPATH"] = ts_dir
+            got = self._adb_probe(env)
+            self.assertEqual(got.returncode, 0, got.stderr.decode("utf-8", "replace"))
+            self.assertEqual(got.stdout.decode("utf-8", "replace").strip(), "OK")
+
+    def test_logtail_degrades_when_adb_missing(self):
+        """离线 CI 上没有 adb：LogTail 不许抛，也不许起后台线程。"""
+        import actions
+
+        with mock.patch.object(actions, "ADB", "/nonexistent/adb"):
+            tail = actions.LogTail(["WouldNeverMatch"])
+            try:
+                self.assertIsNone(tail.proc)
+                self.assertIsNone(tail.t)
+                self.assertEqual(tail.drain(), [])
+                self.assertEqual(tail.since(0.0), [])
+                self.assertIsNone(tail.wait("anything", timeout=0.2))
+            finally:
+                tail.close()          # proc is None：必须安全空转，不许抛
+            self.assertIsNone(tail.proc)
+
+        # dry-run 传 spawn=False：连 Popen 都不尝试。
+        silent = actions.LogTail(["WouldNeverMatch"], spawn=False)
+        try:
+            self.assertIsNone(silent.proc)
+            self.assertIsNone(silent.t)
+            self.assertEqual(silent.drain(), [])
+        finally:
+            silent.close()
+
+    def test_memreader_defaults_to_system_tempdir(self):
+        import memio
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch("tempfile.gettempdir", return_value=td):
+                reader = memio.MemReader(4321, [], "adb", tmpdir=None)
+            self.assertEqual(reader.tmpdir, os.path.join(td, "ds_regions"))
+            self.assertTrue(os.path.isdir(reader.tmpdir))
+        self.assertIs(memio.MemReader, memio.RegionReader)
+
+    def test_coords_reads_utf8_chinese_notes(self):
+        import actions
+        coords = actions.Coords()
+        self.assertTrue(coords.d)
+        self.assertIn("_comment", coords.d)
+        self.assertIn("归一化", coords.d["_comment"])
+
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "coords.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"btn_test": {"xf": 0.5, "yf": 0.5,
+                                        "verified": True,
+                                        "note": "中文注释：不要写死 /tmp"}},
+                          handle, ensure_ascii=False)
+            loaded = actions.Coords(path=path)
+            self.assertEqual(loaded.get("btn_test"), (1200, 540))
+            loaded.save()
+            with open(path, encoding="utf-8") as handle:
+                raw = handle.read()
+            self.assertIn("中文注释", raw)
+
+
+if __name__ == "__main__":
+    unittest.main()

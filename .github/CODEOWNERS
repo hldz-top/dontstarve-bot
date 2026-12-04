@@ -1,0 +1,19 @@
+# 默认：任何路径都要 @hldz-top 审过才能进 main。
+* @hldz-top
+
+# 红线文件。再列一次，避免以后加了更宽的规则看不清哪些是禁区。
+/AGENTS.md @hldz-top
+/CLAUDE.md @hldz-top
+/.agents/ @hldz-top
+/.github/ @hldz-top
+/config/coords.json @hldz-top
+/ts/reflex_shield.py @hldz-top
+/ts/skill_pack.py @hldz-top
+/ts/muscle_memory.py @hldz-top
+/ts/cortex.py @hldz-top
+/ts/run_brain.py @hldz-top
+/ts/clock.py @hldz-top
+/ts/sensory.py @hldz-top
+/ts/gamestate_fast.py @hldz-top
+/ts/waterline.py @hldz-top
+/ts/hippocampus.py @hldz-top
