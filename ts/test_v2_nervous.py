@@ -3712,7 +3712,12 @@ class PlanAEventFlowTests(unittest.TestCase):
 
 
 class TorchSheathNightRoamTests(unittest.TestCase):
-    """白天/黄昏造完火把立刻收回去 + 35% 续火 + 黑夜持火把开雾捡料。"""
+    """白天/黄昏造完火把立刻收回去 + 35% 续火 + 黑夜持火把开雾捡料。
+
+    三条线别混：续火红线 `_TORCH_RELIGHT=35`、夜探出门硬底线
+    `_NIGHT_ROAM_MIN_TORCH=55`、走完一步顺手的捡料线
+    `_NIGHT_SWEEP_MIN_TORCH=50`。夜探固件故意用 dur=80，落在两条夜探线之上。
+    """
 
     def _equip_probe(self):
         class _Equip(object):
@@ -3909,6 +3914,7 @@ class TorchSheathNightRoamTests(unittest.TestCase):
         snap = _sandbox(
             hp=140, hunger=150, sanity=140, time_phase="night",
             position=[0.0, 0.0, 0.0],
+            # dur=80 在 55% 出门线与 50% 捡料线之上，夜探才会放行。
             equipped={"prefab": "torch", "dur": 80},
             inventory={
                 "cutgrass": 12, "twigs": 12, "flint": 4, "axe": 1, "torch": 1, "log": 0,
@@ -3934,12 +3940,12 @@ class TorchSheathNightRoamTests(unittest.TestCase):
         # 树林登记进海马体与探图网格。
         self.assertTrue(hip.forests)
         self.assertGreaterEqual(int(hip.forests[0].get("trees") or 0), 2)
-        # 顺手捡了草/枝，燧石被 max_picks=2 截在门外。
+        # 每次夜探最多顺手捡 1 件：草先捡，树枝被 max_picks=1 截在门外。
         swept = (hip.stats.get("swept") or {})
         self.assertEqual(swept.get("cutgrass"), 1)
-        self.assertEqual(swept.get("twigs"), 1)
+        self.assertEqual(swept.get("twigs"), 0)
         self.assertEqual(waterline.carried_count(snap, "cutgrass"), 13)
-        self.assertEqual(waterline.carried_count(snap, "twigs"), 13)
+        self.assertEqual(waterline.carried_count(snap, "twigs"), 12)
         self.assertIn("flint", waterline.sweep_targets(snap))
         # 黑夜绝不砍树，也没有 R1 night_hold 递归。
         self.assertEqual(wood.calls, [])
@@ -4176,6 +4182,227 @@ class TorchSheathNightRoamTests(unittest.TestCase):
             self.assertEqual(move.calls, [], label)
             self.assertEqual(escape.calls, [], label)
             self.assertEqual(len(night.calls), 1, label)
+
+
+class WoodcutRealMachineDurTests(unittest.TestCase):
+    """第 9b 轮实机根因：read_fast 不带 equipped/inventory，耐久只能靠全量读判。
+
+    5 刀后不能把「读不到耐久」当成「耐久没掉」，否则所有 10~15 刀的大树都会在
+    第 5 刀被误判 NO_DURABILITY_DROP 拉黑 60 秒，木头永远是 0。
+    """
+
+    def _rig(self, dur_seq, fell_after_swings, equip_skill=None):
+        """dur_seq: 每次 read_full 读到的斧头耐久；fell_after_swings: 几刀砍倒。"""
+        state = {"swings": 0, "chops": 0, "log": 0, "reads": 0}
+
+        def tap(x, y=None):
+            if (x, y) == (1904, 660):
+                state["swings"] += 1
+                state["chops"] += 1
+            elif (x, y) == (1980, 845):
+                state["log"] += 1
+
+        def read_fast():
+            # 真机快门快照：没有 equipped，没有 axe_dur，也没有 nearby。
+            return {
+                "scene_kind": "sandbox", "in_world": True, "hp": 140,
+                "position": [1.0, 0.0, 1.0], "equipped": None,
+            }
+
+        def read_full():
+            idx = min(state["reads"], len(dur_seq) - 1)
+            state["reads"] += 1
+            standing = state["swings"] < fell_after_swings
+            trees = []
+            nearby = []
+            if standing:
+                trees = [{
+                    "unit_id": 5, "prefab": "evergreen", "actions": [5],
+                    "dist": 1.2, "x": 1.5, "z": 1.5,
+                }]
+            else:
+                nearby = [
+                    {"unit_id": 5, "prefab": "evergreen_stump", "actions": [11],
+                     "x": 1.5, "z": 1.5, "dist": 0.6},
+                    {"prefab": "log", "x": 1.6, "z": 1.6, "dist": 0.6},
+                ]
+            return {
+                "scene_kind": "sandbox", "position": [1.0, 0.0, 1.0],
+                "equipped": {"prefab": "axe", "dur": dur_seq[idx]},
+                "inventory": {"axe": 1, "log": state["log"]},
+                "choppable_trees": trees, "nearby": nearby,
+            }
+
+        skill = SP.WoodcutSkill(
+            tap_fn=tap, read_fast_fn=read_fast, read_full_fn=read_full,
+            equip_skill=equip_skill, swing_sleep=0,
+            btn_fn=lambda name: (1904, 660) if name == "chop" else (1980, 845),
+        )
+        return skill, state
+
+    def _snap(self, equipped="axe", axe_dur=100):
+        return {
+            "equipped": equipped,
+            "axe_dur": axe_dur,
+            "position": [1.0, 0.0, 1.0],
+            "inventory": {"axe": 1, "log": 0},
+            "choppable_trees": [{
+                "unit_id": 5, "prefab": "evergreen", "actions": [5],
+                "dist": 1.2, "x": 1.5, "z": 1.5,
+            }],
+        }
+
+    def test_big_tree_keeps_chopping_when_full_snapshot_shows_dur_drop(self):
+        skill, state = self._rig([95, 90], fell_after_swings=10)
+        result = skill.execute(self._snap())
+        # 第 1 批 5 刀后全量读看到 100 -> 95，继续砍第 2 批直到树倒捡木。
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        self.assertEqual(result.delta["log"], 1)
+        self.assertEqual(result.delta["swings"], 10)
+        self.assertEqual(result.delta["axe_dur"], -10)
+        self.assertNotIn(5, skill.blacklist)
+        self.assertEqual(state["chops"], 10)
+        self.assertEqual(state["log"], 1)
+
+    def test_full_snapshot_without_dur_drop_still_blacklists(self):
+        skill, state = self._rig([100, 100], fell_after_swings=999)
+        result = skill.execute(self._snap())
+        # 一刀没砍中：全量读也是 100 == 100 且树还在，照旧报没掉耐久。
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "NO_DURABILITY_DROP")
+        self.assertTrue(result.retryable)
+        self.assertIn(5, skill.blacklist)
+        self.assertEqual(state["chops"], 5)
+        self.assertEqual(state["log"], 0)
+        again = skill.execute(self._snap())
+        self.assertEqual(again.code, "NO_TARGET")
+
+    def test_equip_axe_refreshes_dur_start_from_full_snapshot(self):
+        equips = []
+
+        class _Equip(object):
+            def execute(self, prefab, snap=None, **kwargs):
+                equips.append(prefab)
+                # 造完铲子会自动装备铲子，切回来这根是耐 90 的，包里另一把只剩 12。
+                snap["equipped"] = {"prefab": prefab, "dur": 90}
+                return _res(reason="换上 %s" % prefab)
+
+        skill, _state = self._rig([90, 85, 85], fell_after_swings=5, equip_skill=_Equip())
+        result = skill.execute(
+            self._snap(equipped={"prefab": "shovel", "dur": 40}, axe_dur=12),
+        )
+        self.assertTrue(result.ok, result)
+        self.assertEqual(equips, ["axe"])
+        # dur_start 取手里这根 90，不是包里那把残斧的 12。
+        self.assertEqual(result.delta["axe_dur"], -5)
+
+
+class _StepMove(object):
+    """记录每一步的 max_steps / arrive，并在走完后把火把烧掉一截。"""
+
+    def __init__(self, world, dur_after=None):
+        self.world = world
+        self.dur_after = dur_after
+        self.calls = []
+
+    def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+        z = target[2] if len(target) > 2 else target[1]
+        self.calls.append({
+            "target": [float(target[0]), float(z)],
+            "arrive": arrive_dist,
+            "max_steps": max_steps,
+        })
+        self.world.snap["position"] = [float(target[0]), 0.0, float(z)]
+        if self.dur_after is not None:
+            self.world.snap["equipped"] = {"prefab": "torch", "dur": self.dur_after}
+        return {"ok": True, "arrived": True, "dist": 0.5}
+
+
+class NightRoamTorchFloorTests(unittest.TestCase):
+    """第 9b 轮实机：半残火把不许出门夜探，夜探只走单段短步，捡料前复查火把。"""
+
+    def _roam_rig(self, dur_after):
+        snap = _sandbox(
+            hp=140, hunger=150, sanity=140, time_phase="night",
+            position=[0.0, 0.0, 0.0],
+            equipped={"prefab": "torch", "dur": 80},
+            inventory={
+                "cutgrass": 12, "twigs": 12, "flint": 4,
+                "axe": 1, "torch": 1, "log": 0,
+            },
+            nearby=[
+                _unit(41, "grass", 1, 0, 1.0),
+                _unit(42, "sapling", 1, 1, 1.2),
+            ],
+            bag_free_slots=8,
+        )
+        world = _World(snap, phase="night")
+        move = _StepMove(world, dur_after=dur_after)
+        night = _FnSkill(name="night_hold")
+        cb, hip = _cb(world, {"night_hold": night}, move=move, now=8000.0)
+        swept = []
+        real_sweep = cb.sweep_nearby
+
+        def spy_sweep(obs, radius=8.0, max_picks=4, allow_night=False):
+            swept.append({"max_picks": max_picks, "allow_night": allow_night})
+            return real_sweep(
+                obs, radius=radius, max_picks=max_picks, allow_night=allow_night,
+            )
+
+        cb.sweep_nearby = spy_sweep
+        return cb, snap, move, swept, hip
+
+    def test_can_night_roam_hard_floor_blocks_half_dead_torch(self):
+        # 有满组草枝（mats_ok=True）也不能拿 46% 半残火把往外走。
+        snap = _sandbox(
+            hp=140, time_phase="night",
+            equipped={"prefab": "torch", "dur": 46},
+            inventory={
+                "cutgrass": 40, "twigs": 15, "flint": 4,
+                "axe": 1, "torch": 1, "log": 0,
+            },
+        )
+        world = _World(snap, phase="night")
+        cb, _hip = _cb(
+            world, {"night_hold": _FnSkill(name="night_hold")},
+            move=_Move(world), now=7000.0,
+        )
+        self.assertFalse(cb._can_night_roam(snap))
+        # 阈值 55 是硬底线，正好 55 也不放行，56 才走。
+        self.assertEqual(muscle_memory._NIGHT_ROAM_MIN_TORCH, 55)
+        self.assertEqual(muscle_memory._NIGHT_SWEEP_MIN_TORCH, 50)
+        snap["equipped"] = {"prefab": "torch", "dur": 55}
+        self.assertFalse(cb._can_night_roam(snap))
+        snap["equipped"] = {"prefab": "torch", "dur": 56}
+        self.assertTrue(cb._can_night_roam(snap))
+
+    def test_night_roam_uses_single_short_step_and_one_pick(self):
+        cb, snap, move, swept, hip = self._roam_rig(dur_after=75)
+        skill = _FnSkill(name="night_hold")
+        self.assertFalse(cb._night_roam_step(snap, skill))
+        # 单段短步：1 次尝试 3 步，不再 3 方向连走 45 秒不查火把。
+        self.assertEqual(len(move.calls), 1)
+        self.assertEqual(move.calls[0]["max_steps"], 3)
+        self.assertEqual(move.calls[0]["arrive"], 2.5)
+        # 火把还有 75%：最多顺手捡 1 件，且走 allow_night 通道。
+        self.assertEqual(len(swept), 1)
+        self.assertEqual(swept[0]["max_picks"], 1)
+        self.assertTrue(swept[0]["allow_night"])
+        self.assertEqual((hip.stats.get("swept") or {}).get("cutgrass"), 1)
+        self.assertEqual((hip.stats.get("swept") or {}).get("twigs"), 0)
+
+    def test_night_roam_skips_sweep_when_torch_drops_below_50(self):
+        cb, snap, move, swept, hip = self._roam_rig(dur_after=48)
+        skill = _FnSkill(name="night_hold")
+        self.assertFalse(cb._night_roam_step(snap, skill))
+        self.assertEqual(len(move.calls), 1)
+        self.assertEqual(move.calls[0]["max_steps"], 3)
+        # 走完一步烧到 48%（≤ 50）：别再停下来捡，先保住火把。
+        self.assertEqual(swept, [])
+        self.assertFalse(any((hip.stats.get("swept") or {}).values()))
+
+
 
 
 if __name__ == "__main__":

@@ -1057,6 +1057,7 @@ class WoodcutSkill:
             return _res(False, "NO_TARGET", "附近没有可砍的活树", True, t0=t0)
         trees.sort(key=lambda u: float(u.get("dist", 1e9)))
         eq = snap.get("equipped")
+        dur_after_equip = None
         if eq is not None and not _is_axe(eq):
             equip = self.equip_skill or EquipSkill(
                 tap_fn=self.tap_fn, read_fast_fn=self.read_fast_fn,
@@ -1065,6 +1066,15 @@ class WoodcutSkill:
             got = equip.execute("axe", snap=snap)
             if not getattr(got, "ok", False):
                 return got
+            # 造完铲子会自动把铲子举到手上，再切回斧头时旧 snap 的 axe_dur 可能是
+            # 包里另一把斧头的。能全量读就刷一次，让 dur_start 跟着手里这根真斧头走。
+            fresh = self._full()
+            if isinstance(fresh, dict):
+                dur_after_equip = _axe_dur(fresh)
+                if dur_after_equip is not None:
+                    for key in ("equipped", "equipped_dur", "axe_dur"):
+                        if key in fresh:
+                            snap[key] = fresh[key]
         pos = snap.get("position")
         pos_fn = _live_pos(self.read_fast_fn, pos)
         cur_xz = _as_xz(pos)
@@ -1099,7 +1109,7 @@ class WoodcutSkill:
             return _res(False, "NO_TARGET", "附近没有可砍的活树", True, t0=t0)
         # 已验证的砍伐键优先。没有再问 btn_fn，最后才用常量。不截屏。
         chop_at = self._locate_once("chop", CHOP_BTN)
-        dur_start = _axe_dur(snap)
+        dur_start = dur_after_equip if dur_after_equip is not None else _axe_dur(snap)
         dur_now = dur_start
         swings = 0
         tree_up = True
@@ -1115,13 +1125,20 @@ class WoodcutSkill:
                 dur_after = dur_now
             tree_up = _tree_up(fast, target)
             unchanged = dur_after == dur_now
-            # 实机快读默认没有 nearby。耐久没掉时用全量读确认树是不是已经倒了，
-            # 倒了就去捡木，不要把刚砍倒的树拉黑。
+            # 实机快读默认没有 nearby，也没有 equipped / inventory_items。
+            # 耐久“没掉”可能只是读不到，不能当成没砍中：全量读一次确认树倒没倒、
+            # 斧头耐久是不是真降了。否则连砍 5 刀的大树会被误拉黑 60 秒。
             if unchanged and tree_up and not _fast_has_presence(fast):
-                judged = _target_still_up(self._full() or {}, target)
+                full_chk = self._full() or {}
+                if _axe_dur(fast) is None:
+                    real_dur = _axe_dur(full_chk)
+                    if real_dur is not None:
+                        dur_after = real_dur
+                        unchanged = dur_after == dur_now
+                judged = _target_still_up(full_chk, target)
                 if judged is False:
                     tree_up = False
-                elif judged is None:
+                elif judged is None and unchanged:
                     dur_now = dur_after
                     continue
             if unchanged and tree_up:

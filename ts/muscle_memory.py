@@ -37,6 +37,11 @@ _NIGHT_HP = 60
 # 续火把红线 35%：一次换装约 6 秒，火焰每秒掉约 1.3%，35% 还留 ~26 秒。
 # 等到 25% 再换，换装期间就有熄火挨查理的风险。
 _TORCH_RELIGHT = 35
+# 夜探出门硬底线 55%：火焰每秒掉约 1.3%，55% 只剩 ~42 秒。手里那根 36%~46%
+# 的半残火把只能撑 27~34 秒，3 方向 × 6 步的一段前沿都走不完就要熄火。
+_NIGHT_ROAM_MIN_TORCH = 55
+# 走完一段前沿后手里还 >50% 才顺手捡 1 件；捡料时火把也在烧，一步一停。
+_NIGHT_SWEEP_MIN_TORCH = 50
 # 一次快读掉这么多血就按“被咬中”处理，走一半也要停。
 _ACUTE_HP_DROP = 10
 # 走路时每 2 步、且距上次 ≥3 秒，才全量刷一次 nearby。
@@ -983,6 +988,9 @@ class Cerebellum(object):
         for _i in range(self.max_night_polls):
             if self._night_poll_abort(obs, skill, poll_idx=_i):
                 return
+            # 手里是上一轮剩的半残火把就先续满再出门，别拿 42% 硬走一段前沿。
+            if self._pre_roam_relight(obs, skill):
+                return
             roamed = False
             if self._can_night_roam(obs):
                 roamed = True
@@ -1028,11 +1036,13 @@ class Cerebellum(object):
             waterline.carried_count(obs, "cutgrass") >= 2
             and waterline.carried_count(obs, "twigs") >= 2
         )
-        if not (
-            (hand_dur is not None and hand_dur > _TORCH_RELIGHT + 10)
-            or mats_ok
-            or (bag_dur is not None and bag_dur > _TORCH_RELIGHT)
-        ):
+        if hand_dur is not None:
+            # 硬底线：手里那根 ≤55% 就绝不出门，哪怕随时能续料。半残火把只够
+            # 三十秒上下，一段前沿没走完就要熄火挨查理。
+            if hand_dur <= _NIGHT_ROAM_MIN_TORCH:
+                return False
+        elif not (mats_ok or (bag_dur is not None and bag_dur > _TORCH_RELIGHT)):
+            # 离线 mock 常常不写耐久。这时仍要有续料或满一把备用才敢出门。
             return False
         hp = _num(obs.get("hp", obs.get("health")))
         if hp is not None and hp <= _NIGHT_HP + 20:
@@ -1042,10 +1052,14 @@ class Cerebellum(object):
         return True
 
     def _night_roam_step(self, obs, skill):
-        """黑夜持火把走一段前沿：开雾、登记树林、顺手捡料。True 表示收摊回上层。"""
+        """黑夜持火把走一段前沿：开雾、登记树林、顺手捡料。True 表示收摊回上层。
+
+        单段短步（1 次尝试、最多 3 步，约 7~9 秒）。绝不 3 方向连走 45 秒不查火把：
+        半残火把在路上烧到 0% 就是熄火挨查理。
+        """
         self._night_roam_active = True
         try:
-            self._step_frontier(obs)
+            self._step_frontier(obs, max_attempts=1, max_steps=3)
             abort = self._pop_walk_abort()
             if abort is not None:
                 # R0 已经在 _walk 里跑过（回家/死亡停手），这里只收摊。
@@ -1071,12 +1085,16 @@ class Cerebellum(object):
                 if self._relight_night_torch(obs, skill):
                     return True
             free = _free_slots(obs)
+            hand_dur = _hand_torch_dur(obs)
+            # 走完这一步火把可能只剩半格。还得 >50% 才敢停下来捡 1 件：
+            # 每次夜探最多顺手 1 件，捡完立刻复查火把与时钟，别边走边烧到灭。
             if (
-                not _torch_fading(obs)
+                (hand_dur is None or hand_dur > _NIGHT_SWEEP_MIN_TORCH)
+                and not _torch_fading(obs)
                 and _equipped_prefab(obs) == "torch"
                 and (free is None or free > 2)
             ):
-                got = self.sweep_nearby(obs, radius=8.0, max_picks=2, allow_night=True)
+                got = self.sweep_nearby(obs, radius=8.0, max_picks=1, allow_night=True)
                 if _got_stop(got) is not None:
                     return True
                 fresh = got.get("obs") if isinstance(got, dict) else None
@@ -1087,6 +1105,33 @@ class Cerebellum(object):
             return False
         finally:
             self._night_roam_active = False
+
+    def _pre_roam_relight(self, obs, skill):
+        """出门前主动把半残火把续满。True 表示没料可续、已经收摊回家。
+
+        刚进夜时手上常是上一轮剩的 40% 上下残把，硬走出去一段前沿就烧完了。
+        ≤55% 且包里有料/有满把备用时，掉到 45% 以下就先换一根满血再判断能不能夜探。
+        """
+        if self.move_skill is None or not isinstance(obs, dict):
+            return False
+        if obs.get("scene_kind") != "sandbox":
+            return False
+        if _equipped_prefab(obs) != "torch":
+            return False
+        hand_dur = _hand_torch_dur(obs)
+        if hand_dur is None or hand_dur > _NIGHT_ROAM_MIN_TORCH:
+            return False
+        mats_ok = (
+            waterline.carried_count(obs, "cutgrass") >= 2
+            and waterline.carried_count(obs, "twigs") >= 2
+        )
+        bag_dur = _best_bag_torch_dur(obs)
+        spare_ok = bag_dur is not None and bag_dur > _NIGHT_ROAM_MIN_TORCH
+        if not mats_ok and not spare_ok:
+            return False
+        if hand_dur > _TORCH_RELIGHT + 10:
+            return False
+        return self._relight_night_torch(obs, skill)
 
     def _relight_night_torch(self, obs, skill):
         """夜探途中火把见底：现场续造/换把。没料就撤。True 表示该收摊。"""
@@ -1230,18 +1275,30 @@ class Cerebellum(object):
         """天亮了还举着火把，包里有斧就切回去，省火把耐久。失败静默。"""
         return self._sheath_torch(obs, force_refresh=True)
 
-    def _step_frontier(self, obs):
-        """撞海崖当场标封锁并换向，同一步最多 3 个方向。"""
+    def _step_frontier(self, obs, max_attempts=3, max_steps=6):
+        """撞海崖当场标封锁并换向，同一步最多 max_attempts 个方向。
+
+        白天默认 3 次尝试 × 6 步；黑夜夜探传 (1, 3) 只走一段短步，
+        走完立刻回去复查火把耐久。
+        """
         now = self._now()
         moved = False
-        for _attempt in range(3):
+        try:
+            attempts = max(1, int(max_attempts))
+        except (TypeError, ValueError):
+            attempts = 3
+        try:
+            steps = max(1, int(max_steps))
+        except (TypeError, ValueError):
+            steps = 6
+        for _attempt in range(attempts):
             if self.explorer is None:
                 return False
             pos = obs.get("position")
             dest = self.explorer.next_frontier(pos, self.walls, now)
             if dest is None:
                 return moved
-            walked = self._walk(obs, dest, arrive=2.5, max_steps=6)
+            walked = self._walk(obs, dest, arrive=2.5, max_steps=steps)
             if _walk_aborted(walked):
                 # 脊髓截断：摇杆已停，_walk 已经跑过反射。标志留给调用方收。
                 return False
