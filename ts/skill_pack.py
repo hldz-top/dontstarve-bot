@@ -667,9 +667,9 @@ class EquipSkill:
             hot = self._try_hotbar(prefab, snap, t0, prefer_fast_hotbar=prefer_fast)
             if hot is not None:
                 return hot
-        refresh = swap_fresh_torch or (
-            prefab == "torch" and self._torch_needs_fresh(snap)
-        )
+        # 火把永远按耐久挑：进夜守夜时手里常是斧头、hotbar_items 又读不到，
+        # 旧逻辑会按格子顺序抓到 6% 残把，点完才发现举不起来。
+        refresh = swap_fresh_torch or (prefab == "torch")
         slot = self._slot_index(snap, prefab, best_dur=refresh)
         if slot is None:
             return _res(

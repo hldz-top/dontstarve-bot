@@ -5612,5 +5612,130 @@ class ForestAnchorClearTests(unittest.TestCase):
         self.assertEqual(hip.forests, [])
 
 
+class NightTorchGuardTests(unittest.TestCase):
+    """进夜举火把：背包里绝不抓残把，换装失手绝不留在黑暗里等查理。"""
+
+    def test_equip_torch_without_hotbar_takes_highest_durability(self):
+        taps = []
+
+        skill = SP.EquipSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_fast_fn=lambda: {
+                "scene_kind": "sandbox", "hp": 140,
+                "equipped": {"prefab": "torch", "dur": 38},
+            },
+            read_full_fn=lambda: {"equipped": {"prefab": "torch", "dur": 38}},
+            bag_xy=(2112, 347), menu_xy=(2005, 61), close_xy=(2205, 55),
+            origin_x=1591, origin_y=216, step_x=134, step_y=131,
+            settle_s=0, hotbar_settle_s=0,
+        )
+        snap = {
+            "equipped": {"prefab": "axe", "dur": 80},
+            "hotbar_items": None,
+            "inventory": {"torch": 3},
+            "inventory_items": [
+                {"prefab": "torch", "slot": 0, "dur": 6},
+                {"prefab": "torch", "slot": 1, "dur": 38},
+                {"prefab": "torch", "slot": 2, "dur": 6},
+            ],
+        }
+        result = skill.execute("torch", snap=snap)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        # slot 1（1591+134, 216）才是 38% 那把；6% 的 0/2 格绝不能点。
+        self.assertIn((1725, 216), taps)
+        self.assertNotIn((1591, 216), taps)
+        self.assertNotIn((1859, 216), taps)
+
+    def test_night_hold_equip_unverified_escapes_immediately(self):
+        night = _FnSkill(
+            lambda snap=None, **k: _res(
+                ok=False, code="EQUIP_UNVERIFIED",
+                reason="点了背包但内存 equipped=axe，未核验为 torch",
+            ),
+            "night_hold",
+        )
+        escape = _FnSkill(name="escape_home")
+
+        class _Clock(object):
+            def __init__(self):
+                self.fast_calls = 0
+                self.clock_calls = 0
+
+            def read_fast(self):
+                self.fast_calls += 1
+                return {
+                    "scene_kind": "sandbox", "hp": 140,
+                    "equipped": {"prefab": "axe", "dur": 80},
+                }
+
+            def observe(self, force=False, **kwargs):
+                return {"scene_kind": "sandbox", "hp": 140}
+
+            def check_clock_only(self):
+                self.clock_calls += 1
+                return {"dial": True, "phase": "night"}
+
+        sens = _Clock()
+        hip = hippocampus.Hippocampus(path=False)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hip,
+            _Reg(night_hold=night, escape_home=escape),
+            now_fn=lambda: 1000.0, night_poll_s=0.0, max_night_polls=60,
+        )
+        cb._night_hold({
+            "scene_kind": "sandbox", "hp": 140, "time_phase": "night",
+            "equipped": {"prefab": "axe", "dur": 80},
+            "inventory": {"torch": 3},
+        })
+        # 换火把没核验成功：一次就撤，不进 60 轮黑暗轮询。
+        self.assertEqual(len(night.calls), 1)
+        self.assertEqual(len(escape.calls), 1)
+        self.assertEqual(escape.calls[0][0], "escape_home")
+        self.assertEqual(sens.clock_calls, 0)
+        self.assertGreaterEqual(hip.stats["escapes"], 1)
+
+    def test_night_poll_abort_escapes_on_unverified_relight(self):
+        night = _FnSkill(
+            lambda snap=None, **k: _res(
+                ok=False, code="EQUIP_UNVERIFIED", reason="换火把没举起来",
+            ),
+            "night_hold",
+        )
+        escape = _FnSkill(name="escape_home")
+
+        class _SensNight(object):
+            def read_fast(self):
+                # 快读给了残血火把，逼出「再举一次」分支。
+                return {
+                    "scene_kind": "sandbox", "hp": 140,
+                    "equipped": {"prefab": "torch", "dur": 5},
+                }
+
+            def observe(self, force=False, **kwargs):
+                return {
+                    "scene_kind": "sandbox", "hp": 140,
+                    "equipped": {"prefab": "torch", "dur": 5},
+                }
+
+            def check_clock_only(self):
+                return {"dial": True, "phase": "night"}
+
+        hip = hippocampus.Hippocampus(path=False)
+        cb = muscle_memory.Cerebellum(
+            _SensNight(), reflex_shield.ReflexShield(), hip,
+            _Reg(night_hold=night, escape_home=escape),
+            now_fn=lambda: 1000.0, night_poll_s=0.0,
+        )
+        obs = {
+            "scene_kind": "sandbox", "hp": 140, "time_phase": "night",
+            "equipped": {"prefab": "torch", "dur": 5},
+        }
+        self.assertTrue(cb._night_poll_abort(obs, night, poll_idx=0))
+        self.assertEqual(len(night.calls), 1)
+        self.assertEqual(len(escape.calls), 1)
+        self.assertGreaterEqual(hip.stats["escapes"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

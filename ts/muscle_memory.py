@@ -1343,7 +1343,9 @@ class Cerebellum(object):
     def _night_hold(self, obs):
         skill = _skill(self.registry, "night_hold")
         got = _call(skill, "execute", snap=obs)
-        if _code(got) == "NO_TORCH_MATERIAL":
+        # 举火把只要没核验成功就撤：NO_TORCH_MATERIAL 是没料，EQUIP_UNVERIFIED
+        # 是换装失手（手里可能还是斧头）。两种情况在夜里原地轮询都只会被查理拍死。
+        if got is not None and not _ok(got):
             self._escape(obs)
             return
         if not isinstance(obs, dict):
@@ -1506,9 +1508,10 @@ class Cerebellum(object):
         return self._relight_night_torch(obs, skill)
 
     def _relight_night_torch(self, obs, skill):
-        """夜探途中火把见底：现场续造/换把。没料就撤。True 表示该收摊。"""
+        """夜探途中火把见底：现场续造/换把。没料或没核验成功就撤。True 表示该收摊。"""
         got = _call(skill, "execute", snap=obs)
-        if _code(got) == "NO_TORCH_MATERIAL":
+        # 换把没核验（EQUIP_UNVERIFIED 等）等于手里没火把，继续走就是熄火等死。
+        if got is not None and not _ok(got):
             self._escape(obs)
             return True
         self._adopt(obs, force=True)
@@ -2007,7 +2010,7 @@ class Cerebellum(object):
             if not _torch_fading(fresh if isinstance(fresh, dict) else {}):
                 return False
             got = _call(skill, "execute", snap=hold)
-            if _code(got) == "NO_TORCH_MATERIAL":
+            if got is not None and not _ok(got):
                 self._escape(hold if isinstance(hold, dict) else obs)
                 return True
             return False
@@ -2018,7 +2021,7 @@ class Cerebellum(object):
         if isinstance(fresh, dict) and fresh:
             hold = self._merge_obs(obs, fresh)
         got = _call(skill, "execute", snap=hold)
-        if _code(got) == "NO_TORCH_MATERIAL":
+        if got is not None and not _ok(got):
             self._escape(hold if isinstance(hold, dict) else obs)
             return True
         return False

@@ -1207,7 +1207,7 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
         coords=coords,
         run_fn=run,
         settle_s=1.2,
-        equip_settle_s=0.7,
+        equip_settle_s=1.0,
         enter_settle_s=1.2,
         escape_settle_s=0.6,
         has_close_x_fn=lambda: clock.has_close_x(hud_locator._screencap()),
