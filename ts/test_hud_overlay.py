@@ -954,5 +954,49 @@ class TemplateTests(unittest.TestCase):
         self.assertIn('style="display: none;"', html)
 
 
+class HudOverlaySwiftSourceTests(unittest.TestCase):
+    """静态校验 macOS 浮窗不强制浮顶，并在模拟器后台化时自动收起。"""
+
+    def _swift_source(self):
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "hud_overlay.swift",
+        )
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_no_forced_floating_and_collapses_when_emulator_backgrounds(self):
+        source = self._swift_source()
+        # 不再全局强制浮顶 / 跨桌面跟随。
+        self.assertNotIn(".floating", source)
+        self.assertNotIn(".canJoinAllSpaces", source)
+        self.assertIn("win.level = .normal", source)
+        self.assertIn("win.collectionBehavior = [.stationary]", source)
+        # 识别模拟器窗口号、PID 和前置遮挡窗口（零辅助功能权限）。
+        self.assertIn("struct EmulatorMatch", source)
+        for field in ("var rect: CGRect", "var windowID: Int",
+                      "var pid: pid_t", "var aboveRects: [CGRect]"):
+            self.assertIn(field, source)
+        for key in ("kCGWindowNumber", "kCGWindowOwnerPID", "kCGWindowLayer",
+                    "kCGWindowAlpha", "bestIndex"):
+            self.assertIn(key, source)
+        # 后台化/最小化/隐藏/切桌面立刻收起，不再停在右下角常驻。
+        self.assertIn("win.orderOut(nil)", source)
+        self.assertNotIn("停在主屏右下角", source)
+        self.assertIn("hudCGRect", source)
+        self.assertIn("0.15", source)
+        self.assertIn("win.order(.above, relativeTo: emu.windowID)", source)
+        # NSWorkspace 通知毫秒级响应，退出时移除观察者并停 timer。
+        for name in (
+            "NSWorkspace.didActivateApplicationNotification",
+            "NSWorkspace.didHideApplicationNotification",
+            "NSWorkspace.didUnhideApplicationNotification",
+            "NSWorkspace.activeSpaceDidChangeNotification",
+        ):
+            self.assertIn(name, source)
+        self.assertIn("workspaceObservers", source)
+        self.assertIn("removeObserver", source)
+        self.assertIn("timer?.invalidate()", source)
+
+
 if __name__ == "__main__":
     unittest.main()

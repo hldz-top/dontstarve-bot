@@ -3,6 +3,7 @@
 //
 // 只显示本地只读页面，不注入游戏、不装 APK、不碰 adb。
 // 免权限跟随模拟器窗口：CGWindowList 只读窗口列表，不申请辅助功能权限。
+// 模拟器后台化/最小化/隐藏/切桌面时 HUD 自动收起，不长期悬浮压住别的应用。
 //
 // 编译：swiftc -O ts/hud_overlay.swift -o .cache/hud_overlay_macos
 // 运行：.cache/hud_overlay_macos --url "http://127.0.0.1:8765/?alpha=0.84"
@@ -93,6 +94,9 @@ final class HudAppDelegate: NSObject, NSApplicationDelegate {
     private var webView: WKWebView?
     private var timer: Timer?
     private var signalSources: [DispatchSourceSignal] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    /// HUD 当前是否已经 orderOut 收起，避免每个 tick 重复调用窗口 API。
+    private var hudHidden = true
 
     init(options: HudOptions) {
         self.options = options
@@ -112,6 +116,11 @@ final class HudAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         timer = nil
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
     }
 
     private func installSignalHandlers() {
@@ -147,8 +156,9 @@ final class HudAppDelegate: NSObject, NSApplicationDelegate {
         win.isOpaque = false
         win.backgroundColor = .clear
         win.hasShadow = false
-        win.level = .floating
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        win.level = .normal
+        // 只留在当前 Space，绝不跨桌面跟随；随模拟器可见性由 updateFrame 决定显隐。
+        win.collectionBehavior = [.stationary]
         win.ignoresMouseEvents = !options.interactive
         win.isMovableByWindowBackground = options.interactive
         win.isReleasedWhenClosed = false
@@ -175,20 +185,50 @@ final class HudAppDelegate: NSObject, NSApplicationDelegate {
         if options.interactive {
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-        } else {
+            hudHidden = false
+        } else if !options.follow {
+            // 显式 --no-follow 的独立预览：照旧直接显示。
             win.orderFrontRegardless()
+            hudHidden = false
         }
+        // 跟随模式先不抢着显示，交给 updateFrame 按模拟器当前可见性决定。
         self.window = win
         self.webView = web
     }
 
     private func startFollowing() {
         updateFrame()
+        // NSWorkspace 通知比 250ms 轮询更跟手：切应用、隐藏/恢复、切 Space 立刻重算。
+        let center = NSWorkspace.shared.notificationCenter
+        let names: [NSNotification.Name] = [
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+            NSWorkspace.activeSpaceDidChangeNotification,
+        ]
+        for name in names {
+            let observer = center.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.updateFrame()
+            }
+            workspaceObservers.append(observer)
+        }
         let tick = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             self?.updateFrame()
         }
         RunLoop.main.add(tick, forMode: .common)
         timer = tick
+    }
+
+    private func hideHud(_ win: NSWindow) {
+        // 只在可见时收起，避免每 250ms 重复 orderOut 触发无谓的窗口重建。
+        if !hudHidden {
+            win.orderOut(nil)
+            hudHidden = true
+        }
     }
 
     private func updateFrame() {
@@ -198,38 +238,71 @@ final class HudAppDelegate: NSObject, NSApplicationDelegate {
         let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let mainHeight = NSScreen.screens.first?.frame.height ?? 1080
-        let target: CGRect
-        if options.follow, let emulator = HudAppDelegate.findEmulatorWindow() {
-            target = HudAppDelegate.dockFrame(
-                emulator: emulator,
-                anchor: options.anchor,
-                hudSize: CGSize(width: options.width, height: options.height),
-                mainHeight: mainHeight,
-                visible: visible
-            )
-            win.orderFrontRegardless()
-        } else if options.follow {
-            // 没找到模拟器：停在主屏右下角，别让主人以为 HUD 挂了。
-            let width = min(options.width, max(240, visible.width))
-            let height = min(options.height, max(120, visible.height))
-            target = CGRect(
-                x: visible.maxX - width - 12,
+
+        // 显式 --no-follow：独立预览，保持原有显示行为。
+        guard options.follow else {
+            let previewWidth = min(options.width, max(240, visible.width))
+            let previewHeight = min(options.height, max(120, visible.height))
+            let preview = CGRect(
+                x: visible.midX - previewWidth / 2,
                 y: visible.minY + 12,
-                width: width,
-                height: height
+                width: previewWidth,
+                height: previewHeight
             )
-        } else {
-            let width = min(options.width, max(240, visible.width))
-            let height = min(options.height, max(120, visible.height))
-            target = CGRect(
-                x: visible.midX - width / 2,
-                y: visible.minY + 12,
-                width: width,
-                height: height
-            )
+            let fitted = HudAppDelegate.clamp(preview, to: visible)
+            let current = win.frame
+            let moved = abs(current.origin.x - fitted.origin.x) > 2
+                || abs(current.origin.y - fitted.origin.y) > 2
+                || abs(current.width - fitted.width) > 2
+                || abs(current.height - fitted.height) > 2
+            if moved {
+                win.setFrame(fitted, display: true)
+            }
+            if hudHidden {
+                win.orderFrontRegardless()
+                hudHidden = false
+            }
+            return
         }
 
+        // 跟随模式：找不到模拟器（关闭、最小化、Cmd+H、或在别的 Space）就收起，
+        // 不再停在右下角一直悬浮压着其它窗口。
+        guard let emu = HudAppDelegate.findEmulatorWindow() else {
+            hideHud(win)
+            return
+        }
+
+        let target = HudAppDelegate.dockFrame(
+            emulator: emu.rect,
+            anchor: options.anchor,
+            hudSize: CGSize(width: options.width, height: options.height),
+            mainHeight: mainHeight,
+            visible: visible
+        )
         let fitted = HudAppDelegate.clamp(target, to: visible)
+        // 停靠后的 HUD 在 CGWindowList 的顶左坐标，用于和前置窗口判交。
+        let hudCGRect = CGRect(
+            x: fitted.origin.x,
+            y: mainHeight - fitted.origin.y - fitted.height,
+            width: fitted.width,
+            height: fitted.height
+        )
+
+        let isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == emu.pid
+        if !isFront {
+            // 模拟器不在前台：只要有别的前台窗口压住它 >=15%，或压住 HUD 目标区域，
+            // 就判定为后台化/被遮挡，立刻收起。
+            let emuArea = max(1, emu.rect.width * emu.rect.height)
+            for above in emu.aboveRects {
+                let overlap = above.intersection(emu.rect)
+                let covered = overlap.isNull ? 0 : overlap.width * overlap.height
+                if covered >= emuArea * 0.15 || above.intersects(hudCGRect) {
+                    hideHud(win)
+                    return
+                }
+            }
+        }
+
         let current = win.frame
         let moved = abs(current.origin.x - fitted.origin.x) > 2
             || abs(current.origin.y - fitted.origin.y) > 2
@@ -238,20 +311,42 @@ final class HudAppDelegate: NSObject, NSApplicationDelegate {
         if moved {
             win.setFrame(fitted, display: true)
         }
+        if isFront {
+            // 模拟器在前台：不抢焦点地紧贴它显示。
+            win.orderFrontRegardless()
+        } else {
+            // 并排可见态：先脱离 orderOut，再以 .normal 层级紧贴模拟器正上方，
+            // 绝不盖住其它前台应用。
+            if hudHidden {
+                win.orderFrontRegardless()
+            }
+            win.order(.above, relativeTo: emu.windowID)
+        }
+        hudHidden = false
     }
 
     // MARK: - 免权限窗口跟随
 
-    static func findEmulatorWindow() -> CGRect? {
+    /// 一次 CGWindowList 扫描的结果：模拟器矩形 + 它前方遮挡的窗口矩形。
+    struct EmulatorMatch {
+        var rect: CGRect      // CG 顶左坐标（Y 向下）
+        var windowID: Int     // kCGWindowNumber
+        var pid: pid_t        // kCGWindowOwnerPID
+        var aboveRects: [CGRect]
+    }
+
+    static func findEmulatorWindow() -> EmulatorMatch? {
         guard let raw = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
         ) as? [[String: Any]] else {
             return nil
         }
-        var best: CGRect?
+        // 该列表严格按从前到后的 Z 序排列，索引越小越靠前。
+        var bestIndex = -1
+        var best: EmulatorMatch?
         var bestArea: CGFloat = 0
-        for info in raw {
+        for (index, info) in raw.enumerated() {
             let owner = (info[kCGWindowOwnerName as String] as? String ?? "").lowercased()
             let title = (info[kCGWindowName as String] as? String ?? "").lowercased()
             let ownerHit = owner.contains("qemu") || owner.contains("emulator")
@@ -259,21 +354,7 @@ final class HudAppDelegate: NSObject, NSApplicationDelegate {
             guard ownerHit || titleHit else {
                 continue
             }
-            guard let bounds = info[kCGWindowBounds as String] else {
-                continue
-            }
-            var cgRect: CGRect?
-            if let table = bounds as? [String: Any],
-               let x = HudAppDelegate.number(table["X"]),
-               let y = HudAppDelegate.number(table["Y"]),
-               let width = HudAppDelegate.number(table["Width"]),
-               let height = HudAppDelegate.number(table["Height"]) {
-                cgRect = CGRect(x: x, y: y, width: width, height: height)
-            } else if let dictionary = bounds as? NSDictionary,
-                      let rect = CGRect(dictionaryRepresentation: dictionary as CFDictionary) {
-                cgRect = rect
-            }
-            guard let rect = cgRect else {
+            guard let rect = windowRect(info) else {
                 continue
             }
             // 过滤掉窄工具条/标题条，只认真正的模拟器画面。
@@ -281,12 +362,60 @@ final class HudAppDelegate: NSObject, NSApplicationDelegate {
                 continue
             }
             let area = rect.width * rect.height
-            if area > bestArea {
-                bestArea = area
-                best = rect
+            guard area > bestArea else {
+                continue
             }
+            bestArea = area
+            bestIndex = index
+            best = EmulatorMatch(
+                rect: rect,
+                windowID: (info[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0,
+                pid: pid_t((info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0),
+                aboveRects: []
+            )
         }
-        return best
+        guard var match = best, bestIndex > 0 else {
+            return best
+        }
+
+        // 再收集 Z 序在模拟器之前的「真实前置普通窗口」。
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        var above: [CGRect] = []
+        for info in raw[0..<bestIndex] {
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let ownerPid = pid_t((info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard layer == 0, ownerPid != myPid, ownerPid != match.pid, alpha > 0.05 else {
+                continue
+            }
+            guard let rect = windowRect(info) else {
+                continue
+            }
+            guard rect.width >= 60, rect.height >= 60 else {
+                continue
+            }
+            above.append(rect)
+        }
+        match.aboveRects = above
+        return match
+    }
+
+    static func windowRect(_ info: [String: Any]) -> CGRect? {
+        guard let bounds = info[kCGWindowBounds as String] else {
+            return nil
+        }
+        if let table = bounds as? [String: Any],
+           let x = number(table["X"]),
+           let y = number(table["Y"]),
+           let width = number(table["Width"]),
+           let height = number(table["Height"]) {
+            return CGRect(x: x, y: y, width: width, height: height)
+        }
+        if let dictionary = bounds as? NSDictionary,
+           let rect = CGRect(dictionaryRepresentation: dictionary as CFDictionary) {
+            return rect
+        }
+        return nil
     }
 
     static func number(_ value: Any?) -> CGFloat? {
