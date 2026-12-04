@@ -7,7 +7,9 @@ HUD 状态给后续 macOS 透明悬浮窗读。密钥不进日志、不进状态
 import argparse
 import copy
 import json
+import math
 import os
+import re
 import sys
 import time
 
@@ -82,6 +84,92 @@ def _pos_list(pos):
     return out
 
 
+# HUD 计划摘要只留工具名与脱敏参数。密钥/环境变量绝不落进 hud_state.json。
+_HUD_ARG_LIMIT = 8
+_HUD_SECRET_HINTS = (
+    "key", "token", "secret", "password", "passwd",
+    "authorization", "cookie", "credential",
+)
+_SECRET_RE = re.compile(r"(?:oc_sk_[A-Za-z0-9_\-]+|ghp_[A-Za-z0-9_\-]+)")
+
+
+def _scrub_secret(value, limit=64):
+    """过滤密钥形态并截断，避免长文本把 HUD 撑爆。"""
+    text = _SECRET_RE.sub("[REDACTED]", str(value if value is not None else ""))
+    return text[:limit]
+
+
+def _hud_arg_value(value, depth=0):
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        # NaN/Infinity 不是合法 JSON，别让它们混进 HUD。
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return _scrub_secret(value)
+    if isinstance(value, (list, tuple)):
+        if depth >= 1:
+            return None
+        return [_hud_arg_value(item, depth + 1) for item in list(value)[:6]]
+    if isinstance(value, dict):
+        if depth >= 1:
+            return None
+        return _hud_args(value, depth + 1)
+    return None
+
+
+def _hud_args(args, depth=0):
+    """计划步骤的脱敏参数摘要。带 key/token/secret 字样的参数整条丢掉。"""
+    if not isinstance(args, dict) or depth > 1:
+        return {}
+    out = {}
+    for idx, key in enumerate(args):
+        if idx >= _HUD_ARG_LIMIT:
+            break
+        text_key = str(key)[:40]
+        low = text_key.lower()
+        if any(hint in low for hint in _HUD_SECRET_HINTS):
+            continue
+        value = _hud_arg_value(args.get(key), depth)
+        if value is not None:
+            out[text_key] = value
+    return out
+
+
+def _safe_arg_value(value, depth=0):
+    """事件/宏参数保留原貌，只削掉密钥字段与密钥形态字符串。"""
+    if value is None or isinstance(value, bool) or isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return _SECRET_RE.sub("[REDACTED]", value)
+    if isinstance(value, (list, tuple)):
+        if depth >= 3:
+            return []
+        return [_safe_arg_value(item, depth + 1) for item in value]
+    if isinstance(value, dict):
+        if depth >= 3:
+            return {}
+        return _safe_args(value, depth + 1)
+    return _scrub_secret(value, 240)
+
+
+def _safe_args(args, depth=0):
+    """事件流用的参数副本。非密钥字段原样保留，避免改掉既有行为。"""
+    if not isinstance(args, dict) or depth > 3:
+        return {}
+    out = {}
+    for key, value in args.items():
+        text_key = str(key)
+        if any(hint in text_key.lower() for hint in _HUD_SECRET_HINTS):
+            continue
+        out[text_key] = _safe_arg_value(value, depth)
+    return out
+
+
 def _hud_live_skeleton(now):
     """第一次快读早于首轮 _publish 时的骨架，字段与 _state 对齐。"""
     return {
@@ -106,6 +194,8 @@ def _hud_live_skeleton(now):
         "warehouse_log": None,
         "free_slots": None,
         "stats": {},
+        "speed_ups": None,
+        "plan": [],
     }
 
 
@@ -292,6 +382,8 @@ class NervousRunner(object):
         self._live_ts = 0.0
         self._last_hp = None
         self._dead_flag = False
+        # 当前计划步骤快照。只在 _act 里推进，_state 只读地附到 HUD。
+        self._active_plan = {"steps": [], "active_idx": -1}
 
     def run(self):
         last_result = None
@@ -472,13 +564,16 @@ class NervousRunner(object):
     def _act(self, obs, cycles, decision, last_result):
         plan = decision.get("plan") if isinstance(decision, dict) else None
         if not isinstance(plan, list) or not plan:
+            # 新一轮没有计划，就别让上一轮的面包屑继续亮着。
+            self._active_plan = {"steps": [], "active_idx": -1}
             return []
+        steps = [step for step in plan if isinstance(step, dict)]
+        self._begin_plan(steps)
         results = []
-        for step in plan:
-            if not isinstance(step, dict):
-                continue
+        for idx, step in enumerate(steps):
             tool = str(step.get("tool") or "")
             args = step.get("args") if isinstance(step.get("args"), dict) else {}
+            self._mark_plan(idx, "active")
             try:
                 res = self.cerebellum.run_macro(tool, args)
             except Exception as exc:
@@ -490,17 +585,56 @@ class NervousRunner(object):
             view["args"] = dict(args)
             results.append(view)
             fresh = self._observe() or obs
+            # 这里先发布：HUD 上能同时看到前几步 ✓ 和当前步 ▶。
             self._publish(
                 fresh, cycles, kind="macro", tool=tool, args=args,
                 result=view, thought=(decision or {}).get("thought"),
                 decision=decision, reflex=view.get("reflex"),
             )
+            done = bool(view.get("ok")) and str(view.get("stop_reason") or "") == "DONE"
+            self._mark_plan(idx, "done" if done else "failed")
             # 每个宏之后立刻把快读攒下的急性变化交给海马体，不攒到下一轮。
             self._note_step(fresh, reflex=view.get("reflex"), result=view)
             # 死了或宏没做完都不再派下一步，主循环统一收尾。
             if self._dead_flag or view["stop_reason"] != "DONE":
                 break
         return results
+
+    def _begin_plan(self, steps):
+        """开一轮新计划：全部 pending，执行到哪一步再点哪一步的灯。"""
+        rows = []
+        for step in steps or []:
+            if not isinstance(step, dict):
+                continue
+            rows.append({
+                "tool": str(step.get("tool") or "")[:40],
+                "args": _hud_args(step.get("args")),
+                "status": "pending",
+            })
+        self._active_plan = {"steps": rows, "active_idx": -1}
+        return self._active_plan
+
+    def _mark_plan(self, idx, status):
+        ap = self._active_plan if isinstance(getattr(self, "_active_plan", None), dict) else None
+        if ap is None:
+            return
+        steps = ap.get("steps")
+        if not isinstance(steps, list) or not (0 <= idx < len(steps)):
+            return
+        if status not in ("active", "done", "failed", "pending"):
+            status = "pending"
+        steps[idx]["status"] = status
+        ap["active_idx"] = idx if status == "active" else -1
+
+    def _finish_plan(self, kind):
+        """done/escalate 是终态，别让 HUD 一直亮着 ▶。"""
+        ap = self._active_plan if isinstance(getattr(self, "_active_plan", None), dict) else None
+        if ap is None:
+            return
+        for row in ap.get("steps") or []:
+            if isinstance(row, dict) and row.get("status") == "active":
+                row["status"] = "done" if kind == "done" else "failed"
+        ap["active_idx"] = -1
 
     def _stall_cycle(self, results):
         if not results:
@@ -512,6 +646,8 @@ class NervousRunner(object):
 
     def _publish(self, obs, cycle, kind, thought=None, decision=None,
                  tool=None, args=None, result=None, reflex=None):
+        if kind in ("done", "escalate"):
+            self._finish_plan(kind)
         state = self._state(
             obs, cycle, kind, thought, decision, tool, args, result, reflex,
         )
@@ -555,6 +691,9 @@ class NervousRunner(object):
             scene = obs.get("scene_kind") or obs.get("scene")
             if scene:
                 state["scene"] = scene
+            # 计划与移速也随快读刷新，长宏执行中 HUD 不会停在旧步骤上。
+            state["plan"] = self._hud_plan_rows()
+            state["speed_ups"] = self._hud_speed_ups()
             state["live_ts"] = now
             _dump_atomic(path, state)
             return True
@@ -680,6 +819,38 @@ class NervousRunner(object):
         )
         return self._summary(False, "PLAYER_DEAD", cycles)
 
+    def _hud_plan_rows(self):
+        """只读副本。HUD 拿到的永远不是内部列表的引用。"""
+        rows = []
+        active_plan = getattr(self, "_active_plan", None)
+        if isinstance(active_plan, dict):
+            for row in active_plan.get("steps") or []:
+                if not isinstance(row, dict):
+                    continue
+                status = str(row.get("status") or "pending")
+                if status not in ("done", "active", "pending", "failed"):
+                    status = "pending"
+                args = row.get("args")
+                rows.append({
+                    "tool": str(row.get("tool") or ""),
+                    "args": dict(args) if isinstance(args, dict) else {},
+                    "status": status,
+                })
+        return rows
+
+    def _hud_speed_ups(self):
+        """移速只读，取不到就是 None，绝不因为 HUD 抛异常。"""
+        pace = getattr(getattr(self.cerebellum, "move_skill", None), "speed_ups", None)
+        if pace is None or isinstance(pace, bool):
+            return None
+        try:
+            value = float(pace)
+        except (TypeError, ValueError):
+            return None
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        return round(value, 2)
+
     def _state(self, obs, cycle, kind, thought, decision, tool, args, result, reflex):
         obs = obs if isinstance(obs, dict) else {}
         hip = self.hippocampus
@@ -720,16 +891,21 @@ class NervousRunner(object):
         except (TypeError, ValueError):
             warehouse_log = None
         reflex_view = _reflex_view(reflex if reflex is not None else (result or {}).get("reflex"))
+        if reflex_view:
+            reflex_view = dict(reflex_view)
+            reflex_view["reason"] = _scrub_secret(reflex_view.get("reason"), 240)
         macro = None
         if tool or result:
             macro = {
                 "tool": tool or (result or {}).get("tool"),
-                "args": dict(args or {}),
+                "args": _safe_args(args),
                 "stop_reason": None if not result else result.get("stop_reason"),
                 "ok": None if not result else result.get("ok"),
-                "summary": None if not result else result.get("summary"),
+                "summary": None if not result else _scrub_secret(result.get("summary"), 240),
             }
         decision = decision if isinstance(decision, dict) else {}
+        plan_rows = self._hud_plan_rows()
+        speed_ups = self._hud_speed_ups()
         return {
             "version": 2,
             "ts": time.time(),
@@ -757,7 +933,7 @@ class NervousRunner(object):
             },
             "waterline": brief,
             "waterlines": wl if isinstance(wl, dict) else {},
-            "thought": str(thought or decision.get("thought") or "")[:240],
+            "thought": _scrub_secret(thought or decision.get("thought") or "", 240),
             "status": decision.get("status"),
             "source": decision.get("source"),
             "stage": tool or (reflex_view or {}).get("action") or kind,
@@ -767,23 +943,28 @@ class NervousRunner(object):
             "warehouse_log": warehouse_log,
             "free_slots": obs.get("bag_free_slots", obs.get("free_slots")),
             "stats": stats,
+            "speed_ups": speed_ups,
+            "plan": plan_rows,
         }
 
     def _event(self, state, kind, tool, args, result, reflex):
         goal = state.get("goal") or {}
         clock = state.get("clock") or {}
         reflex_view = state.get("reflex")
+        summary = (None if not result else result.get("summary")) or (
+            (reflex_view or {}).get("reason")
+        )
+        if summary is not None:
+            summary = _scrub_secret(summary, 240)
         return {
             "ts": state.get("ts"),
             "cycle": state.get("cycle"),
             "kind": kind,
             "tool": tool,
-            "args": dict(args or {}),
+            "args": _safe_args(args),
             "stop_reason": None if not result else result.get("stop_reason"),
             "ok": None if not result else result.get("ok"),
-            "summary": (None if not result else result.get("summary")) or (
-                (reflex_view or {}).get("reason")
-            ),
+            "summary": summary,
             "thought": state.get("thought"),
             "status": state.get("status"),
             "source": state.get("source"),
