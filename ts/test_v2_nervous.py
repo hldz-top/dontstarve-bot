@@ -6204,6 +6204,66 @@ class HomeBagWakeupTests(unittest.TestCase):
         self.assertEqual(world.taps, [])
 
 
+class SandboxBagWakeupTests(unittest.TestCase):
+    """进沙盒后主背包也是懒加载：确认进沙盒后再开合一次背包唤醒 slot 0..9。"""
+
+    def test_enter_sandbox_wakes_lazy_bag_after_confirm(self):
+        taps, sleeps = [], []
+        orig_sleep, orig_time = SP.time.sleep, SP.time.time
+        clock = {"t": 1000.0}
+
+        def _sleep(sec):
+            sleeps.append(sec)
+            clock["t"] = clock["t"] + float(sec or 0.0)
+
+        SP.time.sleep = _sleep
+        SP.time.time = lambda: clock["t"]
+        try:
+            n = {"fast": 0}
+
+            def read_fast():
+                n["fast"] += 1
+                if n["fast"] == 1:
+                    return {
+                        "scene_kind": "home", "zone_id": 7,
+                        "position": [0.0, 0.0, 0.0], "in_world": True,
+                    }
+                # 沙盒和家园同 zone：靠 scene_kind 直接确认，同回城一样还要唤醒背包。
+                return {
+                    "scene_kind": "sandbox", "zone_id": 7,
+                    "position": [4.0, 0.0, 9.0], "in_world": True,
+                }
+
+            skill = SP.EnterSandboxSkill(
+                run_fn=lambda name: None,
+                tap_fn=lambda x, y: taps.append((x, y)),
+                coords={
+                    "sandbox_bell": {"x": 1, "y": 2, "verified": True},
+                    "btn_bag": {"x": 900, "y": 60, "verified": True},
+                    "panel_close": {"x": 2330, "y": 60, "verified": True},
+                },
+                read_fast_fn=read_fast,
+                read_full_fn=lambda: {"scene_kind": "sandbox", "zone_id": 7},
+                settle_s=0.6,
+            )
+            got = skill.execute(
+                snap={"scene_kind": "home", "position": [0.0, 0.0, 0.0]},
+            )
+        finally:
+            SP.time.sleep = orig_sleep
+            SP.time.time = orig_time
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertEqual(got.delta, {"entered_sandbox": 1})
+        # 淡入先等 1.5s，再开、等 0.8s、关、等 0.4s，与 _wait_home 同款节奏。
+        self.assertIn(1.5, sleeps)
+        self.assertIn(0.8, sleeps)
+        self.assertIn(0.4, sleeps)
+        # 开合一次背包：先 btn_bag 再 panel_close，不能只开不关。
+        bag_close = [t for t in taps if t in ((900, 60), (2330, 60))]
+        self.assertEqual(bag_close, [(900, 60), (2330, 60)])
+
+
 class _LazyHomeWorld(object):
     """家园背包懒加载：第一次只读到装备格，开合一次后才吐出主背包那 9 格。"""
 

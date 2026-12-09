@@ -3398,6 +3398,16 @@ class EnterSandboxSkill:
             if self._sandbox_confirmed(
                 last, before_zone, before_pos, saw_loading, poll_i, jumped,
             ):
+                # 沙盒淡入还没走完就点背包，主背包 slot 0..9 会懒加载漏读：
+                # spear / shovel / flint 和第一组 cutgrass 全在 0..9。与回家同款开合一次唤醒。
+                time.sleep(1.5)
+                bag_ok, bag_xy = _verified_xy(self.coords, "btn_bag")
+                close_ok, close_xy = _verified_xy(self.coords, "panel_close")
+                if self.tap_fn and bag_ok and close_ok:
+                    _tap(self.tap_fn, bag_xy)
+                    time.sleep(0.8)
+                    _tap(self.tap_fn, close_xy)
+                    time.sleep(0.4)
                 return _res(
                     True, "OK", "已进入沙盒", False,
                     delta={"entered_sandbox": 1}, next_panel=None, t0=t0,
