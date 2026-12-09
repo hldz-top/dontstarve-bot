@@ -444,12 +444,24 @@ def tool_durability(obs):
 
 
 def nearby_summary(snap):
-    """视野分类计数 + 最近距离。同一单位只计一次。"""
+    """视野分类计数 + 最近距离。同一单位只计一次。
+
+    有 choppable_trees 时，树按小脑同一个口径（skill_pack.safe_choppable_trees）
+    剔除敌怪/巢穴 10 格禁区里的危险树：皮层就不会看到「5 棵可砍」被骗去砍一片
+    砍不得的蜘蛛林。没有这个字段的老快照仍走原逻辑。
+    """
     import domain_kb as D
     import skill_pack as SP
     buckets = {key: {"count": 0, "nearest_dist": None} for key in _SUMMARY_KEYS}
     if not isinstance(snap, dict):
         return buckets
+    safe_tree_keys = None
+    if isinstance(snap.get("choppable_trees"), list):
+        safe_tree_keys = {
+            _unit_key(unit)
+            for unit in SP.safe_choppable_trees(snap)
+            if isinstance(unit, dict)
+        }
     seen = set()
     for source in (
         "nearby", "choppable_trees", "diggable_stumps", "hostiles",
@@ -467,6 +479,8 @@ def nearby_summary(snap):
             seen.add(key)
             kind = _classify(unit, source, D, SP)
             if not kind:
+                continue
+            if kind == "trees" and safe_tree_keys is not None and key not in safe_tree_keys:
                 continue
             _bump(buckets[kind], _dist(unit))
     return buckets

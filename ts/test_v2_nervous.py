@@ -499,7 +499,9 @@ def _sandbox_world():
     dead = {"id": 10, "prefab": "grass_withered", "actions": [8], "dist": 0.4, "x": 0, "z": 0}
     rock = {"id": 11, "prefab": "rock1", "actions": [5], "dist": 2.0, "x": 8, "z": 8}
     bare_carrot = {"id": 12, "prefab": "carrot", "dist": 0.8, "x": 1, "z": 1}
-    spider = {"id": 14, "prefab": "spider", "dist": 7.0, "hostile": True, "x": 6, "z": 6}
+    # 蜘蛛放到 10 格禁区外：本 fixture 校验的是分类计数与最近距离，
+    # 危险树过滤由 test_nearby_summary_zero_trees_inside_danger_zone 单独覆盖。
+    spider = {"id": 14, "prefab": "spider", "dist": 7.0, "hostile": True, "x": 40, "z": 40}
     hound = {"id": 13, "prefab": "hound", "dist": 9.0, "cls": "UnitCreature"}
     canary = {"id": 99, "prefab": "CANARY_NEARBY_UNIT", "dist": 1.1, "x": 3, "z": 3}
     nearby = [
@@ -593,6 +595,35 @@ class SensoryTests(unittest.TestCase):
         self.assertEqual(home_calls, [])
         self.assertIsNone(home_obs["time_phase"])
         self.assertIsNone(home_obs["clock"])
+
+    def test_nearby_summary_zero_trees_inside_danger_zone(self):
+        """皮层看到的 trees 计数必须和小脑同一口径：禁区里的树不算可砍。"""
+        nest = {
+            "id": 90, "prefab": "spiderden", "cls": "UnitCampItem",
+            "actions": [6], "dist": 6.0, "x": 0.0, "z": 0.0,
+        }
+        coords = ((1, 1), (2, -2), (-3, 1), (4, 3), (-1, -4))
+        trees = [
+            {"id": i, "prefab": "evergreen", "actions": [5],
+             "dist": 2.0 + i, "x": float(dx), "z": float(dz)}
+            for i, (dx, dz) in enumerate(coords, 1)
+        ]
+        snap = {
+            "scene_kind": "sandbox", "position": [20.0, 0.0, 20.0],
+            "nearby": [nest], "hostile_nests": [nest],
+            "choppable_trees": list(trees),
+        }
+        summary = sensory.nearby_summary(snap)
+        self.assertEqual(summary["trees"], {"count": 0, "nearest_dist": None})
+        self.assertEqual(summary["nests"]["count"], 1)
+        # 禁区外再放一棵：只数安全那棵，证明不是一刀切清零。
+        safe_tree = {
+            "id": 99, "prefab": "evergreen", "actions": [5],
+            "dist": 6.0, "x": 40.0, "z": 30.0,
+        }
+        snap["choppable_trees"] = list(trees) + [safe_tree]
+        summary_safe = sensory.nearby_summary(snap)
+        self.assertEqual(summary_safe["trees"], {"count": 1, "nearest_dist": 6.0})
 
     def test_brief_drops_raw_arrays_and_keeps_signals(self):
         full = _sandbox_world()
@@ -1452,6 +1483,55 @@ class CerebellumTests(unittest.TestCase):
         self.assertGreaterEqual(hip_r.stats["swept"].get("cutgrass", 0), 1)
         self.assertLess(waterline.carried_count(replen.snap, "flint"), 21)
         self.assertTrue(move_r.calls)
+
+    def test_explore_forest_keeps_walking_when_trees_all_in_danger_zone(self):
+        """Run #9 Cycle 12~19：5 棵活树全在蜘蛛巢 10 格禁区里。
+
+        旧口径直接数 choppable_trees，step 0 就报「发现活树林 5 棵」，皮层
+        转头调 harvest_forest 又被 woodcut 判 NO_TARGET，两个宏原地乒乓。
+        现在必须真的往前探，且绝不把这片危险林记成安全地标。
+        """
+        nest = {
+            "id": 90, "prefab": "spiderden", "cls": "UnitCampItem",
+            "actions": [6], "dist": 30.0, "x": 0.0, "z": 0.0,
+        }
+        trees = [
+            _tree(1, 2, 1), _tree(2, 3, -2), _tree(3, -2, 3),
+            _tree(4, 4, 4), _tree(5, -4, 1),
+        ]
+        world = _World(_sandbox(
+            position=[20.0, 0.0, 20.0], nearby=[nest],
+            hostile_nests=[nest], choppable_trees=trees,
+        ))
+        move = _Move(world)
+        cb, hip = _cb(world, {}, move=move, now=1000.0)
+        self.assertEqual(cb._safe_tree_count(world.snap), 0)
+        got = cb.explore_and_replenish(mode="forest", max_steps=4)
+        self.assertEqual(got.stop_reason, "NO_TARGET")
+        self.assertNotIn("发现活树林", str(got.summary))
+        self.assertGreaterEqual(
+            len(move.calls), 2, "危险林不该让角色站在原地空转",
+        )
+        self.assertEqual(hip.forests, [])
+
+    def test_explore_forest_done_when_three_trees_far_from_danger(self):
+        """3 棵活树离敌怪/巢穴 >15 格：照旧在 step 0 识别成安全活树林。"""
+        nest = {
+            "id": 90, "prefab": "spiderden", "cls": "UnitCampItem",
+            "actions": [6], "dist": 30.0, "x": 40.0, "z": 40.0,
+        }
+        trees = [_tree(1, 5, 5), _tree(2, 7, 8), _tree(3, 4, -6)]
+        world = _World(_sandbox(
+            nearby=[nest], hostile_nests=[nest], choppable_trees=trees,
+        ))
+        move = _Move(world)
+        cb, hip = _cb(world, {}, move=move, now=1000.0)
+        self.assertEqual(cb._safe_tree_count(world.snap), 3)
+        got = cb.explore_and_replenish(mode="forest", max_steps=4)
+        self.assertEqual(got.stop_reason, "DONE")
+        self.assertEqual(got.summary, "发现活树林 3 棵")
+        self.assertEqual(move.calls, [])
+        self.assertEqual([row["trees"] for row in hip.forests], [3])
 
     def test_replenish_picks_visible_19_forest_stays_at_8(self):
         visible = _unit(1, "flint", 19, 0, 19.0)

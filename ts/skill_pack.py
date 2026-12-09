@@ -517,6 +517,39 @@ def point_in_danger(pt_xz, zones):
     return False
 
 
+def safe_choppable_trees(snap, radius=WOOD_DANGER_RADIUS):
+    """视野里能安全砍的活树：可砍树里刨掉敌怪/巢穴 radius 格禁区内的那批。
+
+    纯读、无副作用，给皮层/小脑/感官共用同一套判定，避免「小脑说全是危险树、
+    皮层却数到 5 棵」的原地乒乓。没有 x/z 的极简离线 mock 画不出圆，只要不进
+    禁区就保留，绝不误杀旧快照里的无坐标树。
+    """
+    if not isinstance(snap, dict):
+        return []
+    rows = snap.get("choppable_trees")
+    if not isinstance(rows, list):
+        return []
+    import domain_kb as D
+    zones = collect_danger_zones(snap, radius=radius)
+    out = []
+    for unit in rows:
+        if not isinstance(unit, dict):
+            continue
+        if not D.is_choppable_tree(unit):
+            continue
+        if zones:
+            xyz = _xyz(unit)
+            if xyz is not None:
+                try:
+                    pt = (float(xyz[0]), float(xyz[2]))
+                except (TypeError, ValueError):
+                    pt = None
+                if pt is not None and point_in_danger(pt, zones):
+                    continue
+        out.append(unit)
+    return out
+
+
 def _seg_point_dist(ax, az, bx, bz, px, pz):
     """点到线段的最短距离。"""
     dx = bx - ax

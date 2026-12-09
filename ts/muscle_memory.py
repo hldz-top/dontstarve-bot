@@ -1037,8 +1037,9 @@ class Cerebellum(object):
                     reflex=got.get("reflex"), steps=steps,
                 )
             obs = got.get("obs") or obs
-            trees = obs.get("choppable_trees") or []
-            n_trees = len(trees) if isinstance(trees, list) else 0
+            # 只登记安全活树林。全在敌怪/巢穴 10 格禁区里时按 0 棵处理，
+            # 绝不把危险蜘蛛林记成地标，皮层也就不会反复被骗来砍同一片。
+            n_trees = self._safe_tree_count(obs)
             if self.hippocampus is not None:
                 self.hippocampus.record_forest(obs.get("position"), n_trees, now=self._now())
             if self.explorer is not None:
@@ -1513,9 +1514,8 @@ class Cerebellum(object):
             if scene and scene != "sandbox":
                 # 一刷发现已经不在沙盒（被撤离或回城），别再捡也别再记。
                 return True
-            # 开雾顺手记树林。黑夜只登记，绝不砍树。
-            trees = obs.get("choppable_trees") or []
-            n_trees = len(trees) if isinstance(trees, list) else 0
+            # 开雾顺手记安全树林。黑夜只登记，绝不砍树；危险树一片也不记。
+            n_trees = self._safe_tree_count(obs)
             if self.hippocampus is not None and hasattr(self.hippocampus, "record_forest"):
                 self.hippocampus.record_forest(obs.get("position"), n_trees, now=self._now())
             if self.explorer is not None:
@@ -1792,9 +1792,12 @@ class Cerebellum(object):
             obs["hp_drop"] = drop
         return obs
 
+    def _safe_tree_count(self, obs):
+        """刨掉敌怪/巢穴 10 格禁区后还能砍的活树数。0 就是没有安全林。"""
+        return len(skill_pack.safe_choppable_trees(obs))
+
     def _explore_done(self, obs, mode, focus):
-        trees = obs.get("choppable_trees") or []
-        n_trees = len(trees) if isinstance(trees, list) else 0
+        n_trees = self._safe_tree_count(obs)
         if mode == "forest" and n_trees >= 2:
             if self.hippocampus is not None:
                 self.hippocampus.record_forest(obs.get("position"), n_trees, now=self._now())
