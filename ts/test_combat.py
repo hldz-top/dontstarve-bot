@@ -75,7 +75,10 @@ class CombatConstantsTests(unittest.TestCase):
         self.assertEqual(combat.FIGHT_ARMOR_PREFABS, ("armorwood", "armorgrass"))
         self.assertEqual(combat.ARMOR_REPLENISH_DUR, 50.0)
         self.assertEqual(combat.URGENT_ESCAPE_HP, 60.0)
-        self.assertEqual(combat.URGENT_FAST_RADIUS, 5.0)
+        self.assertEqual(combat.URGENT_FAST_RADIUS, 12.0)
+        self.assertEqual(combat.BLIND_TREEGUARD_DROP, 40.0)
+        self.assertEqual(muscle_memory._URGENT_FAST_RADIUS,
+                         combat.URGENT_FAST_RADIUS)
         for prefab in ("leif", "leif_sparse", "treeguard", "frog", "spider",
                        "spider_warrior", "tentacle", "deerclops", "bearger",
                        "dragonfly", "crawlinghorror", "terrorbeak"):
@@ -201,26 +204,60 @@ class EvaluateCombatGateTests(unittest.TestCase):
 
 
 class ShouldUrgentEscapeTests(unittest.TestCase):
-    """树精一巴掌 -49 时不能站桩读条：hp>60 且 5 格无高速怪 → 先跑 15 格。"""
+    """逃跑分级：12 格内高速怪绝不徒步赛跑；盲掉血中轻伤原地读条，重击才先跑 15 格。"""
 
     def test_treeguard_hit_at_91_hp_is_not_urgent(self):
         obs = _combat_obs(
             hp=91, hp_drop=49,
             hostiles=[_unit("treeguard", 6.0, 5.0, 3.0, uid=1)],
         )
+        # 慢怪有坐标：先反向跑 15 格，别站桩读条挨第二掌。
         self.assertFalse(combat.should_urgent_escape(obs))
-        # nearby 还没刷新出树精坐标，只剩掉血本身：同样不算紧急，先跑 15 格。
-        self.assertFalse(combat.should_urgent_escape(_combat_obs(hp=140, hp_drop=20)))
+
+    def test_blind_light_drop_goes_home_without_running(self):
+        # 视野全盲、只掉 20（不知道谁咬的）：不盲挑方向跑，原地读条回家。
+        self.assertTrue(combat.should_urgent_escape(
+            _combat_obs(hp=140, hp_drop=20, hostiles=[], nearby=[])))
+        # act params 里的单次掉血同样算数。
+        self.assertTrue(combat.should_urgent_escape(
+            _combat_obs(hp=140, hostiles=[], nearby=[]),
+            {"action": "escape_home", "params": {"hp_drop": 20}}))
+        # 真机路径传的是 ReflexAction 而不是 dict，也要读到 params.hp_drop。
+        self.assertTrue(combat.should_urgent_escape(
+            _combat_obs(hp=140, hostiles=[], nearby=[]),
+            reflex_shield.ReflexAction(
+                "R0", "escape_home", {"hp_drop": 20}, "沙盒保命：突发掉血 -20")))
+        # 快照 5 / params 49 取较大值：按重击处理，先跑 15 格。
+        self.assertFalse(combat.should_urgent_escape(
+            _combat_obs(hp=91, hp_drop=5, hostiles=[], nearby=[]),
+            {"params": {"hp_drop": 49}}))
+
+    def test_blind_heavy_hit_still_pulls_back_first(self):
+        # 树精无甲重拍特征（≥40）且视野还没刷新：先反向拉开 15 格防连拍。
+        self.assertFalse(combat.should_urgent_escape(
+            _combat_obs(hp=91, hp_drop=49, hostiles=[], nearby=[])))
+
+    def test_slow_hostile_with_coords_still_flees_first(self):
+        # 视野里明确有慢速树精/蜘蛛、12 格内无高速怪、hp>60：先反向拉开 15 格。
+        self.assertFalse(combat.should_urgent_escape(_combat_obs(
+            hp=140, hostiles=[_unit("spider", 7.0, 7.0, 0.0, uid=1)])))
+        self.assertFalse(combat.should_urgent_escape(_combat_obs(
+            hp=91, hp_drop=20,
+            hostiles=[_unit("treeguard", 6.0, 5.0, 3.0, uid=1)])))
 
     def test_low_hp_is_urgent(self):
         self.assertTrue(combat.should_urgent_escape(_combat_obs(hp=55)))
         self.assertTrue(combat.should_urgent_escape(_combat_obs(hp=60)))
-        self.assertFalse(combat.should_urgent_escape(_combat_obs(hp=61)))
+        self.assertFalse(combat.should_urgent_escape(
+            _combat_obs(hp=61, hostiles=[], nearby=[])))
 
     def test_close_hound_is_urgent_far_hound_is_not(self):
-        close = _combat_obs(hp=140, hostiles=[_unit("hound", 3.5, 3.5, 0.0, uid=1)])
+        # 12 格内猎犬跑不过：直接读条回家，别边跑边挨咬。
+        close = _combat_obs(hp=140, hostiles=[_unit("hound", 7.0, 7.0, 0.0, uid=1)])
         self.assertTrue(combat.should_urgent_escape(close))
-        far = _combat_obs(hp=140, hostiles=[_unit("hound", 7.0, 7.0, 0.0, uid=1)])
+        edge = _combat_obs(hp=140, hostiles=[_unit("hound", 12.0, 12.0, 0.0, uid=1)])
+        self.assertTrue(combat.should_urgent_escape(edge))
+        far = _combat_obs(hp=140, hostiles=[_unit("hound", 14.0, 14.0, 0.0, uid=1)])
         self.assertFalse(combat.should_urgent_escape(far))
 
     def test_fast_hostile_without_dist_uses_position(self):
@@ -228,11 +265,11 @@ class ShouldUrgentEscapeTests(unittest.TestCase):
         self.assertTrue(combat.should_urgent_escape(obs))
 
     def test_close_tallbird_is_urgent_no_foot_race(self):
-        # Run #11：高脚鸟实测跑得比人快、单口 50 伤。5 格内直接读条回家，别徒步赛跑。
-        close = _combat_obs(hp=110, hostiles=[_unit("ds_tallbird_basic", 4.5, 4.5, 0.0, uid=1)])
+        # Run #11b：高脚鸟实测跑得比人快、单口 50 伤。12 格内直接读条回家，别徒步赛跑。
+        close = _combat_obs(hp=110, hostiles=[_unit("ds_tallbird_basic", 7.0, 7.0, 0.0, uid=1)])
         self.assertTrue(combat.should_urgent_escape(close))
-        # 5 格外不再算紧急：110 血高于 60 的读条线，先反向拉开距离。
-        far = _combat_obs(hp=110, hostiles=[_unit("ds_tallbird_basic", 7.0, 7.0, 0.0, uid=1)])
+        # 14 格已超出 12 格警戒圈，且满血：先反向拉开距离。
+        far = _combat_obs(hp=140, hostiles=[_unit("ds_tallbird_basic", 14.0, 14.0, 0.0, uid=1)])
         self.assertFalse(combat.should_urgent_escape(far))
 
 
@@ -445,6 +482,19 @@ class FleeFromDangerTests(unittest.TestCase):
         self.assertFalse(dest[0] > 1.0 and abs(dest[2]) < 8.0)
         self.assertAlmostEqual(
             math.hypot(dest[0], dest[2]), 15.0, places=3)
+
+    def test_blind_light_bleed_goes_home_without_walking(self):
+        # 视野全盲 + 掉 20：不知道谁咬的，不盲跑 15 格，直接原地读条回家。
+        snap = _sandbox(hp=140, hp_drop=20, nearby=[])
+        move = _Move(_World(snap))
+        cb, _world = _cerebellum(snap, move)
+        cb._escape(snap, act={
+            "rule_id": "R0", "action": "escape_home",
+            "reason": "沙盒保命：突发掉血 -20",
+            "params": {"hp_drop": 20},
+        })
+        self.assertEqual(move.calls, [])
+        self.assertEqual(cb.registry.get("escape_home").calls, 1)
 
     def test_escape_runs_before_going_home_on_treeguard_hit(self):
         snap = _sandbox(hp=91, hp_drop=49, nearby=[])

@@ -3744,9 +3744,9 @@ class PlanALiveSyncTests(unittest.TestCase):
         self.assertFalse(got.ok)
         self.assertEqual(got.stop_reason, "REFLEX")
         self.assertEqual(got.steps, 1)
-        # 掉血后按新脱战策略：先反向拉 15 格（最多 3 步）再读条回家，
-        # 绝不站在原地读条挨第二口。原路那 1 步 + 脱战 3 步。
-        self.assertGreaterEqual(len(swipes), 2)
+        # 掉血后按新脱战策略：视野里没有已知敌怪，20 点盲伤不盲目徒步拉 15 格，
+        # 直接原地读条回家，避免撞进看不见的高脚鸟/猎犬怀里。只剩原路那 1 步。
+        self.assertEqual(len(swipes), 1)
         self.assertEqual(len(escape.calls), 1)
         self.assertGreaterEqual(hip.stats["escapes"], 1)
         # 快读把三维同步回 obs，掉血立刻可判。

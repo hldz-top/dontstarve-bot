@@ -58,11 +58,11 @@ _THREAT_NEAR_RADIUS = 14.0
 _FLEE_JUMP = 15.0
 # 赶路撞进禁区时的绕行角度：先缓后急、先右后左。
 _DETOUR_ANGLES = (60.0, -60.0, 90.0, -90.0)
-# 极速脱战红线：血 ≤60、或 5 格内已有跑得比人快的猎犬，直接读条回家。
-# 判断在 combat.should_urgent_escape。突发掉血本身不算紧急：树精一巴掌约 50 血但
-# 走得极慢，hp 还有 90 多时先反向拉 15 格脱离攻击范围，再安全读条回家。
+# 极速脱战红线：血 ≤60、或 12 格内已有跑得比人快的猎犬/高脚鸟，直接读条回家。
+# 判断在 combat.should_urgent_escape。突发掉血：视野全盲时中轻伤（<40）也不盲跑，
+# 直接原地读条；只有 ≥40 的盲重击才按树精重拍先反向拉 15 格。
 _URGENT_HP = 60
-_URGENT_FAST_RADIUS = 5.0
+_URGENT_FAST_RADIUS = combat.URGENT_FAST_RADIUS
 # 本地开图时顺手采最多 3 件，别让探路变成搬家。
 _EXPLORE_SWEEP_PICKS = 3
 
@@ -254,7 +254,8 @@ def _has_shovel(obs):
 def _acute_drop(obs, act=None):
     """这一帧是不是突发掉血（hp_drop > 0），或反射原因里写明「突发掉血」。
 
-    树精拍一掌时 nearby 可能还没刷新出树精坐标：按掉血本身就得先跑，不能站桩读条。
+    树精重拍（单次 ≥40）时 nearby 可能还没刷新出树精坐标：按掉血本身就得先跑，
+    不能站桩读条。中轻伤则交给 combat.should_urgent_escape 判断是否原地回城。
     """
     obs = obs if isinstance(obs, dict) else {}
     params = _reflex_params(act)
@@ -1597,8 +1598,9 @@ class Cerebellum(object):
         反方向拉开约 15 格，脱离蛛网与仇恨，再走 escape_home。
         act=None 的旧调用方行为不变，只在视野里真有近敌或这一帧刚被拍掉血时多跑一段。
 
-        例外：低血 / 5 格内高速猎犬 —— 跑不过就别跑，直接读条回家。突发掉血本身
-        不再算例外：树精一掌约 50 血但走得很慢，先拉开 15 格才不会被连拍。
+        例外：低血 / 12 格内高速猎犬/高脚鸟 —— 跑不过就别跑，直接读条回家。视野
+        全盲的突发掉血也直接读条（中轻伤不知道谁咬的，盲跑 15 格容易撞进怪怀里）；
+        只有掉血 ≥40 才按树精重拍特征先拉开 15 格，防连拍。
         """
         params = _reflex_params(act)
         urgent = self._urgent_escape_now(obs, act)
@@ -1641,11 +1643,12 @@ class Cerebellum(object):
         return base
 
     def _urgent_escape_now(self, obs, act=None):
-        """跑不过就别跑：血 ≤60 或 5 格内已有高速追击怪，直接读条回家。
+        """跑不过就别跑：血 ≤60、12 格内高速追击怪、或盲掉血不重，直接读条回家。
 
-        判断的唯一事实来源是 combat.should_urgent_escape。突发掉血本身不再算紧急：
-        树精一掌约 50 血但走得极慢，hp 还剩 90 多时原地读条那几秒正好够它走上来
-        再拍一掌。这种情况返回 False，由 _escape 先反向拉开 15 格再回城。
+        判断的唯一事实来源是 combat.should_urgent_escape。视野全盲却突然掉血时：
+        单次 <40 不知道是谁咬的，盲挑方向走 15 格容易撞进看不见的高脚鸟/猎犬怀里，
+        原地读条最稳；只有 ≥40（树精无甲重拍特征）才返回 False，由 _escape 先反向
+        拉开 15 格再回城。
         """
         return combat.should_urgent_escape(
             obs if isinstance(obs, dict) else {}, act,

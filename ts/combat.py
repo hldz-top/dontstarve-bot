@@ -9,9 +9,10 @@
    攻击键已验证、12 格内只有 1~2 只强制追击堵门的猎犬系
    （hound / firehound / icehound）时，才由 CombatSkill 原地自卫反杀。
    缺任何一条都回退躲避撤离。
-3. **防树精站桩被拍死**：树精走得极慢但一掌约 50 血。只要 hp>60 且 5 格内没有
+3. **防树精站桩被拍死**：树精走得极慢但一掌约 50 血。只要 hp>60 且 12 格内没有
    高速追击怪，绝不站在原地读条回家，必须先反向跑开 15 格拉开攻击距离再读条。
-   只有 hp≤60 或 5 格内已有跑不过的猎犬时，才直接原地读条回家。
+   hp≤60、12 格内已有跑不过的猎犬/高脚鸟/暗影怪，或视野全盲却突然掉血（<40，
+   不知道谁咬的）时，才直接原地读条回家；只有掉血 ≥40 才按树精重拍特征先拉开。
 
 本模块不依赖 skill_pack（避免循环 import）：战斗用到的辅助函数在这里自持一份，
 skill_pack 反过来从这里 re-export，保证 `skill_pack.FightHostileSkill` 100% 兼容。
@@ -49,10 +50,14 @@ ATTACK_BTN = (2107, 693)
 FIGHT_ARMOR_PREFABS = ("armorwood", "armorgrass")
 # 木甲耐久低于这个红线就补造新甲：残甲被树精/猎犬一拍就碎，等于裸奔。
 ARMOR_REPLENISH_DUR = 50.0
-# 极速脱战红线：血 ≤60、或 5 格内已有跑不过的高速追击怪，直接读条回家。
-# 血 >60 且 5 格内没有高速怪时（哪怕刚被树精拍了一掌 -49），先反向拉开 15 格。
+# 极速脱战红线：血 ≤60、或 12 格内已有跑不过的高速追击怪，直接读条回家。
+# 猎犬/高脚鸟移速快于玩家，12 格内徒步拉开只会边跑边挨咬，直接读条回城最稳。
+# 血 >60 且 12 格内没有高速怪时（哪怕刚被树精拍了一掌 -49），先反向拉开 15 格。
 URGENT_ESCAPE_HP = 60.0
-URGENT_FAST_RADIUS = 5.0
+URGENT_FAST_RADIUS = 12.0
+# 视野全盲（nearby 没刷出任何 15 格内活怪）却突然掉血时，只有单次掉这么多
+# 才按「树精无甲重拍」处理、先反向拉开 15 格防连拍；中轻伤一律原地读条。
+BLIND_TREEGUARD_DROP = 40.0
 
 # 身体护甲槽（Starve.EquipType.Body）。实机 armorwood 穿戴后 bag_type=3, equip_slot=2。
 BODY_EQUIP_SLOT = 2
@@ -236,7 +241,7 @@ def _unit_dist(obs, unit):
 
 
 def _fast_hostile_near(obs, limit=URGENT_FAST_RADIUS):
-    """limit 格内有没有高速追击怪（猎犬系/暗影怪）。读不到距离按可能贴脸处理。"""
+    """limit 格内有没有高速追击怪（猎犬系/高脚鸟/暗影怪）。读不到距离按可能贴脸处理。"""
     if not isinstance(obs, dict):
         return False
     try:
@@ -259,6 +264,28 @@ def _fast_hostile_near(obs, limit=URGENT_FAST_RADIUS):
             if dist is None or dist <= limit + 1e-6:
                 return True
     return False
+
+
+def _act_hp_drop(act):
+    """反射动作里带的单次掉血量。act 可能是 dict，也可能是 ReflexAction。"""
+    if act is None:
+        return None
+    params = act.get("params") if isinstance(act, dict) else getattr(act, "params", None)
+    if isinstance(params, dict):
+        drop = _num_val(params.get("hp_drop"))
+        if drop is not None:
+            return drop
+    return _num_val(act.get("hp_drop") if isinstance(act, dict) else None)
+
+
+def _hp_drop_of(obs, act=None):
+    """这一帧的单次掉血量：快照与反射 params 取较大值，别把同轮更重的痛觉改小。"""
+    drops = []
+    if isinstance(obs, dict):
+        drops.append(_num_val(obs.get("hp_drop")))
+    drops.append(_act_hp_drop(act))
+    valid = [drop for drop in drops if drop is not None]
+    return max(valid) if valid else None
 
 
 def is_engageable_hostile(unit):
@@ -355,20 +382,29 @@ def should_urgent_escape(obs, act=None, urgent_hp=URGENT_ESCAPE_HP,
                          fast_radius=URGENT_FAST_RADIUS):
     """要不要放弃「先跑 15 格」、直接原地读条回家。
 
-    只有两种情况算紧急：
+    三种情况算紧急：
       1. hp ≤ urgent_hp（默认 60）；
-      2. fast_radius（5 格）内已有高速追击怪（猎犬系/暗影怪），跑不过。
+      2. fast_radius（12 格）内已有高速追击怪（猎犬系/高脚鸟/暗影怪），跑不过；
+      3. 视野 nearby 里没有任何 15 格内的已知活体敌怪，却突然掉血（hp_drop > 0）：
+         不知道谁咬的，别盲挑方向徒步 15 格撞进看不见的高脚鸟/猎犬怀里，
+         直接原地读条回城。单次掉血 ≥ BLIND_TREEGUARD_DROP（40）例外，那更像
+         树精无甲重拍，先反向拉开 15 格防连拍。
 
-    其余一律返回 False —— 哪怕刚被树精拍掉 49 血（hp_drop ≥ 10）。树精走得极慢，
-    站在原地读条那几秒正好够它走上来再拍一掌；先反向拉开 15 格才安全。
-    act 参数保留给旧调用方与日志（反射原因），不参与门槛判断。
+    其余一律返回 False —— 视野里明确有慢速树精/蜘蛛/角蛙且 12 格内无高速怪时，
+    站在原地读条那几秒够它再拍一掌，先反向拉开 15 格才安全。
     """
     if not isinstance(obs, dict):
         return False
     hp = _hp_of(obs)
     if hp is not None and hp <= float(urgent_hp):
         return True
-    return _fast_hostile_near(obs, fast_radius)
+    if _fast_hostile_near(obs, fast_radius):
+        return True
+    hp_drop = _hp_drop_of(obs, act)
+    if hp_drop is not None and hp_drop > 0:
+        if not active_hostiles(obs, 15.0):
+            return hp_drop < BLIND_TREEGUARD_DROP
+    return False
 
 
 def _armor_rows(obs):
