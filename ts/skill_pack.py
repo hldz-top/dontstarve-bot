@@ -2867,8 +2867,14 @@ class CraftNamedSkill:
         for mat, need in recipe.items():
             have = _count(snap, mat)
             if home and mat == "log":
-                # 家园造木甲直接拉仓库原木（2026-12-09 实机验证），仓库存量要算进来。
-                have += _warehouse_count(snap, "log") or 0
+                if isinstance(snap.get("warehouse"), dict):
+                    # 家园造木甲直接拉仓库原木（2026-12-09 实机验证），仓库存量要算进来。
+                    have += _warehouse_count(snap, "log") or 0
+                elif self.prefab == "armorwood":
+                    # 刚回城还没点开仓库：warehouse 是懒加载的 None，存量未知，
+                    # 不能当成 0 根把木甲提前拦死。交给制作面板直接拉仓库，
+                    # 按钮真灰了会自然失败并收起面板，比裸奔出门安全。
+                    continue
             try:
                 need_n = int(need)
             except (TypeError, ValueError):

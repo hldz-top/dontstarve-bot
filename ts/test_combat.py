@@ -11,11 +11,13 @@ import unittest
 from unittest import mock
 
 import combat
+import cortex
 import domain_kb
 import hippocampus
 import muscle_memory
 import nightwatch
 import reflex_shield
+import run_brain
 import skill_base as SB
 import skill_pack
 
@@ -798,6 +800,182 @@ class CombatSkillTests(unittest.TestCase):
         self.assertEqual(live.get("fight_hostile").swing_sleep,
                          combat.FIGHT_SWING_SLEEP)
         self.assertIsNotNone(live.get("equip").grab_fn)
+
+
+def _safe_sandbox(hp=140):
+    """没有威胁、三维正常的沙盒快照。脊髓不该在这上面出手。"""
+    return {
+        "scene_kind": "sandbox",
+        "hp": hp,
+        "hunger": 160,
+        "sanity": 140,
+        "time_phase": "day",
+        "panel": None,
+        "hostiles": [],
+        "nearby": [],
+        "position": [0.0, 0.0, 0.0],
+        "inventory": {"spear": 1, "armorwood": 1, "axe": 1, "log": 0},
+        "equipped": {"prefab": "axe", "dur": 60},
+        "bag_free_slots": 8,
+    }
+
+
+class _ScriptedSens(object):
+    def __init__(self, snaps):
+        self.snaps = [dict(snap) for snap in snaps]
+        self.calls = 0
+
+    def observe(self, force=False, ttl=8.0, check_clock=True):
+        idx = min(self.calls, len(self.snaps) - 1)
+        self.calls += 1
+        # 每轮给一份新的 dict，回写的 hp_drop 不泄漏到下一轮。
+        return dict(self.snaps[idx])
+
+
+class _ShieldOnlyCerebellum(object):
+    """只保留脊髓检查：证明跑者把痛觉写进 obs 后才交班，不碰其它宏。"""
+
+    def __init__(self, shield):
+        self.shield = shield
+        self.seen = []
+        self.actions = []
+
+    def _check_reflex(self, obs):
+        self.seen.append(dict(obs))
+        act = self.shield.evaluate(obs)
+        if act is not None:
+            self.actions.append(act)
+        return act
+
+    def drain_live_events(self):
+        return []
+
+
+class _CountingCortex(object):
+    def __init__(self):
+        self.calls = 0
+
+    def think(self, obs, hippocampus, sensory=None, last_result=None):
+        self.calls += 1
+        return {"thought": "探图", "status": "continue", "plan": [], "source": "fake"}
+
+
+class CrossCycleHpDropTests(unittest.TestCase):
+    """Run #9c 复盘：第 4 轮结束到第 5 轮开局之间被咬掉 40 血，不能放给皮层。"""
+
+    def _run(self, hp_a, hp_b):
+        shield = reflex_shield.ReflexShield()
+        cb = _ShieldOnlyCerebellum(shield)
+        brain = _CountingCortex()
+        hip = hippocampus.Hippocampus(path=False)
+        runner = run_brain.NervousRunner(
+            _ScriptedSens([_safe_sandbox(hp_a), _safe_sandbox(hp_b)]),
+            shield, hip, cb, brain,
+            hud_state_path=False, hud_events_path=False, escalation_path=False,
+            max_cycles=2, max_stalls=6, logger=lambda line: None,
+        )
+        return runner, cb, brain, hip, runner.run()
+
+    def test_cross_cycle_drop_140_to_100_is_injected_and_reflexed(self):
+        runner, cb, brain, hip, result = self._run(140, 100)
+        self.assertEqual(result["reason"], "MAX_CYCLES")
+        # 第 2 轮开局立刻看到本轮 hp_drop，脊髓 R0 接管。
+        self.assertEqual(cb.seen[1].get("hp_drop"), 40.0)
+        self.assertTrue(cb.actions)
+        act = cb.actions[0]
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+        self.assertEqual(act.params.get("hp_drop"), 40)
+        # 掉血那一轮没走到皮层；只有上一轮（140）正常慢思考了一次。
+        self.assertEqual(brain.calls, 1)
+        self.assertEqual(runner._last_hp, 100.0)
+        types = [row.get("type") for row in hip.recent_events]
+        self.assertEqual(types.count("hp_drop"), 1)
+
+    def test_small_drop_below_note_threshold_still_reaches_cortex(self):
+        runner, cb, brain, hip, result = self._run(140, 132)
+        self.assertEqual(result["reason"], "MAX_CYCLES")
+        self.assertNotIn("hp_drop", cb.seen[1])
+        self.assertEqual(cb.actions, [])
+        self.assertEqual(brain.calls, 2)
+
+
+class HomeArmorwoodLazyWarehouseTests(unittest.TestCase):
+    """刚回城还没展开仓库时 warehouse=None，不能当成 0 根木头提前拦死木甲。"""
+
+    def test_home_unknown_warehouse_does_not_block_armorwood(self):
+        snap = {
+            "scene_kind": "home",
+            "inventory": {"log": 0, "cutgrass": 6},
+            "warehouse": None,
+        }
+        skill = skill_pack.CraftNamedSkill("craft_armorwood", "armorwood")
+        self.assertIsNone(skill._short_material(snap))
+        got = skill.execute(snap=snap)
+        # 没接制造技能必然 NO_TOOL，但绝不能是「缺木头」。
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "NO_TOOL")
+
+    def test_home_known_warehouse_below_recipe_still_blocks(self):
+        snap = {
+            "scene_kind": "home",
+            "inventory": {"log": 0, "cutgrass": 6},
+            "warehouse": {"log": 2},
+        }
+        skill = skill_pack.CraftNamedSkill("craft_armorwood", "armorwood")
+        self.assertEqual(skill._short_material(snap), ("log", 2, 8))
+        got = skill.execute(snap=snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "NO_MATERIAL")
+
+
+def _home_for_gear(**over):
+    snap = {
+        "scene_kind": "home",
+        "hp": 140,
+        "hunger": 160,
+        "sanity": 140,
+        "time_phase": None,
+        "clock": None,
+        "position": [0.0, 0.0, 0.0],
+        "panel": None,
+        "hostiles": [],
+        "nearby": [],
+        "inventory": {
+            "axe": 1, "torch": 1, "spear": 1, "log": 0,
+            "cutgrass": 10, "twigs": 0, "flint": 0,
+        },
+        "equipped": {"prefab": "axe", "dur": 60},
+        "body_armor": None,
+        "warehouse": None,
+        "bag_free_slots": 10,
+        "home_level": 4,
+    }
+    snap.update(over)
+    return snap
+
+
+class HomeDepositedLogsArmorPlanTests(unittest.TestCase):
+    """仓库懒加载未知，但海马体明确记过已入库 ≥8 根时，出门前必须先补木甲。"""
+
+    def _hip(self, deposited):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_20_stacks", 400, batch_logs=140)
+        if deposited:
+            hip.record_deposit(deposited)
+        return hip
+
+    def test_plans_armorwood_first_when_deposited_logs_prove_stock(self):
+        plan = cortex.fallback_plan(_home_for_gear(), self._hip(107))
+        self.assertEqual([step["tool"] for step in plan["plan"]],
+                         ["craft_gear", "travel"])
+        self.assertEqual(plan["plan"][0]["args"]["items"], ["armorwood"])
+        self.assertEqual(plan["plan"][1]["args"]["dest"], "sandbox")
+
+    def test_no_armorwood_when_never_deposited_keeps_old_path(self):
+        plan = cortex.fallback_plan(_home_for_gear(), self._hip(0))
+        self.assertEqual([step["tool"] for step in plan["plan"]], ["travel"])
+        self.assertEqual(plan["plan"][0]["args"]["dest"], "sandbox")
 
 
 if __name__ == "__main__":

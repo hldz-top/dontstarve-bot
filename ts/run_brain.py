@@ -390,6 +390,9 @@ class NervousRunner(object):
         self.logger = logger
         self._live_ts = 0.0
         self._last_hp = None
+        # 本轮 _note_cycle_hp 已记过的跨轮掉血 (from, to)。用来和小脑的同一次
+        # hp_drop 急性事件去重，避免同一口海马体记两遍。
+        self._cycle_hp_note = None
         self._dead_flag = False
         # 当前计划步骤快照。只在 _act 里推进，_state 只读地附到 HUD。
         self._active_plan = {"steps": [], "active_idx": -1}
@@ -760,6 +763,12 @@ class NervousRunner(object):
                 if to is not None:
                     # 事件已经记过这次掉血，下一轮别再重复记一遍。
                     self._last_hp = to
+                note = getattr(self, "_cycle_hp_note", None)
+                if note is not None:
+                    sig = (_num_or_none(event.get("from")), to)
+                    if sig == note:
+                        # 同一口跨轮掉血，_note_cycle_hp 已经记过，别再记一遍。
+                        continue
             self._record_event(event)
             out.append(event)
         return out
@@ -797,20 +806,33 @@ class NervousRunner(object):
         return events
 
     def _note_cycle_hp(self, obs):
-        """宏与宏之间的掉血也要记账。走路里的 hp_drop 事件会用 to 回填 _last_hp 去重。"""
+        """宏与宏之间的掉血也要记账。走路里的 hp_drop 事件会用 to 回填 _last_hp 去重。
+
+        跨轮掉血必须当轮就写进 obs["hp_drop"]：上一轮结束到这一轮开局之间挨的
+        一口（Run #9c 第 4→5 轮 140→100）只记海马体的话，紧跟着的 _reflex 看不到
+        痛觉，hp=100>60 又没有 hp_drop，就会放行给皮层继续探图/砍树，等于把保命
+        脊髓短路。写进去之后同轮 R0 立刻接手。
+        """
         if not isinstance(obs, dict):
             return
+        self._cycle_hp_note = None
         hp = _num_or_none(obs.get("hp", obs.get("health")))
         if hp is None:
             return
         prev = self._last_hp
         if obs.get("scene_kind") == "sandbox" and prev is not None and hp < prev:
             drop = prev - hp
-            if drop >= _HP_DROP_NOTE:
+            if drop >= _HP_DROP_NOTE and hp > 0:
                 self._record_event({
                     "type": "hp_drop", "from": prev, "to": hp, "delta": -drop,
                     "scene": "sandbox",
                 })
+                # 已有更大的 hp_drop 就保留较大值，别把同轮更重的痛觉改小。
+                have = _num_or_none(obs.get("hp_drop"))
+                if have is None or drop > have:
+                    obs["hp_drop"] = float(drop)
+                # 小脑可能同时攒了同一次掉血的急性事件，用 (from,to) 去重。
+                self._cycle_hp_note = (float(prev), float(hp))
         self._last_hp = hp
 
     @staticmethod

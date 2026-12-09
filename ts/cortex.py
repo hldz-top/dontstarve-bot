@@ -50,7 +50,7 @@ SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思�
 3. 白天和黄昏都可以正常干活。黑夜降临的瞬间脊髓会自动举火把或现场续造。不要在黄昏提前停工，也不要为了躲夜逃回家（回家会暂停沙盒时间）。
 4. 砍树时如果带着铲子，小脑会自动挖树根，多拿 1 原木。燧石和树枝有闲余就顺手造铲子。已有至少 1 把高耐久斧（tool_dur.axe≥50）且需砍树时，即使燧石暂时仅 1~2 颗也优先直接 harvest_forest 砍树（小脑砍树途中会自动顺手捡燧石），绝不为凑第 3 颗燧石放弃眼前树林；只有 0 斧或最佳斧耐久<30 且原料不够续造斧时，才专程 explore_and_replenish 找燧石。
 目标完成度只看 goal.deposited_logs / goal.target_logs（本轮新入仓原木数）。warehouse_log 包含历史存量，不能把 warehouse_log 当成本轮已完成进度。
-5. 沙盒每 7 天刷一波猎犬（7 天周期）。平时尽量躲怪不打：树精/蜘蛛/角蛙/Boss 一律躲开不打。收到 recent_events 里的掉血或猎犬撤离事件，先回满休整或调整路线，不要无视危险复读同一个失败宏。家园材料够时，出门前顺手备齐 1 根长矛 + 1 件木甲：仅白天/黄昏、满血、穿木甲持长矛遭遇 1~2 只猎犬时，脊髓才交给战斗模块原地自卫反杀；黑夜、3 只以上或混入树精/蜘蛛/角蛙/Boss 仍然撤离，绝不为换矛熄火。木甲破损或耐久偏低时，回城顺手补造一件新木甲。
+5. 沙盒每 7 天刷一波猎犬（7 天周期）。平时尽量躲怪不打：树精/蜘蛛/角蛙/Boss 一律躲开不打。收到 recent_events 里的掉血或猎犬撤离事件，先回满休整或调整路线，不要无视危险复读同一个失败宏。家园材料够时，出门前顺手备齐 1 根长矛 + 1 件木甲：仅白天/黄昏、满血、穿木甲持长矛遭遇 1~2 只猎犬时，脊髓才交给战斗模块原地自卫反杀；黑夜、3 只以上或混入树精/蜘蛛/角蛙/Boss 仍然撤离，绝不为换矛熄火。木甲破损或耐久偏低时，回城顺手补造一件新木甲。在家园只要 body_armor 为空或耐久 <50 且干草 ≥6、仓库已有历史存木（goal.deposited_logs 已 ≥8，即使这次 warehouse_log 暂为 null / 仓库面板还没展开），出门前就必须先 craft_gear(["armorwood"]) 补穿木甲再 travel("sandbox")，严禁无甲出门。仓库刚回城尚未展开时 warehouse 可能是 null，不等于仓里没木头，不要因此跳补甲。
 6. 每次只输出一个 JSON 对象，不要 markdown，不要额外解释：{"thought":"简短中文思考","status":"continue"|"done"|"escalate","plan":[{"tool":"...","args":{...}}]}。plan 最多 3 步。tool 只能是下面 6 个。目标已经达成就 status="done" 且 plan=[]。局面无法安全继续就 status="escalate"。
 
 宏签名（场景不对就先 travel，禁止直接派错场景的宏）：
@@ -347,13 +347,21 @@ def _body_armor_prefab(obs):
     return ""
 
 
-def _home_fight_gear(obs):
+def _deposited_logs(hippocampus):
+    """海马体记过的本轮已入库原木数。没有记忆就是 0。"""
+    return max(0, _as_int(_goal(hippocampus).get("deposited_logs"), 0))
+
+
+def _home_fight_gear(obs, hippocampus=None):
     """家园出门前要补的防身装备。按需，最多同时补矛和甲两件。
 
     长矛：twigs>=2 + cutgrass>=3 + flint>=1（草×3 自动合草绳）。
     木甲：combat.needs_armor_replenish(obs)（完全没有，或最高耐久 <50 的残甲）
          且 cutgrass>=6、carried_log + warehouse_log >= 8 才补。
           坑点：残甲被树精/猎犬一拍就碎，等于裸奔；所以残甲也要补新甲。
+    刚回城还没展开仓库（warehouse=None）时存量未知：只要海马体明确记过
+    已入库 >=8 根原木，就按「仓里有料」处理，别让懒加载的 None 把木甲漏掉，
+    穿着空身体裸奔进第 5 天沙盒。
     """
     need = []
     if (_carried(obs, "spear") <= 0
@@ -361,9 +369,15 @@ def _home_fight_gear(obs):
             and _carried(obs, "cutgrass") >= 3
             and _carried(obs, "flint") >= 1):
         need.append("spear")
+    logs = _carried(obs, "log")
+    house = obs.get("warehouse") if isinstance(obs, dict) else None
+    if isinstance(house, dict):
+        logs += _warehouse_log(obs)
+    elif _deposited_logs(hippocampus) >= 8:
+        logs = max(logs, 8)
     if (combat.needs_armor_replenish(obs)
             and _carried(obs, "cutgrass") >= 6
-            and _carried(obs, "log") + _warehouse_log(obs) >= 8):
+            and logs >= 8):
         need.append("armorwood")
     return need
 
@@ -401,13 +415,13 @@ def _fallback(obs, hippocampus, last_result):
             pass
     scene = _scene(obs)
     if scene == "home":
-        return _home_plan(obs)
+        return _home_plan(obs, hippocampus)
     if scene == "sandbox":
         return _sandbox_plan(obs, hippocampus, last_result)
     return _pack("场景不明，先停手等人看", "escalate", [])
 
 
-def _home_plan(obs):
+def _home_plan(obs, hippocampus=None):
     log = _carried(obs, "log")
     free = _free_slots(obs)
     if log > 0 or (free is not None and free < 6) or (_can_rest_home(obs) and _low_vitals(obs)):
@@ -433,7 +447,7 @@ def _home_plan(obs):
         ])
     # 斧头和火把都齐了才谈防身：缺矛就补矛，缺甲就补甲。料不够不动，保持旧路径。
     if _has_any(obs, _AXES) and _has_any(obs, ("torch",)):
-        need = _home_fight_gear(obs)
+        need = _home_fight_gear(obs, hippocampus)
         if need:
             return _pack("出门前备齐长矛+木甲（残甲补新），白天才敢自卫反杀猎犬", "continue", [
                 _step("craft_gear", {"items": need}),
