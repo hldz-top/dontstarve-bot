@@ -180,6 +180,16 @@ class EvaluateCombatGateTests(unittest.TestCase):
             solo = _combat_obs(hostiles=[_unit(prefab, 6.0, uid=1)])
             self.assertIsNone(combat.evaluate_combat_gate(solo, 140), prefab)
 
+    def test_tallbird_never_triggers_fight(self):
+        # Run #11：高脚鸟只躲不打，即使满血满装、时间在白天也不开打。
+        solo = _combat_obs(hostiles=[_unit("ds_tallbird_basic", 6.0, uid=1)])
+        self.assertIsNone(combat.evaluate_combat_gate(solo, 140))
+        mixed = _combat_obs(hostiles=[
+            _unit("hound", 6.0, uid=1),
+            _unit("ds_tallbird_basic", 7.0, uid=2),
+        ])
+        self.assertIsNone(combat.evaluate_combat_gate(mixed, 140))
+
     def test_reflex_delegates_to_combat_gate(self):
         shield = reflex_shield.ReflexShield()
         hound = shield.evaluate(_combat_obs())
@@ -216,6 +226,14 @@ class ShouldUrgentEscapeTests(unittest.TestCase):
     def test_fast_hostile_without_dist_uses_position(self):
         obs = _combat_obs(hp=140, hostiles=[{"prefab": "icehound", "x": 2.0, "z": 2.0}])
         self.assertTrue(combat.should_urgent_escape(obs))
+
+    def test_close_tallbird_is_urgent_no_foot_race(self):
+        # Run #11：高脚鸟实测跑得比人快、单口 50 伤。5 格内直接读条回家，别徒步赛跑。
+        close = _combat_obs(hp=110, hostiles=[_unit("ds_tallbird_basic", 4.5, 4.5, 0.0, uid=1)])
+        self.assertTrue(combat.should_urgent_escape(close))
+        # 5 格外不再算紧急：110 血高于 60 的读条线，先反向拉开距离。
+        far = _combat_obs(hp=110, hostiles=[_unit("ds_tallbird_basic", 7.0, 7.0, 0.0, uid=1)])
+        self.assertFalse(combat.should_urgent_escape(far))
 
 
 class NeedsArmorReplenishTests(unittest.TestCase):

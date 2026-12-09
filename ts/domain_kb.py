@@ -394,13 +394,17 @@ _THREAT_LEVELS = ("critical", "high", "boss", "medium", "listed")
 # 手游 prefab 带引擎后缀：spider_build、hound_build、firehound_build。
 # 精确匹配漏判，去掉后缀再查一次表。
 ENGINE_SUFFIXES = ("_build", "_basic", "_mob", "_monster", "_enemy", "_npc")
+# 手游实机 prefab 还带引擎前缀：ds_tallbird_basic、ds_merm_basic、ds_hound_build。
+# Run #11 抓到高脚鸟真名 ds_tallbird_basic，只剥后缀会留成 ds_tallbird 漏识别。
+ENGINE_PREFIXES = ("ds_",)
 # 名字里带这些词就不是移动怪：掉落物 / 静态巢穴 / 装饰。路过不回家。
 HOSTILE_FORBID_KEYS = (
     "spiderden", "spider_cocoon", "spidergland", "spidereggsack", "spiderhat",
     "houndstooth", "houndmound",
     "tentaclespike", "tentaclespots",
     "mermhouse",
-    "tallbirdegg", "tallbirdnest",
+    # 高脚鸟蛋两种写法都收：实机记忆读到过 tallbird_egg UnitItem，别把蛋当怪。
+    "tallbird_egg", "tallbirdegg", "tallbirdnest",
     # 角蛙的掉落物/食谱/特效/宠物：名字都带 frog，但绝不咬人。
     "froglegs", "frogglebunwich", "frogsplash", "critter_frog",
     # 无花果炖蛙腿，是口粮不是怪。掉在地上也不能吓得回家。
@@ -422,13 +426,15 @@ LOOT_TAIL_KEYS = (
 )
 # 高速追击怪。实测约 10 单位/秒，预警线和禁区半径都要比普通怪提前。
 # 唯一事实来源：脊髓的逃跑距离和小脑的禁区半径都查这一份。
+# 高脚鸟（tallbird）实测移速快、单口 50 伤且穷追不舍，跑不掉，必须按高速怪提前预警。
 FAST_HOSTILE_PREFABS = (
     "hound", "firehound", "icehound", "crawlinghorror", "terrorbeak",
+    "tallbird",
 )
 # 唯一允许自卫反杀的敌人：猎犬系（强制追击、堵门、跑得比人快，不打就甩不掉）。
 # 平时躲怪不打：树精（leif/treeguard）、蜘蛛（spider/spider_warrior）、角蛙（frog）、
-# Boss/触手/暗影怪一律只躲不打 —— 蜘蛛会带增援、角蛙成群、树精慢速高伤一击约 50 血，
-# 原地硬拼只会被磨死。表外一律撤离，绝不主动开打。
+# 高脚鸟（tallbird）、Boss/触手/暗影怪一律只躲不打 —— 蜘蛛会带增援、角蛙成群、
+# 树精慢速高伤、高脚鸟高速高伤（单口约 50），原地硬拼只会被磨死。表外一律撤离，绝不主动开打。
 FIGHTABLE_HOSTILES = ("hound", "firehound", "icehound")
 # 敌怪巢穴/危险刷新点。认识它们是为了绕开，不是为了逃跑。
 NEST_KEYS = (
@@ -462,11 +468,19 @@ FRIENDLY_CAMP_PREFIXES = (
 
 
 def engine_prefab(prefab):
-    """小写并剥掉手游引擎后缀：spider_build → spider，SPIDERDEN_BUILD → spiderden。"""
+    """小写并剥掉手游引擎前后缀。
+
+    ds_tallbird_basic → tallbird；ds_merm_basic → merm；ds_hound_build → hound；
+    SPIDERDEN_BUILD → spiderden。前后缀都要剥：只剥后缀会留成 ds_tallbird 漏识别。
+    """
     low = str(prefab or "").strip().lower()
     changed = True
     while changed:
         changed = False
+        for prefix in ENGINE_PREFIXES:
+            if low.startswith(prefix) and len(low) > len(prefix):
+                low = low[len(prefix):]
+                changed = True
         for suffix in ENGINE_SUFFIXES:
             if low.endswith(suffix) and len(low) > len(suffix):
                 low = low[: -len(suffix)]

@@ -191,5 +191,31 @@ class World(unittest.TestCase):
         self.assertIn("15.0", text)
 
 
+class TallbirdEnginePrefab(unittest.TestCase):
+    """Run #11 实机抓到高脚鸟真名 ds_tallbird_basic：引擎前缀 ds_ 也要剥。"""
+
+    def test_engine_prefab_strips_ds_prefix_and_suffix(self):
+        self.assertEqual(D.engine_prefab("ds_tallbird_basic"), "tallbird")
+        self.assertEqual(D.engine_prefab("DS_HOUND_BUILD"), "hound")
+        # 只剥前缀不剥后缀、只剥后缀不剥前缀都会留下半截名字。
+        self.assertEqual(D.engine_prefab("ds_merm_basic"), "merm")
+
+    def test_tallbird_is_hostile_and_fast(self):
+        unit = {"prefab": "ds_tallbird_basic", "cls": "UnitCreature",
+                "actions": [6, 61, 125]}
+        self.assertTrue(D.is_hostile_unit(unit))
+        self.assertIn(D.engine_prefab(unit["prefab"]), D.FAST_HOSTILE_PREFABS)
+
+    def test_tallbird_is_never_fightable(self):
+        unit = {"prefab": "ds_tallbird_basic", "cls": "UnitCreature",
+                "actions": [6, 61, 125]}
+        self.assertFalse(D.is_fightable_hostile(unit))
+        self.assertEqual(D.FIGHTABLE_HOSTILES, ("hound", "firehound", "icehound"))
+
+    def test_tallbird_egg_is_not_a_monster(self):
+        self.assertFalse(D.is_hostile_unit(
+            {"prefab": "tallbird_egg", "cls": "UnitItem", "actions": [8, 22, 328]}))
+
+
 if __name__ == "__main__":
     unittest.main()
