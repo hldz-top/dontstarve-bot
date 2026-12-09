@@ -425,11 +425,11 @@ LOOT_TAIL_KEYS = (
 FAST_HOSTILE_PREFABS = (
     "hound", "firehound", "icehound", "crawlinghorror", "terrorbeak",
 )
-# 长矛+木甲能安全反杀的普通怪。Boss/树精/触手/暗影怪/蛙雨之外的强敌一律不在此表：
-# 脊髓的自卫只在「能打得过」时才开打，表外一律撤离。
-FIGHTABLE_HOSTILES = (
-    "hound", "firehound", "icehound", "spider", "spider_warrior", "frog",
-)
+# 唯一允许自卫反杀的敌人：猎犬系（强制追击、堵门、跑得比人快，不打就甩不掉）。
+# 平时躲怪不打：树精（leif/treeguard）、蜘蛛（spider/spider_warrior）、角蛙（frog）、
+# Boss/触手/暗影怪一律只躲不打 —— 蜘蛛会带增援、角蛙成群、树精慢速高伤一击约 50 血，
+# 原地硬拼只会被磨死。表外一律撤离，绝不主动开打。
+FIGHTABLE_HOSTILES = ("hound", "firehound", "icehound")
 # 敌怪巢穴/危险刷新点。认识它们是为了绕开，不是为了逃跑。
 NEST_KEYS = (
     "spider_cocoon", "spiderden", "wasphive", "houndmound", "mermhouse",
@@ -613,9 +613,10 @@ def is_hostile_nest_unit(unit):
 
 
 def is_fightable_hostile(unit):
-    """能安全反杀的普通怪：活体敌怪（非巢穴）且去引擎后缀后在 FIGHTABLE_HOSTILES 内。
+    """能安全反杀的唯一敌人类：活体敌怪（非巢穴）且去引擎后缀后在 FIGHTABLE_HOSTILES 内。
 
-    猎犬/火猎犬/冰猎犬/蜘蛛/蜘蛛战士/角蛙。Boss、树精、触手、暗影怪都不算。
+    只有猎犬/火猎犬/冰猎犬。树精、蜘蛛、蜘蛛战士、角蛙、Boss、触手、暗影怪都不算：
+    它们只躲不打。策略的唯一事实来源是 combat.is_engageable_hostile。
     """
     if not isinstance(unit, dict):
         return False

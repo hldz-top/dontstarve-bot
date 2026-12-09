@@ -3434,7 +3434,9 @@ class PlanALiveSyncTests(unittest.TestCase):
         self.assertFalse(got.ok)
         self.assertEqual(got.stop_reason, "REFLEX")
         self.assertEqual(got.steps, 1)
-        self.assertEqual(len(swipes), 1)
+        # 掉血后按新脱战策略：先反向拉 15 格（最多 3 步）再读条回家，
+        # 绝不站在原地读条挨第二口。原路那 1 步 + 脱战 3 步。
+        self.assertGreaterEqual(len(swipes), 2)
         self.assertEqual(len(escape.calls), 1)
         self.assertGreaterEqual(hip.stats["escapes"], 1)
         # 快读把三维同步回 obs，掉血立刻可判。
@@ -5762,14 +5764,26 @@ class UrgentEscapeTests(unittest.TestCase):
             cb._escape(snap)
             self.assertEqual([row[0] for row in events], ["escape_home"], snap["hp"])
 
-        # 突发掉血（hp_drop）同样秒撤。
-        snap = _sandbox(hp=140, nearby=[self._spider(7.0)])
+        # 5 格内猎犬 + 突发掉血：同样秒撤，别先跑 15 格被边追边啃。
+        snap = _sandbox(hp=140, nearby=[self._hound(4.0)])
         cb, events = self._rig(snap)
         cb._escape(snap, act={
             "rule_id": "R0", "action": "escape_home", "reason": "突发掉血 15",
             "params": {"flee": True, "hp_drop": 15},
         })
         self.assertEqual([row[0] for row in events], ["escape_home"])
+
+    def test_full_hp_bleed_still_flees_before_going_home(self):
+        """掉血 ≠ 紧急：血还够、5 格内没高速怪时，先反向拉 15 格再读条。"""
+        snap = _sandbox(hp=140, nearby=[self._spider(7.0)])
+        cb, events = self._rig(snap)
+        cb._escape(snap, act={
+            "rule_id": "R0", "action": "escape_home", "reason": "突发掉血 15",
+            "params": {"flee": True, "hp_drop": 15},
+        })
+        self.assertEqual([row[0] for row in events], ["move", "escape_home"])
+        # 蜘蛛在东边 (+7)，脱战落点必须往西跑出去。
+        self.assertLess(events[0][1][0], 0.0)
 
     def test_mid_range_spider_still_flees_before_going_home(self):
         snap = _sandbox(hp=140, nearby=[self._spider(7.0)])
@@ -6728,19 +6742,17 @@ class FightHostileReflexTests(unittest.TestCase):
         self.assertEqual(reflex_shield._ARMOR_PREFABS, ("armorwood", "armorgrass"))
         self.assertEqual(reflex_shield._FIGHT_PHASES, ("day", "dusk"))
 
-    def test_one_or_two_fightable_hostiles_by_day_or_dusk_go_fight(self):
-        cases = [
+    def test_only_hound_family_may_fight_back(self):
+        """自卫反杀只给猎犬系。白天/黄昏、满装 1~2 只猎犬才打，其它一律躲。"""
+        fight_cases = [
             ("hound", [{"id": 1, "prefab": "hound", "dist": 10.0, "x": 8.0, "z": 6.0}]),
-            # 蜘蛛预警线是 8 格：7.5 触发 R0，旁边 11 格那只也算进战场。
-            ("spider", [
-                {"id": 1, "prefab": "spider", "dist": 7.5, "x": 6.0, "z": 4.0},
-                {"id": 2, "prefab": "spider_warrior_build", "dist": 11.0,
-                 "x": 9.0, "z": 6.0},
+            # 猎犬预警线是 12 格：两只狗都算进战场。
+            ("hound_pair", [
+                {"id": 1, "prefab": "firehound_build", "dist": 7.5, "x": 6.0, "z": 4.0},
+                {"id": 2, "prefab": "icehound", "dist": 11.0, "x": 9.0, "z": 6.0},
             ]),
-            ("frog", [{"id": 3, "prefab": "FROG_BUILD", "dist": 4.0,
-                       "x": 3.0, "z": 2.0}]),
         ]
-        for name, hostiles in cases:
+        for name, hostiles in fight_cases:
             act = self.shield.evaluate(_fight_obs(hostiles=list(hostiles)))
             self.assertIsNotNone(act, name)
             self.assertEqual(act.rule_id, "R0", name)
@@ -6749,6 +6761,24 @@ class FightHostileReflexTests(unittest.TestCase):
             self.assertEqual(len(act.params.get("targets") or []), len(hostiles), name)
             self.assertIn("自卫反杀", act.reason, name)
             self.assertEqual(len(act.params.get("threat_pos") or []), 3, name)
+
+        # 平时躲怪不打：树精/蜘蛛/角蛙一律只躲不打（新策略，旧断言是反的）。
+        avoid_cases = [
+            ("leif", [{"id": 1, "prefab": "leif", "dist": 6.0, "x": 5.0, "z": 3.0}]),
+            ("treeguard", [{"id": 1, "prefab": "treeguard_build", "dist": 6.0,
+                            "x": 5.0, "z": 3.0}]),
+            ("frog", [{"id": 1, "prefab": "FROG_BUILD", "dist": 4.0,
+                       "x": 3.0, "z": 2.0}]),
+            ("spider", [{"id": 1, "prefab": "spider", "dist": 7.5,
+                         "x": 6.0, "z": 4.0}]),
+            ("spider_warrior", [{"id": 1, "prefab": "spider_warrior_build", "dist": 7.0,
+                                 "x": 5.0, "z": 5.0}]),
+        ]
+        for name, hostiles in avoid_cases:
+            act = self.shield.evaluate(_fight_obs(hostiles=list(hostiles)))
+            self.assertIsNotNone(act, name)
+            self.assertEqual(act.rule_id, "R0", name)
+            self.assertEqual(act.action, "escape_home", name)
 
         dusk = self.shield.evaluate(_fight_obs(
             time_phase="dusk",

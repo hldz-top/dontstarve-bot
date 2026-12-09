@@ -11,6 +11,7 @@ import uuid
 import urllib.error
 import urllib.request
 
+import combat
 import waterline
 
 
@@ -49,7 +50,7 @@ SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思�
 3. 白天和黄昏都可以正常干活。黑夜降临的瞬间脊髓会自动举火把或现场续造。不要在黄昏提前停工，也不要为了躲夜逃回家（回家会暂停沙盒时间）。
 4. 砍树时如果带着铲子，小脑会自动挖树根，多拿 1 原木。燧石和树枝有闲余就顺手造铲子。已有至少 1 把高耐久斧（tool_dur.axe≥50）且需砍树时，即使燧石暂时仅 1~2 颗也优先直接 harvest_forest 砍树（小脑砍树途中会自动顺手捡燧石），绝不为凑第 3 颗燧石放弃眼前树林；只有 0 斧或最佳斧耐久<30 且原料不够续造斧时，才专程 explore_and_replenish 找燧石。
 目标完成度只看 goal.deposited_logs / goal.target_logs（本轮新入仓原木数）。warehouse_log 包含历史存量，不能把 warehouse_log 当成本轮已完成进度。
-5. 沙盒每 7 天刷一波猎犬（7 天周期）。收到 recent_events 里的掉血或猎犬撤离事件，先回满休整或调整路线，不要无视危险复读同一个失败宏。家园材料够时，出门前顺手备齐 1 根长矛 + 1 件木甲：白天/黄昏遇到 1~2 只猎犬/蜘蛛/角蛙，脊髓会用矛+甲自卫反杀；黑夜或强敌仍然撤离，绝不为换矛熄火。
+5. 沙盒每 7 天刷一波猎犬（7 天周期）。平时尽量躲怪不打：树精/蜘蛛/角蛙/Boss 一律躲开不打。收到 recent_events 里的掉血或猎犬撤离事件，先回满休整或调整路线，不要无视危险复读同一个失败宏。家园材料够时，出门前顺手备齐 1 根长矛 + 1 件木甲：仅白天/黄昏、满血、穿木甲持长矛遭遇 1~2 只猎犬时，脊髓才交给战斗模块原地自卫反杀；黑夜、3 只以上或混入树精/蜘蛛/角蛙/Boss 仍然撤离，绝不为换矛熄火。木甲破损或耐久偏低时，回城顺手补造一件新木甲。
 6. 每次只输出一个 JSON 对象，不要 markdown，不要额外解释：{"thought":"简短中文思考","status":"continue"|"done"|"escalate","plan":[{"tool":"...","args":{...}}]}。plan 最多 3 步。tool 只能是下面 6 个。目标已经达成就 status="done" 且 plan=[]。局面无法安全继续就 status="escalate"。
 
 宏签名（场景不对就先 travel，禁止直接派错场景的宏）：
@@ -350,7 +351,9 @@ def _home_fight_gear(obs):
     """家园出门前要补的防身装备。按需，最多同时补矛和甲两件。
 
     长矛：twigs>=2 + cutgrass>=3 + flint>=1（草×3 自动合草绳）。
-    木甲：既没穿也身上没有，且 cutgrass>=6、carried_log + warehouse_log >= 8。
+    木甲：combat.needs_armor_replenish(obs)（完全没有，或最高耐久 <50 的残甲）
+         且 cutgrass>=6、carried_log + warehouse_log >= 8 才补。
+          坑点：残甲被树精/猎犬一拍就碎，等于裸奔；所以残甲也要补新甲。
     """
     need = []
     if (_carried(obs, "spear") <= 0
@@ -358,11 +361,10 @@ def _home_fight_gear(obs):
             and _carried(obs, "cutgrass") >= 3
             and _carried(obs, "flint") >= 1):
         need.append("spear")
-    if _body_armor_prefab(obs) != "armorwood":
-        if (_carried(obs, "armorwood") <= 0
-                and _carried(obs, "cutgrass") >= 6
-                and _carried(obs, "log") + _warehouse_log(obs) >= 8):
-            need.append("armorwood")
+    if (combat.needs_armor_replenish(obs)
+            and _carried(obs, "cutgrass") >= 6
+            and _carried(obs, "log") + _warehouse_log(obs) >= 8):
+        need.append("armorwood")
     return need
 
 
@@ -433,7 +435,7 @@ def _home_plan(obs):
     if _has_any(obs, _AXES) and _has_any(obs, ("torch",)):
         need = _home_fight_gear(obs)
         if need:
-            return _pack("出门前备齐长矛+木甲，白天能自卫反杀猎犬", "continue", [
+            return _pack("出门前备齐长矛+木甲（残甲补新），白天才敢自卫反杀猎犬", "continue", [
                 _step("craft_gear", {"items": need}),
                 _step("travel", {"dest": "sandbox"}),
             ])

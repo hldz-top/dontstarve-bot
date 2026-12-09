@@ -3,6 +3,7 @@
 
 生产路径不在每刀之间截屏。未验证坐标拒绝盲点。
 负理智食物（生绿蘑菇）拒绝下口。
+战斗策略与执行已收口到独立模块 combat.py，这里只 re-export 保持旧 import 兼容。
 """
 import inspect
 import math
@@ -10,21 +11,26 @@ import os
 import time
 
 import skill_base as SB
+# 战斗的唯一事实来源：常量、门槛、脱战分级、CombatSkill 都在 combat.py。
+# 这里 re-export 一层，`skill_pack.FightHostileSkill` / `skill_pack.ATTACK_BTN`
+# 等旧写法 100% 继续可用。
+from combat import (  # noqa: F401  向后兼容 re-export
+    ATTACK_BTN,
+    CombatSkill,
+    FIGHT_ARMOR_PREFABS,
+    FIGHT_CHECK_EVERY,
+    FIGHT_FLEE_HP,
+    FIGHT_MAX_HOSTILES,
+    FIGHT_MAX_SWINGS,
+    FIGHT_MELEE_DIST,
+    FIGHT_RADIUS,
+    FIGHT_SWING_SLEEP,
+    FightHostileSkill,
+    SAFE_DAY_DEG,
+)
 
 CHOP_BTN = (1904, 660)
 INTERACT_BTN = (1980, 845)
-# 沙盒世界右侧红色「攻击」六边形。2026-12-09 沙盒实机点验 (2107,693)。
-ATTACK_BTN = (2107, 693)
-# 自卫清怪：血 ≤65 熔断撤离、最多 30 刀、每 3 刀查一次血量与敌情、12 格内算战场。
-FIGHT_FLEE_HP = 65.0
-FIGHT_MAX_SWINGS = 30
-FIGHT_SWING_SLEEP = 0.45
-FIGHT_CHECK_EVERY = 3
-FIGHT_RADIUS = 12.0
-# 贴到 2.5 格内就开砍；还远就先小步贴近（多走一步约 1 秒）。
-FIGHT_MELEE_DIST = 2.5
-# 距夜超过这个角度算「安全白天」：战斗里不再每批截屏查入夜，省下每秒的轮盘读。
-_SAFE_DAY_DEG = 45.0
 # 身体护甲槽（Starve.EquipType.Body）。实机 armorwood 穿戴后 bag_type=3, equip_slot=2。
 BODY_EQUIP_SLOT = 2
 # 能穿在身上的护甲。命中就按身体槽核验，不按手持核验。
@@ -704,112 +710,6 @@ def _has_body_fields(src):
     )
 
 
-# 自卫清怪只认这两件身体护甲（armorwood 木甲 / armorgrass 草甲）。
-FIGHT_ARMOR_PREFABS = ("armorwood", "armorgrass")
-
-
-def _fmt_num(val):
-    """日志里的数字：90.0 打成 90，90.5 保留一位。"""
-    if val is None:
-        return "?"
-    try:
-        num = float(val)
-    except (TypeError, ValueError):
-        return str(val)
-    if num == int(num):
-        return str(int(num))
-    return "%.1f" % num
-
-
-def _fightable(unit):
-    """能不能安全反杀。名单在 domain_kb，脊髓查的是同一份。"""
-    import domain_kb as D
-    return bool(D.is_fightable_hostile(unit))
-
-
-def _hp_watch(snap):
-    """血量，hp 优先。读不到是 None，调用方别拿 0 当血。"""
-    if not isinstance(snap, dict):
-        return None
-    for key in ("hp", "health"):
-        val = _num_val(snap.get(key))
-        if val is not None:
-            return val
-    return None
-
-
-def _unit_pos(unit):
-    """敌怪世界坐标。x/z 缺一个就是 None，绝不编 0。"""
-    if not isinstance(unit, dict):
-        return None
-    if unit.get("x") is None or unit.get("z") is None:
-        return None
-    try:
-        return [float(unit.get("x")), 0.0, float(unit.get("z"))]
-    except (TypeError, ValueError):
-        return None
-
-
-def _fight_key(unit):
-    """去重键。没有 unit_id/id 时按对象身份，别把三只同名猎犬折成一只。"""
-    for key in ("unit_id", "id", "obj", "addr"):
-        if unit.get(key) is not None:
-            return (key, str(unit.get(key)))
-    return ("obj", id(unit))
-
-
-def _safe_daylight(snap):
-    """安全白天：clock 明确 day 且距夜 >45°。这时不必每 3 刀截屏查入夜。"""
-    if not isinstance(snap, dict):
-        return False
-    clock = snap.get("clock")
-    if not isinstance(clock, dict) or clock.get("phase") != "day":
-        return False
-    deg = _num_val(clock.get("deg_to_night"))
-    return deg is not None and deg > _SAFE_DAY_DEG
-
-
-def _view_has_units(view):
-    """这份视野快照到底有没有读到单位列表。[] 是「读到了，没有」，None 是「没读到」。"""
-    if not isinstance(view, dict):
-        return False
-    for key in ("hostiles", "nearby"):
-        if isinstance(view.get(key), list):
-            return True
-    return False
-
-
-def _fight_hostiles(snap, radius=FIGHT_RADIUS):
-    """快照里半径内的活跃敌怪（静态巢穴不算），按距离从近到远。
-
-    hostiles + nearby 都收，按 unit_id/id/对象身份去重，别把同一只算两只。
-    """
-    import domain_kb as D
-    if not isinstance(snap, dict):
-        return []
-    out = []
-    seen = set()
-    for source in ("hostiles", "nearby"):
-        rows = snap.get(source)
-        if not isinstance(rows, list):
-            continue
-        for unit in rows:
-            if not isinstance(unit, dict):
-                continue
-            if not D.is_hostile_unit(unit) or D.is_hostile_nest_unit(unit):
-                continue
-            dist = _num_val(unit.get("dist"))
-            if dist is None or dist > radius:
-                continue
-            key = _fight_key(unit)
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(unit)
-    out.sort(key=lambda u: _num_val(u.get("dist")) or 0.0)
-    return out
-
-
 def _is_junk(prefab):
     p = str(prefab or "")
     if not p or p in PROTECTED_PREFABS:
@@ -1085,21 +985,32 @@ class EquipSkill:
         return None
 
     def _menu_point(self):
+        """物品弹出菜单第 1 颗黄按钮「装备」的落点。
+
+        优先级（Run #8 实机根因）：
+        1. 显式传入的 menu_xy；
+        2. 真机注入了 grab_fn：先抓一帧动态定位当前菜单的「装备」按钮。
+           slot=0 长矛的按钮在 (2004, 261)，静态 bag_menu_equip=(2005, 61) 会点空，
+           换了半天矛还是举着斧头，血量却已经掉到熔断线。
+        3. 只有没注入 grab_fn 或动态定位失败，才回退坐标表里的 bag_menu_equip。
+        """
         if self.menu_xy:
             if isinstance(self.menu_xy, (tuple, list)) and len(self.menu_xy) >= 2:
                 return (int(self.menu_xy[0]), int(self.menu_xy[1]))
             return self.menu_xy
+        if self.grab_fn:
+            try:
+                import nightwatch as NW
+                img = self.grab_fn()
+                found = NW._menu_button(img, index=0, roi=(1850, 20, 2300, 700))
+                if isinstance(found, (tuple, list)) and len(found) >= 2:
+                    return (int(found[0]), int(found[1]))
+            except Exception:
+                pass
         ok, xy = _verified_xy(self.coords, "bag_menu_equip")
         if ok:
             return xy
-        if not self.grab_fn:
-            return None
-        try:
-            import nightwatch as NW
-            img = self.grab_fn()
-            return NW._menu_button(img, index=0)
-        except Exception:
-            return None
+        return None
 
     def _pause(self):
         if self.settle_s:
@@ -2970,9 +2881,11 @@ class CraftNamedSkill:
     def _confirm_owned(self, snap, result, t0):
         """点了建造之后，背包+身上没多出这件，就不能报 OK。
 
-        家园实机造完不会立刻刷新主背包 CInventory.itemLst：新件已经进了 slot 0，
-        但要开合一次背包内存里才读得到。首次 after<=before 时按实机手法补一次
-        开合 + 重读，别把造成功的木甲/长矛误报成失败。
+        真机（self.tap_fn 非空且没开 DS_COORDS_NO_PROBE）先等 1.2s 建造动画落袋：
+        点完建造到内存 CInventory.itemLst 写进新件之间有延迟，立刻 recount() 会读到
+        旧数量，把「明明造进了包」误报成失败。离线单测不睡，保持秒级。
+        家园实机造完不会立刻刷新主背包：新件已经进了 slot 0，但要开合一次背包内存里
+        才读得到。首次 after<=before 时按实机手法补一次开合 + 重读。
         """
         if not isinstance(result, SB.SkillResult) or not result.ok:
             return result
@@ -2990,6 +2903,9 @@ class CraftNamedSkill:
                 got = {}
             return _owns_count(got, self.prefab)
 
+        if self.tap_fn is not None and not os.environ.get("DS_COORDS_NO_PROBE"):
+            # 建造动画约 1.2s 才把新件写进背包内存。
+            time.sleep(1.2)
         before = _owns_count(snap, self.prefab)
         after = recount()
         if after <= before and self._open_bag_refresh(snap):
@@ -3041,267 +2957,6 @@ class CraftNamedSkill:
             _tap(self.tap_fn, xy)
             result.next_panel = None
         return result
-
-
-class FightHostileSkill:
-    """自卫清怪：换矛贴身砍，按刀数节流查血/查敌情，任一熔断立刻交给回家。
-
-    只有脊髓 R0 已经判过「五重门槛全过」时才会被点名。这里再守一层：
-    攻击键未验证、没有护甲可穿、换矛失败、血掉到 65、临夜入夜、增援成 3 只以上、
-    冒出树精/触手/暗影怪/Boss、30 刀没清完 —— 一律返回 FLEE_ABORT 让小脑回家。
-    """
-
-    name = "fight_hostile"
-
-    def __init__(self, tap_fn=None, read_fast_fn=None, read_full_fn=None,
-                 read_inv_fn=None, read_nearby_fn=None, move_skill=None,
-                 equip_skill=None, coords=None, clock_fn=None,
-                 swing_sleep=FIGHT_SWING_SLEEP, max_swings=FIGHT_MAX_SWINGS,
-                 check_every=FIGHT_CHECK_EVERY, flee_hp=FIGHT_FLEE_HP):
-        self.tap_fn = tap_fn
-        self.read_fast_fn = read_fast_fn
-        self.read_full_fn = read_full_fn
-        # 轻量视野读（~1.9s）用来复查敌情；背包口径以传入的 snap 为准，
-        # read_inv_fn 留着与其它技能同一套注入接口（换装核验由 EquipSkill 负责）。
-        self.read_inv_fn = read_inv_fn
-        self.read_nearby_fn = read_nearby_fn
-        self.move_skill = move_skill
-        self.equip_skill = equip_skill
-        self.coords = coords
-        self.clock_fn = clock_fn
-        self.swing_sleep = float(swing_sleep or 0.0)
-        try:
-            self.max_swings = max(0, int(max_swings))
-        except (TypeError, ValueError):
-            self.max_swings = FIGHT_MAX_SWINGS
-        try:
-            self.check_every = max(1, int(check_every))
-        except (TypeError, ValueError):
-            self.check_every = FIGHT_CHECK_EVERY
-        try:
-            self.flee_hp = float(flee_hp)
-        except (TypeError, ValueError):
-            self.flee_hp = FIGHT_FLEE_HP
-
-    def execute(self, snap=None, **kwargs):
-        t0 = time.time()
-        snap = snap if snap is not None else (self._full() or {})
-        snap = snap or {}
-        attack_xy = self._attack_xy()
-        if attack_xy is None:
-            return _res(
-                False, "UNVERIFIED_COORDS", "攻击键未验证，拒绝盲点开打",
-                False, t0=t0,
-            )
-        armor_ready, armor_reason = self._ensure_armor(snap)
-        if not armor_ready:
-            return _res(
-                False, "FLEE_ABORT", armor_reason, False,
-                delta={"swings": 0}, t0=t0,
-            )
-        if _prefab(snap.get("equipped")) != "spear":
-            got = self._equip("spear", snap)
-            if not _ok_of(got):
-                return _res(
-                    False, "FLEE_ABORT", "换长矛失败，放弃硬拼", False,
-                    delta={"swings": 0}, t0=t0,
-                )
-        swings = 0
-        last_pos = snap.get("position")
-        targets = _fight_hostiles(snap)
-        target = targets[0] if targets else None
-        while swings < self.max_swings:
-            self._approach(last_pos, target)
-            batch = min(self.check_every, self.max_swings - swings)
-            for _i in range(batch):
-                _tap(self.tap_fn, attack_xy)
-                swings += 1
-                if self.swing_sleep:
-                    time.sleep(self.swing_sleep)
-            fast = self._fast() or {}
-            hp = _hp_watch(fast)
-            if hp is None:
-                hp = _hp_watch(snap)
-            if hp is not None and hp <= self.flee_hp:
-                return _res(
-                    False, "FLEE_ABORT",
-                    "战斗中血量熔断(hp=%s≤%s)" % (_fmt_num(hp), _fmt_num(self.flee_hp)),
-                    False, delta={"swings": swings, "hp": hp}, t0=t0,
-                )
-            if self._phase_now(fast, snap) in ("night", "imminent_night"):
-                return _res(
-                    False, "FLEE_ABORT", "战斗中临夜/入夜熔断撤离", False,
-                    delta={"swings": swings}, t0=t0,
-                )
-            view = self._view()
-            if not isinstance(view, dict):
-                # 视野读不到不能当成清空：继续按刀数打，刀数用完会熔断撤离。
-                continue
-            active = _fight_hostiles(view)
-            if not active:
-                if _view_has_units(view):
-                    return self._victory(swings, snap, t0)
-                # hostiles/nearby 都是 None = 这次单位读失败了，不是清空。
-                continue
-            if len(active) > 2 or any(not _fightable(u) for u in active):
-                return _res(
-                    False, "FLEE_ABORT", "战斗中出现增援或强敌，熔断撤离", False,
-                    delta={"swings": swings, "count": len(active)}, t0=t0,
-                )
-            target = active[0]
-            pos = view.get("position")
-            if isinstance(pos, (list, tuple)) and pos:
-                last_pos = pos
-        return _res(
-            False, "FLEE_ABORT", "超过最大攻击次数未清完，熔断撤离", False,
-            delta={"swings": swings}, t0=t0,
-        )
-
-    def _attack_xy(self):
-        """攻击键落点。真机必须 verified；离线没坐标表才用实测常量。"""
-        ok, xy = _verified_xy(self.coords, "btn_attack")
-        if ok:
-            return xy
-        if self.coords is None:
-            return ATTACK_BTN
-        return None
-
-    def _ensure_armor(self, snap):
-        """没穿甲就先穿。返回 (能否开打, 失败原因)。"""
-        if _prefab(_body_armor_of(snap)) in FIGHT_ARMOR_PREFABS:
-            return True, ""
-        armor = None
-        for prefab in FIGHT_ARMOR_PREFABS:
-            if _count(snap, prefab) > 0:
-                armor = prefab
-                break
-        if armor is None:
-            return False, "随身没有护甲，放弃硬拼"
-        if not _ok_of(self._equip(armor, snap)):
-            return False, "穿 %s 失败，放弃硬拼" % armor
-        return True, ""
-
-    def _approach(self, pos, target):
-        """还远就先短步贴近。够近/没坐标/没走位技能就直接砍。
-
-        走位途中每步都问一次最新坐标（pos_fn），别拿战前旧位置走偏。
-        """
-        if target is None or self.move_skill is None:
-            return None
-        dist = _num_val(target.get("dist"))
-        xyz = _unit_pos(target)
-        if dist is None or dist <= FIGHT_MELEE_DIST or xyz is None:
-            return None
-        return _walk(
-            self.move_skill, pos, xyz,
-            arrive=1.5, max_steps=2,
-            pos_fn=_live_pos(self.read_fast_fn, pos),
-        )
-
-    def _phase_now(self, fast, snap):
-        """时间相位。安全白天直接判 day，其余再问 clock_fn，最后看快照字段。
-
-        正午距夜 >45° 时，一场十几秒的仗不可能打到天黑，没必要每 3 刀截一次屏
-        （真机一帧约 1 秒，站着不动就是白挨咬）。黄昏/未知/没有 deg_to_night 的
-        快照仍然照常查轮盘，入夜熔断不受影响。
-        """
-        if _safe_daylight(snap):
-            return "day"
-        if self.clock_fn is not None:
-            try:
-                clock = self.clock_fn()
-            except Exception:
-                clock = None
-            if isinstance(clock, dict) and clock.get("phase"):
-                return clock.get("phase")
-        for src in (fast, snap):
-            if not isinstance(src, dict):
-                continue
-            clock = src.get("clock")
-            if isinstance(clock, dict) and clock.get("phase"):
-                return clock.get("phase")
-            if src.get("time_phase"):
-                return src.get("time_phase")
-        return None
-
-    def _victory(self, swings, snap, t0):
-        """清完怪切回斧头（静默容错），举着长矛砍树会白掉耐久。
-
-        战前那份 snap 的 equipped 还停在切矛之前（游戏是把旧武器挪进背包的），
-        直接拿它去换装，EquipSkill 会看到「已是 axe」直接早退，人还举着长矛。
-        所以先轻量刷一次背包快照，确认手上不是目标武器才真去切。
-        """
-        fresh = self._inv() or self._full() or snap
-        if not isinstance(fresh, dict):
-            fresh = snap if isinstance(snap, dict) else {}
-        for tool in ("goldenaxe", "axe"):
-            if _count(fresh, tool) <= 0:
-                continue
-            target = fresh
-            if fresh is snap and _prefab(fresh.get("equipped")) == tool:
-                # 没有可刷新的读（离线 mock）：旧 equipped 会骗过换装早退，先清掉。
-                target = dict(fresh)
-                target["equipped"] = None
-            if _prefab(target.get("equipped")) == tool:
-                break
-            self._equip(tool, target)
-            break
-        return _res(
-            True, "OK", "自卫清怪完成（%d 刀）" % swings, False,
-            delta={"swings": swings, "cleared": True}, t0=t0,
-        )
-
-    def _equip(self, prefab, snap):
-        if self.equip_skill is None or not hasattr(self.equip_skill, "execute"):
-            return None
-        try:
-            return self.equip_skill.execute(prefab, snap=snap)
-        except TypeError:
-            try:
-                return self.equip_skill.execute(prefab)
-            except Exception:
-                return None
-        except Exception:
-            return None
-
-    def _fast(self):
-        if not self.read_fast_fn:
-            return None
-        try:
-            got = self.read_fast_fn()
-        except Exception:
-            return None
-        return got if isinstance(got, dict) else None
-
-    def _inv(self):
-        """轻量背包读（~0.55s）。没注入返回 None，调用方自己回退。"""
-        if not self.read_inv_fn:
-            return None
-        try:
-            got = self.read_inv_fn()
-        except Exception:
-            return None
-        return got if isinstance(got, dict) else None
-
-    def _view(self):
-        """轻量视野读。没注入就退全量读；都读不到返回 None。"""
-        if self.read_nearby_fn:
-            try:
-                got = self.read_nearby_fn()
-            except Exception:
-                got = None
-            if isinstance(got, dict) and got:
-                return got
-        return self._full()
-
-    def _full(self):
-        if not self.read_full_fn:
-            return None
-        try:
-            got = self.read_full_fn()
-        except Exception:
-            return None
-        return got if isinstance(got, dict) else None
 
 
 class EnterSandboxSkill:
@@ -3821,11 +3476,13 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
                    move_skill=None, craft_skill=None, craft_fn=None,
                    btn_fn=None, coords=None, run_fn=None,
                    read_inv_fn=None, read_nearby_fn=None, equip_settle_s=None,
-                   **kwargs):
+                   grab_fn=None, **kwargs):
     """标准技能 + 规则层/战役层会点名的名字。无参调用仍然能注册全套，方便单测。
 
     read_inv_fn / read_nearby_fn 是可选的轻量读（背包 0.55s / 单位 1.9s），
     不传时全部退回全量读，旧调用行为不变。equip_settle_s 不传就跟随 settle_s。
+    grab_fn 只在真机装配传入（hud_locator._screencap）：EquipSkill 靠它动态定位
+    物品菜单的「装备」按钮，修 slot=0 长矛静态坐标点空的问题。
     """
     reg = SB.SkillRegistry()
     # 砍树和三种采集共用一份探图/空气墙，一方撞海崖另一方别再往同一格送。
@@ -3837,6 +3494,7 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
     equip = EquipSkill(
         tap_fn=tap_fn, read_fast_fn=read_fast_fn, read_full_fn=read_full_fn,
         coords=coords, settle_s=equip_settle, read_inv_fn=read_inv_fn,
+        grab_fn=grab_fn,
         hotbar_settle_s=kwargs.get("hotbar_settle_s", 0.2 if tap_fn is not None else 0.0),
         has_close_x_fn=kwargs.get("has_close_x_fn"),
     )

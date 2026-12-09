@@ -12,11 +12,13 @@ imminent_night / night 才举火把或撤离。
 R2 任意场景：遮挡面板关掉。waiting / loading 不算遮挡。
 
 R0 还有一条「自卫反杀」：白天/黄昏、hp≥85、长矛在手、木甲在身、12 格内只有
-1~2 只打得过的普通怪（猎犬/蜘蛛/角蛙）、攻击键已验证 —— 五条同时满足才换矛开打。
-缺一条都还是回家。黑夜/临夜绝不熄火换矛，树精/触手/暗影怪/Boss 一律不打。
+1~2 只猎犬系（hound/firehound/icehound）、攻击键已验证 —— 五条同时满足才换矛开打。
+门槛判断的唯一事实来源是 `combat.evaluate_combat_gate`，这里只做委托。
+树精/蜘蛛/角蛙/Boss/触手/暗影怪一律只躲不打，黑夜/临夜绝不熄火换矛。
 """
 from dataclasses import dataclass, field
 
+import combat
 import domain_kb
 import waterline
 
@@ -35,12 +37,13 @@ HUNGER_RED = 25
 FATAL_HP = -10
 PREP_TORCH_DEG = 30.0
 # 自卫反杀五重门槛：血线、矛+甲、怪数上限、半径、时间相位。缺一条一律回家。
-FIGHT_HP_MIN = 85
-FIGHT_HOSTILE_RADIUS = 12.0
-FIGHT_MAX_HOSTILES = 2
+# 对外导出的这三个常量与 combat 保持一致，旧调用方/单测不用改。
+FIGHT_HP_MIN = combat.FIGHT_HP_MIN
+FIGHT_HOSTILE_RADIUS = combat.FIGHT_RADIUS
+FIGHT_MAX_HOSTILES = combat.FIGHT_MAX_HOSTILES
 # 能穿的护甲。armorwood 是木甲，armorgrass 是草甲，都算身体防御。
-_ARMOR_PREFABS = ("armorwood", "armorgrass")
-_FIGHT_PHASES = ("day", "dusk")
+_ARMOR_PREFABS = combat.FIGHT_ARMOR_PREFABS
+_FIGHT_PHASES = combat.FIGHT_PHASES
 _HOUSE_BAGS = (6, 10, 11)
 _DUR_KEYS = ("dur", "durability", "left", "useLeft", "uses")
 
@@ -167,31 +170,12 @@ class ReflexShield:
     def _can_fight_hostiles(self, obs, hp):
         """五重安全门槛。全过返回 (active, why)，缺一条返回 None（调用方回退撤离）。
 
-        1. hp ≥ FIGHT_HP_MIN(85)；2. 长矛在手/在包，且木甲/草甲已穿上或随身带着
-        （带着的由 FightHostileSkill 开打前穿上）；
-        3. 12 格内活跃普通怪 1~2 只，且每只都在可反杀名单；
-        4. 相位明确是 day/dusk（黑夜绝不熄火换矛）；5. 攻击键已核验可用。
+        门槛判断已收口到 combat.evaluate_combat_gate（唯一事实来源）：
+        1. 攻击键已核验；2. hp ≥ 85；3. 长矛 + 木甲/草甲（穿着或随身带）；
+        4. 相位明确 day/dusk；5. 12 格内 1~2 只且全是猎犬系。
+        树精/蜘蛛/角蛙/Boss 混进来、或 3 只以上，一律 None。
         """
-        if not self._attack_ready():
-            return None
-        if hp is None or hp < FIGHT_HP_MIN:
-            return None
-        if waterline.carried_count(obs, "spear") <= 0:
-            return None
-        if not _owns_armor(obs):
-            return None
-        phase = _phase(obs)
-        if phase not in _FIGHT_PHASES:
-            return None
-        active = _active_hostiles(obs, FIGHT_HOSTILE_RADIUS)
-        if not active or len(active) > FIGHT_MAX_HOSTILES:
-            return None
-        for unit in active:
-            if not domain_kb.is_fightable_hostile(unit):
-                return None
-        names = "、".join(str(u.get("prefab") or u.get("name")) for u in active[:3])
-        why = "%d 只 %s，%s，满装持矛" % (len(active), names, phase)
-        return active, why
+        return combat.evaluate_combat_gate(obs, hp, attack_ready=self._attack_ready())
 
     def _r1(self, obs):
         phase = _phase(obs)
@@ -267,39 +251,6 @@ def _coords_verified(coords, key):
     return False
 
 
-def _unit_key(unit):
-    """去重键。没有 unit_id/id 时按对象身份，别把三只同名猎犬折成一只。"""
-    for key in ("unit_id", "id", "uid", "obj", "addr"):
-        if unit.get(key) is not None:
-            return (key, str(unit.get(key)))
-    return ("obj", id(unit))
-
-
-def _active_hostiles(obs, radius):
-    """hostiles + nearby 去重后，半径内还活着的敌怪（巢穴不算）。"""
-    import domain_kb
-    out = []
-    seen = set()
-    for source in ("hostiles", "nearby"):
-        rows = obs.get(source)
-        if not isinstance(rows, (list, tuple)):
-            continue
-        for unit in rows:
-            if not isinstance(unit, dict):
-                continue
-            if not domain_kb.is_hostile_unit(unit) or domain_kb.is_hostile_nest_unit(unit):
-                continue
-            dist = _num(unit.get("dist"))
-            if dist is None or dist > radius:
-                continue
-            key = _unit_key(unit)
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(unit)
-    return out
-
-
 def _fight_targets(active):
     """给技能/日志的紧凑目标表。坐标缺 x/z 就不编。"""
     out = []
@@ -328,41 +279,6 @@ def _nearest_threat_pos(active):
         if best is None or dist < best_d:
             best, best_d = pos, dist
     return best
-
-
-def _body_armor_prefab(obs):
-    body = obs.get("body_armor") if isinstance(obs, dict) else None
-    if isinstance(body, dict):
-        return body.get("prefab") or body.get("name")
-    if isinstance(body, str):
-        return body or None
-    rows = obs.get("equipped_items") if isinstance(obs, dict) else None
-    if isinstance(rows, list):
-        for it in rows:
-            if not isinstance(it, dict):
-                continue
-            try:
-                slot = int(it.get("equip_slot"))
-            except (TypeError, ValueError):
-                continue
-            if slot == 2:
-                return it.get("prefab") or it.get("name")
-    return None
-
-
-def _wears_armor(obs):
-    """身上真穿着木甲/草甲（身体槽 equip_slot=2）。"""
-    return _body_armor_prefab(obs) in _ARMOR_PREFABS
-
-
-def _owns_armor(obs):
-    """木甲/草甲已穿上，或至少随身带着。带着的那件由清怪技能开打前穿上。"""
-    if _wears_armor(obs):
-        return True
-    for prefab in _ARMOR_PREFABS:
-        if waterline.carried_count(obs, prefab) > 0:
-            return True
-    return False
 
 
 def _known_hostile(unit):

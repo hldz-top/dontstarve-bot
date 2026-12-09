@@ -9,6 +9,7 @@ import math
 import time
 from dataclasses import dataclass, field
 
+import combat
 import skill_pack
 import waterline
 
@@ -54,8 +55,9 @@ _THREAT_NEAR_RADIUS = 14.0
 _FLEE_JUMP = 15.0
 # 赶路撞进禁区时的绕行角度：先缓后急、先右后左。
 _DETOUR_ANGLES = (60.0, -60.0, 90.0, -90.0)
-# 极速脱战红线：血 ≤60、突发掉血、或 5 格内有比人跑得快的猎犬，直接读条回家。
-# 先反向拉 15 格只会被猎犬边追边啃，读条那几秒更跑不掉。
+# 极速脱战红线：血 ≤60、或 5 格内已有跑得比人快的猎犬，直接读条回家。
+# 判断在 combat.should_urgent_escape。突发掉血本身不算紧急：树精一巴掌约 50 血但
+# 走得极慢，hp 还有 90 多时先反向拉 15 格脱离攻击范围，再安全读条回家。
 _URGENT_HP = 60
 _URGENT_FAST_RADIUS = 5.0
 # 本地开图时顺手采最多 3 件，别让探路变成搬家。
@@ -246,31 +248,20 @@ def _has_shovel(obs):
     return pref in ("shovel", "goldenshovel")
 
 
-def _fast_hostile_near(obs, limit=5.0):
-    """视野里 limit 格内有没有高速追击怪（hound 系列）。猎犬比人快，慢跑等于送。"""
-    try:
-        limit = float(limit)
-    except (TypeError, ValueError):
-        limit = _URGENT_FAST_RADIUS
-    import domain_kb as D
-    if not isinstance(obs, dict):
-        return False
-    for source in ("hostiles", "nearby"):
-        rows = obs.get(source)
-        if not isinstance(rows, (list, tuple)):
-            continue
-        for unit in rows:
-            if not isinstance(unit, dict):
-                continue
-            if D.is_hostile_nest_unit(unit):
-                continue
-            stem = D.engine_prefab(unit.get("prefab") or unit.get("name"))
-            if not stem or stem not in D.FAST_HOSTILE_PREFABS:
-                continue
-            dist = _unit_dist(obs, unit)
-            if dist is None or dist <= limit + 1e-6:
-                return True
-    return False
+def _acute_drop(obs, act=None):
+    """这一帧是不是突发掉血（hp_drop > 0），或反射原因里写明「突发掉血」。
+
+    树精拍一掌时 nearby 可能还没刷新出树精坐标：按掉血本身就得先跑，不能站桩读条。
+    """
+    obs = obs if isinstance(obs, dict) else {}
+    params = _reflex_params(act)
+    drop = _num(obs.get("hp_drop"))
+    if drop is None or drop <= 0:
+        drop = _num(params.get("hp_drop"))
+    if drop is not None and drop > 0:
+        return True
+    text = "%s %s" % (_reflex_text(act), params.get("reason") or params.get("why") or "")
+    return "突发掉血" in text
 
 
 def _call_chop(skill, snap, **opts):
@@ -1597,13 +1588,16 @@ class Cerebellum(object):
 
         贴脸被咬时直接读条回家，读条那几秒还在蜘蛛网里挨咬。先朝威胁合斥力
         反方向拉开约 15 格，脱离蛛网与仇恨，再走 escape_home。
-        act=None 的旧调用方行为不变，只在视野里真有近敌时才多跑一段。
+        act=None 的旧调用方行为不变，只在视野里真有近敌或这一帧刚被拍掉血时多跑一段。
 
-        例外：低血 / 突发掉血 / 5 格内高速猎犬 —— 跑不过就别跑，直接读条回家。
+        例外：低血 / 5 格内高速猎犬 —— 跑不过就别跑，直接读条回家。突发掉血本身
+        不再算例外：树精一掌约 50 血但走得很慢，先拉开 15 格才不会被连拍。
         """
         params = _reflex_params(act)
         urgent = self._urgent_escape_now(obs, act)
-        if not urgent and (params.get("flee") or _danger_near(obs, _FLEE_NEAR_RADIUS)):
+        if not urgent and (params.get("flee")
+                           or _danger_near(obs, _FLEE_NEAR_RADIUS)
+                           or _acute_drop(obs, act)):
             self._flee_from_danger(obs, act)
         skill = _skill(self.registry, "escape_home")
         if skill is not None and hasattr(skill, "escape_home"):
@@ -1615,28 +1609,23 @@ class Cerebellum(object):
         self._invalidate()
 
     def _urgent_escape_now(self, obs, act=None):
-        """跑不过就别跑：低血、突发掉血、贴脸猎犬，直接读条回家。
+        """跑不过就别跑：血 ≤60 或 5 格内已有高速追击怪，直接读条回家。
 
-        猎犬比人跑得快，先反向拉 15 格只会被边追边啃；读条那几秒更跑不掉。
-        中远距的普通危险（5~10 格蜘蛛、血量 > 60）仍先脱离再回城。
+        判断的唯一事实来源是 combat.should_urgent_escape。突发掉血本身不再算紧急：
+        树精一掌约 50 血但走得极慢，hp 还剩 90 多时原地读条那几秒正好够它走上来
+        再拍一掌。这种情况返回 False，由 _escape 先反向拉开 15 格再回城。
         """
-        obs = obs if isinstance(obs, dict) else {}
-        hp = _num(obs.get("hp", obs.get("health")))
-        if hp is not None and hp <= _URGENT_HP:
-            return True
-        params = _reflex_params(act)
-        drop = _num(obs.get("hp_drop"))
-        if drop is None or drop <= 0:
-            drop = _num(params.get("hp_drop"))
-        if drop is not None and drop > 0:
-            return True
-        text = "%s %s" % (_reflex_text(act), params.get("reason") or params.get("why") or "")
-        if "突发掉血" in text:
-            return True
-        return _fast_hostile_near(obs, _URGENT_FAST_RADIUS)
+        return combat.should_urgent_escape(
+            obs if isinstance(obs, dict) else {}, act,
+            urgent_hp=_URGENT_HP, fast_radius=_URGENT_FAST_RADIUS,
+        )
 
     def _flee_from_danger(self, obs, act=None):
-        """朝威胁合斥力反方向拉开 ~15 格。绝不传 abort_fn，别被同一条 R0 自我打断。"""
+        """朝威胁合斥力反方向拉开 ~15 格。绝不传 abort_fn，别被同一条 R0 自我打断。
+
+        视野里还没刷新出树精坐标、但这一帧确实被拍掉血（突发掉血）时，也照样挑一个
+        不撞墙的 8 方向开放方向先跑 15 格；绝不站在树精面前原地读条。
+        """
         if self.move_skill is None or not isinstance(obs, dict):
             return None
         if obs.get("scene_kind") != "sandbox":
@@ -1648,7 +1637,7 @@ class Cerebellum(object):
         if cur is None:
             return None
         threats = self._threat_points(obs, act)
-        if not threats:
+        if not threats and not _acute_drop(obs, act):
             return None
         rx = 0.0
         rz = 0.0
@@ -1691,7 +1680,11 @@ class Cerebellum(object):
         return pts
 
     def _flee_spread_dest(self, cur, threats):
-        """合斥力为 0 时的兜底：8 个方向里选离最近威胁最远、且不撞墙的 15 格落点。"""
+        """合斥力为 0 时的兜底：8 个方向里选离最近威胁最远、且不撞墙的 15 格落点。
+
+        没有威胁坐标（树精拍完一掌但 nearby 还没刷新）时，任何一个不撞墙的开放方向
+        都行：按 45° 顺序取第一个可走的，先离开原地再说。
+        """
         now = self._now()
         best = None
         best_score = None
@@ -1703,7 +1696,10 @@ class Cerebellum(object):
             ]
             if _wall_blocked(self.walls, cur, dest, now):
                 continue
-            near = min(math.hypot(dest[0] - tx, dest[2] - tz) for tx, tz in threats)
+            if threats:
+                near = min(math.hypot(dest[0] - tx, dest[2] - tz) for tx, tz in threats)
+            else:
+                near = 0.0
             if best_score is None or near > best_score + 1e-9:
                 best_score = near
                 best = dest

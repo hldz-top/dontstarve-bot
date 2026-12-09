@@ -1239,6 +1239,9 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
         equip_settle_s=1.0,
         enter_settle_s=1.2,
         escape_settle_s=0.6,
+        # 真机 EquipSkill 靠这一帧动态定位物品菜单的「装备」按钮：
+        # slot=0 长矛的按钮在 (2004, 261)，静态 bag_menu_equip 会点空。
+        grab_fn=hud_locator._screencap,
         has_close_x_fn=lambda: clock.has_close_x(hud_locator._screencap()),
         # 自卫清怪的入夜熔断要能在砍怪间隙极速复查轮盘（只读像素，不进皮层）。
         clock_fn=sens.check_clock_only,
