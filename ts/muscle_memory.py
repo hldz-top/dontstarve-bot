@@ -35,6 +35,9 @@ _SEGMENT = 16.0
 _ARRIVE_LANDMARK = 6.0
 _BLACKLIST_S = 60.0
 _NIGHT_HP = 60
+# 守夜快读一次掉这么多血就按“被拍中”处理，立刻撤离。穿木甲被鱼人/蜘蛛/触手
+# 拍一下也要掉 6~12 血；黑夜饥饿每秒只掉约 1 血，不会误触发。
+_NIGHT_DROP_ABORT = 6
 # 续火把红线 35%：一次换装约 6 秒，火焰每秒掉约 1.3%，35% 还留 ~26 秒。
 # 等到 25% 再换，换装期间就有熄火挨查理的风险。
 _TORCH_RELIGHT = 35
@@ -483,6 +486,8 @@ class Cerebellum(object):
         self._last_nearby_poll_ts = 0.0
         self._live_dead_noted = False
         self._walk_abort = None
+        # 守夜快读的滚动血量基准：两次轮询之间被拍掉的血不能被下一次快读吞掉。
+        self._night_prev_hp = None
         # 夜探中标记：走一半的中断复查只放 R0，绝不从 _walk 里递归回 _night_hold。
         self._night_roam_active = False
         try:
@@ -1426,6 +1431,8 @@ class Cerebellum(object):
             # 进夜前那份 obs 还写着斧头。真机 read_fast 的 equipped 恒为 None，
             # 这里不全量刷一次就永远不敢出门夜探。
             self._adopt(obs, force=True)
+        # 守夜轮询的血量基准：拿进夜前这一帧的 hp，之后每次快读滚动更新。
+        self._night_prev_hp = _num(obs.get("hp", obs.get("health")))
         for _i in range(self.max_night_polls):
             if self._night_poll_abort(obs, skill, poll_idx=_i):
                 return
@@ -2078,21 +2085,50 @@ class Cerebellum(object):
         if hasattr(self.hippocampus, "sync_from_explorer"):
             self.hippocampus.sync_from_explorer(self.explorer)
 
-    def _night_poll_abort(self, obs, skill, poll_idx=0):
-        """守夜中途复查。离开沙盒就停；血低逃跑；火把熄了或耐久见底就再举一次。
+    def _night_poll_abort(self, obs, skill, poll_idx=0, prev_hp=None):
+        """守夜中途复查。离开沙盒就停；死亡/突发掉血/血低逃跑；火把熄了或耐久见底就再举一次。
 
         真机 read_fast 不扫背包，equipped 固定 None。那种帧不要每 2 秒全量扫堆，
         只在 poll_idx % 4 == 3（约 8 秒）force observe 一次，残血再交给 NightHold 换装。
         快读真的给了装备（离线 mock）时仍立即判断。
+
+        穿木甲被鱼人/蜘蛛/触手拍一下只掉 6~12 血，等 hp<=60 才反应往往已经护甲
+        碎裂、血线直接见底。这里用滚动基准 prev_hp 抓单次掉血，并给全量轮询补上
+        R0 敌怪检查：黑夜里有 merm/spider/hound/leif 走近就立刻撤。
         """
         fast = self._read_fast()
         if not isinstance(fast, dict) or not fast:
             return False
         scene = fast.get("scene_kind")
+        hp = _num(fast.get("hp", fast.get("health")))
+        if hp is not None and hp <= 0:
+            # 幽灵界面没有回家按钮：同步写回真实血量后直接收摊，绝不空点 escape_home。
+            if isinstance(obs, dict):
+                obs["hp"] = hp
+            return True
         if (scene and scene != "sandbox") or fast.get("in_world") is False:
             return True
-        hp = _num(fast.get("hp", fast.get("health")))
+        base = _num(prev_hp)
+        if base is None:
+            base = self._night_prev_hp
+        if base is None and isinstance(obs, dict):
+            base = _num(obs.get("hp", obs.get("health")))
+        if hp is not None:
+            self._night_prev_hp = hp
+        if hp is not None and base is not None and (base - hp) >= _NIGHT_DROP_ABORT:
+            drop = base - hp
+            hold = obs if isinstance(obs, dict) else {}
+            hold["hp"] = hp
+            hold["hp_drop"] = drop
+            self._escape(hold, act={
+                "rule_id": "R0", "action": "escape_home",
+                "params": {"hp_drop": drop},
+                "reason": "黑夜守夜突发掉血 -%s" % drop,
+            })
+            return True
         if hp is not None and hp <= _NIGHT_HP:
+            if isinstance(obs, dict):
+                obs["hp"] = hp
             self._escape(obs)
             return True
         if fast.get("equipped") is None:
@@ -2106,6 +2142,11 @@ class Cerebellum(object):
             hold = obs
             if isinstance(fresh, dict) and fresh:
                 hold = self._merge_obs(obs, fresh)
+            if not isinstance(hold, dict):
+                hold = {}
+            # 黑夜里有鱼人/蜘蛛/猎犬/树精走近：_check_r0_only 内部已执行撤离。
+            if self._check_r0_only(hold) is not None:
+                return True
             if not _torch_fading(fresh if isinstance(fresh, dict) else {}):
                 return False
             got = _call(skill, "execute", snap=hold)
@@ -2119,6 +2160,10 @@ class Cerebellum(object):
         hold = obs
         if isinstance(fresh, dict) and fresh:
             hold = self._merge_obs(obs, fresh)
+        if not isinstance(hold, dict):
+            hold = {}
+        if self._check_r0_only(hold) is not None:
+            return True
         got = _call(skill, "execute", snap=hold)
         if got is not None and not _ok(got):
             self._escape(hold if isinstance(hold, dict) else obs)

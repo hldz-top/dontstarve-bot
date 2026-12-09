@@ -3043,6 +3043,147 @@ class V2R6FixTests(unittest.TestCase):
         self.assertEqual(calm.observes, 1)
         self.assertEqual(healthy.calls, [])
 
+    def test_night_poll_aborts_on_armored_burst_drop_above_sixty(self):
+        class Sens(object):
+            def read_fast(self):
+                return {
+                    "scene_kind": "sandbox", "in_world": True,
+                    "hp": 130, "equipped": None,
+                }
+
+            def observe(self, force=False, **kwargs):
+                raise AssertionError("突发掉血不该再等全量轮询")
+
+        night = _FnSkill(name="night_hold")
+        escape = _FnSkill(name="escape_home")
+        hip = hippocampus.Hippocampus(path=False)
+        cb = muscle_memory.Cerebellum(
+            Sens(), reflex_shield.ReflexShield(), hip,
+            _Reg(**{"night_hold": night, "escape_home": escape}),
+            now_fn=lambda: 1000.0, night_poll_s=0.0,
+        )
+        obs = {
+            "scene_kind": "sandbox", "in_world": True, "hp": 140,
+            "position": [0.0, 0.0, 0.0], "equipped": None,
+        }
+        # 穿木甲被鱼人拍一下 140→130，还没跌破 60，但必须立刻撤。
+        self.assertTrue(cb._night_poll_abort(obs, night, poll_idx=0))
+        self.assertEqual(len(escape.calls), 1)
+        self.assertEqual(escape.calls[0][0], "escape_home")
+        self.assertEqual(obs["hp"], 130)
+        self.assertEqual(obs["hp_drop"], 10)
+        self.assertGreaterEqual(hip.stats["escapes"], 1)
+        self.assertEqual(night.calls, [])
+
+    def test_night_poll_ignores_slow_hunger_drop(self):
+        class Sens(object):
+            def __init__(self):
+                self.observes = 0
+
+            def read_fast(self):
+                return {
+                    "scene_kind": "sandbox", "in_world": True,
+                    "hp": 139, "equipped": None,
+                }
+
+            def observe(self, force=False, **kwargs):
+                self.observes += 1
+                return {"scene_kind": "sandbox", "hp": 139}
+
+        night = _FnSkill(name="night_hold")
+        escape = _FnSkill(name="escape_home")
+        sens = Sens()
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hippocampus.Hippocampus(path=False),
+            _Reg(**{"night_hold": night, "escape_home": escape}),
+            now_fn=lambda: 1000.0, night_poll_s=0.0,
+        )
+        obs = {
+            "scene_kind": "sandbox", "in_world": True, "hp": 140,
+            "position": [0.0, 0.0, 0.0], "equipped": None,
+        }
+        # 黑夜饥饿每秒约 -1：drop < 6 不得误触发撤离。
+        self.assertFalse(cb._night_poll_abort(obs, night, poll_idx=0))
+        self.assertEqual(escape.calls, [])
+        self.assertEqual(sens.observes, 0)
+        self.assertNotIn("hp_drop", obs)
+
+    def test_night_poll_full_scan_flees_r0_merm_at_distance_eight(self):
+        class Sens(object):
+            def __init__(self):
+                self.observes = 0
+
+            def read_fast(self):
+                return {
+                    "scene_kind": "sandbox", "in_world": True,
+                    "hp": 140, "equipped": None,
+                }
+
+            def observe(self, force=False, **kwargs):
+                self.observes += 1
+                return {
+                    "scene_kind": "sandbox", "in_world": True, "hp": 140,
+                    "position": [0.0, 0.0, 0.0],
+                    "nearby": [
+                        {"prefab": "merm", "dist": 8.0, "x": 4.0, "z": 6.0},
+                    ],
+                    "equipped": {"prefab": "torch", "dur": 80},
+                }
+
+        night = _FnSkill(name="night_hold")
+        escape = _FnSkill(name="escape_home")
+        sens = Sens()
+        hip = hippocampus.Hippocampus(path=False)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hip,
+            _Reg(**{"night_hold": night, "escape_home": escape}),
+            now_fn=lambda: 1000.0, night_poll_s=0.0,
+        )
+        obs = {
+            "scene_kind": "sandbox", "in_world": True, "hp": 140,
+            "position": [0.0, 0.0, 0.0], "equipped": None,
+        }
+        # poll_idx=3 触发全量轮询，鱼人 8 格内：必须命中 R0 撤离。
+        self.assertTrue(cb._night_poll_abort(obs, night, poll_idx=3))
+        self.assertEqual(sens.observes, 1)
+        self.assertEqual(len(escape.calls), 1)
+        self.assertEqual(escape.calls[0][0], "escape_home")
+        self.assertGreaterEqual(hip.stats["reflex_interrupts"], 1)
+        self.assertEqual(night.calls, [])
+
+    def test_night_poll_dead_player_stops_without_escape_home(self):
+        class Sens(object):
+            def __init__(self):
+                self.observes = 0
+
+            def read_fast(self):
+                return {
+                    "scene_kind": "sandbox", "in_world": True,
+                    "hp": 0, "equipped": None,
+                }
+
+            def observe(self, force=False, **kwargs):
+                self.observes += 1
+                return {"scene_kind": "sandbox", "hp": 0}
+
+        night = _FnSkill(name="night_hold")
+        escape = _FnSkill(name="escape_home")
+        sens = Sens()
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hippocampus.Hippocampus(path=False),
+            _Reg(**{"night_hold": night, "escape_home": escape}),
+            now_fn=lambda: 1000.0, night_poll_s=0.0,
+        )
+        obs = {
+            "scene_kind": "sandbox", "in_world": True, "hp": 140,
+            "position": [0.0, 0.0, 0.0], "equipped": None,
+        }
+        # 幽灵界面没有回家按钮：写回真实血量后直接收摊，不空点 escape_home。
+        self.assertTrue(cb._night_poll_abort(obs, night, poll_idx=3))
+        self.assertEqual(obs["hp"], 0)
+        self.assertEqual(escape.calls, [])
+        self.assertEqual(sens.observes, 0)
+
     def test_clock_text_flip_does_not_report_night(self):
         class Perc(object):
             def __init__(self):
