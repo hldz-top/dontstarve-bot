@@ -425,6 +425,11 @@ LOOT_TAIL_KEYS = (
 FAST_HOSTILE_PREFABS = (
     "hound", "firehound", "icehound", "crawlinghorror", "terrorbeak",
 )
+# 长矛+木甲能安全反杀的普通怪。Boss/树精/触手/暗影怪/蛙雨之外的强敌一律不在此表：
+# 脊髓的自卫只在「能打得过」时才开打，表外一律撤离。
+FIGHTABLE_HOSTILES = (
+    "hound", "firehound", "icehound", "spider", "spider_warrior", "frog",
+)
 # 敌怪巢穴/危险刷新点。认识它们是为了绕开，不是为了逃跑。
 NEST_KEYS = (
     "spider_cocoon", "spiderden", "wasphive", "houndmound", "mermhouse",
@@ -605,6 +610,19 @@ def is_hostile_nest_unit(unit):
         # 先按巢穴绕开，宁可多绕 10 格也不站上去。
         return True
     return not any(stem.startswith(prefix) for prefix in FRIENDLY_CAMP_PREFIXES)
+
+
+def is_fightable_hostile(unit):
+    """能安全反杀的普通怪：活体敌怪（非巢穴）且去引擎后缀后在 FIGHTABLE_HOSTILES 内。
+
+    猎犬/火猎犬/冰猎犬/蜘蛛/蜘蛛战士/角蛙。Boss、树精、触手、暗影怪都不算。
+    """
+    if not isinstance(unit, dict):
+        return False
+    if not is_hostile_unit(unit) or is_hostile_nest_unit(unit):
+        return False
+    stem = engine_prefab(unit.get("prefab") or unit.get("name"))
+    return bool(stem) and stem in FIGHTABLE_HOSTILES
 
 
 def _nm(opt):

@@ -15,6 +15,33 @@ HOME_UNIT_MARKERS = (
     "homenew_", "survivorpost", "ros_daar_", "home_warehouse",
 )
 
+# 身体护甲槽（Starve.EquipType.Body）。实机 armorwood 穿戴后 equip_slot=2。
+BODY_EQUIP_SLOT = 2
+
+
+def _body_armor(src):
+    """身体护甲槽条目。st 没直接给 body_armor 就从 equipped_items 里找 equip_slot==2。"""
+    if not isinstance(src, dict):
+        return None
+    ba = src.get("body_armor")
+    if isinstance(ba, dict):
+        return ba
+    if isinstance(ba, str) and ba:
+        return {"prefab": ba, "equip_slot": BODY_EQUIP_SLOT}
+    rows = src.get("equipped_items")
+    if not isinstance(rows, list):
+        return None
+    for it in rows:
+        if not isinstance(it, dict) or not it.get("prefab"):
+            continue
+        try:
+            slot = int(it.get("equip_slot"))
+        except (TypeError, ValueError):
+            continue
+        if slot == BODY_EQUIP_SLOT:
+            return it
+    return None
+
 
 class Perception:
     def __init__(self, gs_mod=None, clock_fn=None, home_level=4, bag_capacity=20):
@@ -110,6 +137,7 @@ class Perception:
             "inventory_items": items if (items is None or isinstance(items, list)) else None,
             "equipped": st["equipped"] if "equipped" in st else None,
             "equipped_items": st.get("equipped_items"),
+            "body_armor": _body_armor(st),
             "hotbar_items": st.get("hotbar_items"),
             "warehouse": st.get("warehouse"),
             "bag_unlock_size": st.get("bag_unlock_size"),
@@ -160,6 +188,7 @@ class Perception:
             "inventory_items": None,
             "equipped": None,
             "equipped_items": None,
+            "body_armor": None,
             "hotbar_items": None,
             "warehouse": None,
             "bag_unlock_size": None,
@@ -204,6 +233,8 @@ class Perception:
             "position": st.get("position", fast.get("position")),
             "in_world": st.get("in_world", fast.get("in_world")),
             "equipped": equipped,
+            "equipped_items": st.get("equipped_items"),
+            "body_armor": _body_armor(st) or _body_armor(fast),
             "scene_kind": scene or "unknown",
             "zone_id": zone_id,
             "home_level": st.get("home_level", fast.get("home_level", self.home_level)),
@@ -236,6 +267,7 @@ class Perception:
             "in_world": None,
             "equipped": None,
             "equipped_items": None,
+            "body_armor": None,
             "hotbar_items": None,
             "warehouse": None,
             "bag_unlock_size": None,
@@ -255,6 +287,7 @@ class Perception:
                 snap[key] = fallback.get(key)
             else:
                 snap[key] = None
+        snap["body_armor"] = _body_armor(st) or _body_armor(fallback)
         return snap
 
     def _call_gs(self, units, inventory):

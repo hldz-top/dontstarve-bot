@@ -21,7 +21,8 @@ DEFAULT_HUD_EVENTS = os.path.join(_ROOT, "config", "hud_events.jsonl")
 DEFAULT_ESCALATION_V2 = os.path.join(_ROOT, "config", "escalation_v2.json")
 
 _FAIL_STOPS = {"BLOCKED", "NO_TARGET", "NO_TOOL", "WATERLINE_LOW", "WRONG_SCENE"}
-_BAG_KEYS = ("log", "axe", "goldenaxe", "torch", "shovel", "cutgrass", "twigs", "flint")
+_BAG_KEYS = ("log", "axe", "goldenaxe", "torch", "shovel", "cutgrass", "twigs", "flint",
+             "spear", "armorwood")
 # 小脑每次快读都回调，HUD 最多 1.5 秒落一次盘。
 _LIVE_SYNC_S = 1.5
 # 沙盒一帧掉这么多血就记进海马体，交给皮层判断要不要休整。
@@ -1194,7 +1195,8 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
     )
 
     def craft_fn(item, snap=None):
-        cn = {"axe": "斧子", "torch": "火把", "shovel": "铲子"}.get(item, item)
+        cn = {"axe": "斧子", "torch": "火把", "shovel": "铲子",
+              "spear": "长矛", "armorwood": "木甲"}.get(item, item)
         src = snap if isinstance(snap, dict) else getattr(perc, "_full", None)
         scene = None
         if isinstance(src, dict):
@@ -1238,9 +1240,12 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
         enter_settle_s=1.2,
         escape_settle_s=0.6,
         has_close_x_fn=lambda: clock.has_close_x(hud_locator._screencap()),
+        # 自卫清怪的入夜熔断要能在砍怪间隙极速复查轮盘（只读像素，不进皮层）。
+        clock_fn=sens.check_clock_only,
     )
     # 真机没标定开背包吃食物。家园 ≤5 级回城约 5 秒免费回满，关掉进食避免空点卡死。
-    shield = reflex_shield.ReflexShield(can_eat=False)
+    # 传 coords：btn_attack 未验证时脊髓绝不放行自卫反杀。
+    shield = reflex_shield.ReflexShield(can_eat=False, coords=coords)
     cb = muscle_memory.Cerebellum(
         sens, shield, hip, reg,
         move_skill=move, tap_fn=tap_fn, coords=coords,

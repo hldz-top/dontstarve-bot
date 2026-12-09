@@ -24,11 +24,13 @@ _VIEW_KEYS = (
     "position", "hp", "hunger", "sanity", "in_world", "scene_kind", "zone_id",
 )
 _FOOD_MARKS = ("berries", "berrybush", "carrot")
-_TOOLS = ("axe", "goldenaxe", "torch", "shovel", "goldenshovel", "pickaxe")
+_TOOLS = ("axe", "goldenaxe", "torch", "shovel", "goldenshovel", "pickaxe",
+          "spear", "armorwood", "armorgrass")
 _DUR_KEYS = ("dur", "durability", "left", "useLeft", "uses")
 _BAG_KEYS = (
     "cutgrass", "twigs", "flint", "log", "torch",
     "axe", "goldenaxe", "shovel", "goldenshovel",
+    "spear", "armorwood", "armorgrass",
     "green_cap_cooked", "taffy", "meatballs", "carrot", "berries",
 )
 _CLOCK_PHASES = ("day", "dusk", "imminent_night", "night")
@@ -119,6 +121,13 @@ class Sensory:
             equipped = eq.get("prefab") or eq.get("name")
         else:
             equipped = eq
+        body = obs.get("body_armor")
+        if isinstance(body, dict):
+            body_armor = body.get("prefab") or body.get("name")
+        elif isinstance(body, str):
+            body_armor = body or None
+        else:
+            body_armor = None
         brief = {
             "scene": obs.get("scene_kind"),
             "in_world": obs.get("in_world"),
@@ -134,6 +143,7 @@ class Sensory:
                 "est_secs_to_night": clock.get("est_secs_to_night"),
             },
             "equipped": equipped,
+            "body_armor": body_armor,
             "tool_dur": tool_durability(obs),
             "free_slots": obs.get("bag_free_slots"),
             "warehouse_log": warehouse_log(obs),
@@ -418,6 +428,10 @@ def tool_durability(obs):
         take(eq)
     elif isinstance(eq, str) and obs.get("equipped_dur") is not None:
         _put_max_dur(out, eq, obs.get("equipped_dur"))
+    # 身体护甲槽：armorwood/armorgrass 的耐久也要能读到。
+    body = obs.get("body_armor")
+    if isinstance(body, dict):
+        take(body)
     for key in ("equipped_items", "inventory_items", "hotbar_items"):
         rows = obs.get(key)
         if not isinstance(rows, list):

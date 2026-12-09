@@ -49,7 +49,7 @@ SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思�
 3. 白天和黄昏都可以正常干活。黑夜降临的瞬间脊髓会自动举火把或现场续造。不要在黄昏提前停工，也不要为了躲夜逃回家（回家会暂停沙盒时间）。
 4. 砍树时如果带着铲子，小脑会自动挖树根，多拿 1 原木。燧石和树枝有闲余就顺手造铲子。已有至少 1 把高耐久斧（tool_dur.axe≥50）且需砍树时，即使燧石暂时仅 1~2 颗也优先直接 harvest_forest 砍树（小脑砍树途中会自动顺手捡燧石），绝不为凑第 3 颗燧石放弃眼前树林；只有 0 斧或最佳斧耐久<30 且原料不够续造斧时，才专程 explore_and_replenish 找燧石。
 目标完成度只看 goal.deposited_logs / goal.target_logs（本轮新入仓原木数）。warehouse_log 包含历史存量，不能把 warehouse_log 当成本轮已完成进度。
-5. 沙盒每 7 天刷一波猎犬（7 天周期）。收到 recent_events 里的掉血或猎犬撤离事件，先回满休整或调整路线，不要无视危险复读同一个失败宏。
+5. 沙盒每 7 天刷一波猎犬（7 天周期）。收到 recent_events 里的掉血或猎犬撤离事件，先回满休整或调整路线，不要无视危险复读同一个失败宏。家园材料够时，出门前顺手备齐 1 根长矛 + 1 件木甲：白天/黄昏遇到 1~2 只猎犬/蜘蛛/角蛙，脊髓会用矛+甲自卫反杀；黑夜或强敌仍然撤离，绝不为换矛熄火。
 6. 每次只输出一个 JSON 对象，不要 markdown，不要额外解释：{"thought":"简短中文思考","status":"continue"|"done"|"escalate","plan":[{"tool":"...","args":{...}}]}。plan 最多 3 步。tool 只能是下面 6 个。目标已经达成就 status="done" 且 plan=[]。局面无法安全继续就 status="escalate"。
 
 宏签名（场景不对就先 travel，禁止直接派错场景的宏）：
@@ -58,7 +58,7 @@ SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思�
 - explore_and_replenish: {"mode":"replenish"|"forest","focus":["cutgrass","twigs","flint"],"max_steps":8}。仅 scene="sandbox"。
 - harvest_forest: {"target_logs":40,"dig_stumps":true,"sweep":true,"max_trees":8}。仅 scene="sandbox"。
 - goto_landmark: {"xy":{"x":0,"z":0},"sweep":true}。仅 scene="sandbox"。
-- craft_gear: {"items":["axe"|"torch"|"shovel"]}。家园和沙盒都可以，背包原料够才造。"""
+- craft_gear: {"items":["axe"|"torch"|"shovel"|"spear"|"armorwood"]}。家园和沙盒都可以，背包原料够才造。"""
 
 
 def _api_key():
@@ -316,6 +316,56 @@ def _harvest_step(hippocampus):
     })
 
 
+def _warehouse_log(obs):
+    """家园仓库存量。没读到仓库就是 0，不拿它当本轮进度。"""
+    house = obs.get("warehouse") if isinstance(obs, dict) else None
+    if not isinstance(house, dict):
+        return 0
+    val = _num(house.get("log"), 0)
+    return max(0, int(val or 0))
+
+
+def _body_armor_prefab(obs):
+    """身上穿着的护甲 prefab。真机在 body_armor，旧快照从 equipped_items 兜底。"""
+    if not isinstance(obs, dict):
+        return ""
+    body = obs.get("body_armor")
+    if isinstance(body, dict):
+        return str(body.get("prefab") or body.get("name") or "")
+    if isinstance(body, str):
+        return body
+    for it in obs.get("equipped_items") or []:
+        if not isinstance(it, dict):
+            continue
+        try:
+            slot = int(it.get("equip_slot"))
+        except (TypeError, ValueError):
+            continue
+        if slot == 2:
+            return str(it.get("prefab") or it.get("name") or "")
+    return ""
+
+
+def _home_fight_gear(obs):
+    """家园出门前要补的防身装备。按需，最多同时补矛和甲两件。
+
+    长矛：twigs>=2 + cutgrass>=3 + flint>=1（草×3 自动合草绳）。
+    木甲：既没穿也身上没有，且 cutgrass>=6、carried_log + warehouse_log >= 8。
+    """
+    need = []
+    if (_carried(obs, "spear") <= 0
+            and _carried(obs, "twigs") >= 2
+            and _carried(obs, "cutgrass") >= 3
+            and _carried(obs, "flint") >= 1):
+        need.append("spear")
+    if _body_armor_prefab(obs) != "armorwood":
+        if (_carried(obs, "armorwood") <= 0
+                and _carried(obs, "cutgrass") >= 6
+                and _carried(obs, "log") + _warehouse_log(obs) >= 8):
+            need.append("armorwood")
+    return need
+
+
 def _should_bank(obs, hippocampus):
     free = _free_slots(obs)
     carried = _carried(obs, "log")
@@ -379,6 +429,14 @@ def _home_plan(obs):
             _step("craft_gear", {"items": ["torch"]}),
             _step("travel", {"dest": "sandbox"}),
         ])
+    # 斧头和火把都齐了才谈防身：缺矛就补矛，缺甲就补甲。料不够不动，保持旧路径。
+    if _has_any(obs, _AXES) and _has_any(obs, ("torch",)):
+        need = _home_fight_gear(obs)
+        if need:
+            return _pack("出门前备齐长矛+木甲，白天能自卫反杀猎犬", "continue", [
+                _step("craft_gear", {"items": need}),
+                _step("travel", {"dest": "sandbox"}),
+            ])
     return _pack("0 斧残局也进沙盒，开新图补料", "continue", [
         _step("travel", {"dest": "sandbox"}),
     ])
@@ -493,7 +551,8 @@ def _manual_brief(obs):
     obs = obs if isinstance(obs, dict) else {}
     bag = {}
     for pref in ("cutgrass", "twigs", "flint", "log", "axe", "goldenaxe",
-                 "torch", "shovel", "goldenshovel"):
+                 "torch", "shovel", "goldenshovel",
+                 "spear", "armorwood", "armorgrass"):
         n = _carried(obs, pref)
         if n:
             bag[pref] = n
@@ -514,6 +573,7 @@ def _manual_brief(obs):
         "free_slots": _free_slots(obs),
         "home_level": obs.get("home_level"),
         "bag": bag,
+        "body_armor": _body_armor_prefab(obs) or None,
         "low": list(obs.get("low_prefabs") or []),
         "waterline": obs.get("waterline") or "",
     }

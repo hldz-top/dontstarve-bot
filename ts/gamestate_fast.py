@@ -606,6 +606,8 @@ CARRY_BAG_TYPES = (BAG_INVENTORY, BAG_ACTIVE, BAG_EXTRA, BAG_EQUIP)
 # 6 在内存里也有，但装的是没有 prefab 的占位。仓库计数三者都算，随身背包一律不含。
 WAREHOUSE_BAG_TYPES = (BAG_HOME, BAG_HOME_RES, BAG_HOME_FOOD)
 HAND_EQUIP_SLOT = 1   # Starve.EquipType.Weapon
+# 身体护甲槽。实机验证 armorwood 穿戴后 bag_type=3, equip_slot=2。
+BODY_EQUIP_SLOT = 2   # Starve.EquipType.Body
 BAG_TYPE_NAMES = {
     0: "Invalid", 1: "Inventorybag", 2: "Activeitembag", 3: "Equipbag",
     4: "Extrabag", 5: "Container", 6: "HomeDepository", 7: "Taskbag",
@@ -1187,6 +1189,18 @@ def split_bag_items(rows, saw_warehouse=False, unlock_size=None):
             if it.get("item_obj_id") is not None:
                 hand["item_obj_id"] = it.get("item_obj_id")
             break
+    # 身体护甲槽：实机 armorwood 穿戴后 bag_type=3, equip_slot=2。没穿就是 None。
+    body_armor = None
+    for it in equipped_items:
+        if it.get("equip_slot") != BODY_EQUIP_SLOT:
+            continue
+        body_armor = {"prefab": it.get("prefab"), "dur": it.get("dur"),
+                      "left": it.get("left"), "useLeft": it.get("useLeft", it.get("left")),
+                      "slot": it.get("slot"),
+                      "equip_slot": BODY_EQUIP_SLOT, "bag_type": BAG_EQUIP}
+        if it.get("item_obj_id") is not None:
+            body_armor["item_obj_id"] = it.get("item_obj_id")
+        break
     warehouse = None
     if saw_warehouse:
         warehouse = {}
@@ -1209,6 +1223,7 @@ def split_bag_items(rows, saw_warehouse=False, unlock_size=None):
         "items": items,
         "count": count,
         "equipped": hand,
+        "body_armor": body_armor,
         "equipped_items": equipped_items,
         "warehouse": warehouse,
         "bag_unlock_size": unlock,
@@ -1374,6 +1389,8 @@ def _apply_bag_read(out, got, full):
             out["inventory_items"] = got["items"]
     if "equipped" in got:
         out["equipped"] = got.get("equipped")
+    if "body_armor" in got:
+        out["body_armor"] = got.get("body_armor")
     if "equipped_items" in got:
         out["equipped_items"] = got.get("equipped_items")
     if "warehouse" in got:
@@ -1541,6 +1558,8 @@ def _read_fast(c, units=False, inv=False):
             if isinstance(got, dict):
                 if got.get("equipped"):
                     out["equipped"] = got["equipped"]
+                if got.get("body_armor"):
+                    out["body_armor"] = got["body_armor"]
                 if got.get("equipped_items"):
                     out["equipped_items"] = got["equipped_items"]
     except Exception:

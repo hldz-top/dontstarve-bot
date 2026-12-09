@@ -25,7 +25,7 @@ _STOPS = {
     "DONE", "REFLEX", "PLAYER_DEAD", "BAG_FULL", "BATCH_REACHED", "WATERLINE_LOW",
     "NO_TARGET", "NO_TOOL", "BLOCKED", "WRONG_SCENE",
 }
-_CRAFTABLE = ("axe", "torch", "shovel")
+_CRAFTABLE = ("axe", "torch", "shovel", "spear", "armorwood")
 _AXES = ("axe", "goldenaxe")
 _BASICS = ("cutgrass", "twigs", "flint")
 # 出门线，与 rule_engine / campaign 的 (hp, sanity, hunger) 一致。
@@ -1178,12 +1178,17 @@ class Cerebellum(object):
             if name == "torch" and _phase_of(obs) not in ("night", "imminent_night"):
                 # 手游制造完会自动装备火把。白天/黄昏造完立刻切回斧头，别空烧耐久。
                 self._sheath_torch(obs, force_refresh=False)
+            if name == "armorwood":
+                # 造完木甲自动穿上（手游多数会自己穿，没穿就补一次）。失败静默。
+                self._wear_body_armor(obs)
         return self._finish("craft_gear", True, "DONE", "制造完成", delta={"crafted": made})
 
     def home_pitstop(self, deposit_logs=True, clear_junk=True, rest=True, max_rest_polls=25):
         obs = self._observe(force=True)
         if obs.get("scene_kind") != "home":
             return self._finish("home_pitstop", False, "WRONG_SCENE", "整备只在家园")
+        # 家园主背包懒加载：先开合一次把 slot 1..9 唤醒，否则存仓会把半份快照当全部。
+        obs = self._wake_home_bag(obs)
         deposited = 0
         if deposit_logs and waterline.carried_count(obs, "log") > 0:
             house = _skill(self.registry, "warehouse_deposit")
@@ -1327,6 +1332,9 @@ class Cerebellum(object):
         if action == "player_dead":
             # 幽灵界面没有回家按钮，点了只会空耗。停手等人工处理。
             return
+        if action == "fight_hostile":
+            self._fight_hostile(obs, act=act)
+            return
         if action == "escape_home":
             self._escape(obs, act=act)
             return
@@ -1360,6 +1368,52 @@ class Cerebellum(object):
             return
         if action == "night_hold":
             self._night_hold(obs)
+
+    def _fight_hostile(self, obs, act=None):
+        """脊髓判过五重门槛才走到这里。技能缺失/返回失败都立刻无缝转回家。"""
+        got = _call(_skill(self.registry, "fight_hostile"), "execute", snap=obs)
+        if not _ok(got):
+            self._escape(obs, act=act)
+            return
+        self._invalidate()
+
+    def _wear_body_armor(self, obs):
+        """造完木甲补穿一次。已经穿着/包里没有/换装失败都静默，不覆盖造装成功。"""
+        try:
+            if _body_armor_prefab(obs) == "armorwood":
+                return False
+            if waterline.carried_count(obs, "armorwood") <= 0:
+                return False
+            got = _call(_skill(self.registry, "equip"), "execute",
+                        snap=obs, prefab="armorwood")
+            return _ok(got)
+        except Exception:
+            return False
+
+    def _wake_home_bag(self, obs):
+        """家园主背包懒加载：开合一次背包再重读，避免 slot 1..9 漏读。
+
+        回城/造装后 CInventory.itemLst 可能只挂着半份快照。真机才动：
+        没有 tap_fn、或 btn_bag/panel_close 未验证就原样返回。
+        """
+        if not isinstance(obs, dict) or obs.get("scene_kind") != "home":
+            return obs
+        if not _bag_looks_lazy(obs):
+            return obs
+        if self.tap_fn is None:
+            return obs
+        bag_ok, bag_xy = skill_pack._verified_xy(self.coords, "btn_bag")
+        close_ok, close_xy = skill_pack._verified_xy(self.coords, "panel_close")
+        if not bag_ok or not close_ok:
+            return obs
+        skill_pack._tap(self.tap_fn, bag_xy)
+        if self.sweep_settle_s > 0:
+            time.sleep(0.8)
+        skill_pack._tap(self.tap_fn, close_xy)
+        if self.sweep_settle_s > 0:
+            time.sleep(0.4)
+        self._invalidate()
+        return self._observe(force=True) or obs
 
     def _night_hold(self, obs):
         skill = _skill(self.registry, "night_hold")
@@ -1920,7 +1974,7 @@ class Cerebellum(object):
         if act is None or _reflex_rule(act) != "R0":
             return None
         action = _reflex_action(act)
-        if action not in ("player_dead", "escape_home"):
+        if action not in ("player_dead", "escape_home", "fight_hostile"):
             return None
         return _reflex_text(act) or action
 
@@ -2319,6 +2373,55 @@ def _has_live_bag(snap):
     if isinstance(snap.get("inventory"), dict):
         return True
     return isinstance(snap.get("inventory_items"), list)
+
+
+def _body_armor_prefab(snap):
+    """身上穿着的护甲 prefab。真机在 body_armor，旧快照从 equipped_items 兜底。"""
+    if not isinstance(snap, dict):
+        return ""
+    body = snap.get("body_armor")
+    if isinstance(body, dict):
+        return str(body.get("prefab") or body.get("name") or "")
+    if isinstance(body, str):
+        return body
+    rows = snap.get("equipped_items")
+    if isinstance(rows, list):
+        for it in rows:
+            if not isinstance(it, dict):
+                continue
+            try:
+                slot = int(it.get("equip_slot"))
+            except (TypeError, ValueError):
+                continue
+            if slot == 2:
+                return str(it.get("prefab") or it.get("name") or "")
+    return ""
+
+
+def _bag_looks_lazy(snap):
+    """家园背包疑似懒加载：有格子明细，但主背包那 9 格（bag_type 1 / slot 0..9）一格都没读到。"""
+    if not isinstance(snap, dict):
+        return False
+    items = snap.get("inventory_items")
+    if not isinstance(items, list) or not items:
+        return False
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        bt = it.get("bag_type", it.get("bag_key"))
+        if bt is not None:
+            try:
+                if int(bt) != 1:
+                    continue
+            except (TypeError, ValueError):
+                continue
+        try:
+            slot = int(it.get("slot"))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= slot <= 9:
+            return False
+    return True
 
 
 def _equipped_prefab(snap):
