@@ -5104,6 +5104,75 @@ class ProactiveHostileAvoidanceTests(unittest.TestCase):
         self.assertGreater(events[0][1][0], -66.0)
 
 
+class FrogAndPondAvoidanceTests(unittest.TestCase):
+    """角蛙与青蛙池塘进主动躲避清单。
+
+    角蛙按前缀认，即使快照缺 cls/actions 也要认成敌怪；蛙腿/三明治/水花/宠物
+    青蛙用禁配表排除，绝不误判。青蛙池塘是刷新点，pond / pond_build / pond_mos
+    都要画 10 格禁区，但 pond_algae 这类地上杂物不算。
+    """
+
+    def test_frog_prefabs_are_hostile_without_cls_or_actions(self):
+        for name in ("frog", "frog_build", "frog_basic", "FROG_BUILD"):
+            self.assertTrue(domain_kb.is_hostile(name), name)
+        self.assertEqual(domain_kb.engine_prefab("frog_build"), "frog")
+        # 快照缺 cls/actions 也得认出来，否则角蛙贴脸了还不跑。
+        self.assertTrue(domain_kb.is_hostile_unit({"prefab": "frog_build"}))
+        self.assertTrue(domain_kb.is_hostile_unit({"name": "frog", "dist": 3.0}))
+        self.assertTrue(domain_kb.is_hostile_unit({
+            "prefab": "frog_build", "cls": "UnitCreature",
+            "actions": [6, 12], "dist": 5.0, "x": 5.0, "z": 0.0,
+        }))
+
+    def test_frog_loot_food_fx_and_critter_are_never_hostile(self):
+        for name in ("froglegs", "froglegs_cooked", "frogglebunwich",
+                     "frogsplash", "critter_frog", "critter_frog_paper",
+                     "frognewton", "frogheadhat", "FROGLEGS"):
+            self.assertFalse(domain_kb.is_hostile(name), name)
+        # 带攻击码也一样：掉在地上的蛙腿不是怪，不许吓得回家。
+        self.assertFalse(domain_kb.is_hostile_unit({
+            "prefab": "froglegs", "cls": "UnitCreature", "actions": [6],
+            "dist": 2.0, "x": 2.0, "z": 0.0,
+        }))
+
+    def test_pond_is_hostile_nest_but_algae_is_not(self):
+        for name in ("pond", "pond_build", "pond_mos", "POND_BUILD"):
+            self.assertTrue(domain_kb.is_hostile_nest(name), name)
+        for name in ("pond_algae", "algae", "flint", ""):
+            self.assertFalse(domain_kb.is_hostile_nest(name), name)
+
+    def test_danger_zones_cover_frog_and_pond(self):
+        snap = _healthy(nearby=[
+            {"prefab": "frog_build", "dist": 12.0, "x": 12.0, "z": 0.0},
+            {"prefab": "pond", "dist": 25.0, "x": 25.0, "z": 0.0},
+            {"prefab": "pond_algae", "dist": 6.0, "x": 6.0, "z": 0.0},
+        ])
+        zones = SP.collect_danger_zones(snap)
+        radii = sorted((round(x), round(z), round(r)) for x, z, r in zones)
+        # 角蛙和池塘都是 10 格；pond_algae 不画圆。
+        self.assertEqual(radii, [(12, 0, 10.0), (25, 0, 10.0)])
+        self.assertTrue(SP.point_in_danger((12.0, 9.9), zones))
+        self.assertTrue(SP.point_in_danger((25.0, 0.0), zones))
+        self.assertFalse(SP.point_in_danger((0.0, 0.0), zones))
+
+    def test_reflex_escapes_near_frog(self):
+        shield = reflex_shield.ReflexShield()
+        near = _healthy(nearby=[{
+            "prefab": "frog_build", "cls": "UnitCreature",
+            "actions": [6, 12], "dist": 5.0, "x": 5.0, "z": 0.0,
+        }])
+        act = shield.evaluate(near)
+        self.assertIsNotNone(act)
+        self.assertEqual((act.rule_id, act.action), ("R0", "escape_home"))
+        self.assertTrue(act.params.get("flee"))
+        self.assertEqual(act.params.get("threat_pos"), [5.0, 0.0, 0.0])
+        # 8 格预警线之外不再触发。
+        far = _healthy(nearby=[{
+            "prefab": "frog_build", "dist": 9.0, "x": 9.0, "z": 0.0,
+        }])
+        self.assertIsNone(shield.evaluate(far))
+
+
 def _paint_bag_x(arr, color=(238, 231, 206), t=6):
     """在右上白叉区画一个米白叉。t 是笔画粗细，跟真机那个叉差不多。"""
     h, w = arr.shape[:2]

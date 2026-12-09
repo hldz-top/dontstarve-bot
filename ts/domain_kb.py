@@ -401,13 +401,17 @@ HOSTILE_FORBID_KEYS = (
     "tentaclespike", "tentaclespots",
     "mermhouse",
     "tallbirdegg", "tallbirdnest",
+    # 角蛙的掉落物/食谱/特效/宠物：名字都带 frog，但绝不咬人。
+    "froglegs", "frogglebunwich", "frogsplash", "critter_frog",
+    # 无花果炖蛙腿，是口粮不是怪。掉在地上也不能吓得回家。
+    "frognewton",
 )
 # 手游敌怪前缀。鸟/兔/蝴蝶/花/地上资源都不在这里。
 HOSTILE_PREFIXES = (
     "spider", "hound", "firehound", "icehound", "crawlinghorror", "terrorbeak",
     "leif", "treeguard", "tentacle", "merm", "tallbird", "killerbee", "walrus",
     "bishop", "knight", "rook", "krampus", "deerclops", "bearger", "dragonfly",
-    "moose",
+    "moose", "frog",
 )
 # 前缀对上之后再看尾巴：战利品、装备、蓝图、建筑不是活怪。
 # 没有这一层，walrus_tusk / bearger_fur / houndwhistle 躺在地上也会被当成怪。
@@ -425,6 +429,8 @@ FAST_HOSTILE_PREFABS = (
 NEST_KEYS = (
     "spider_cocoon", "spiderden", "wasphive", "houndmound", "mermhouse",
     "tallbirdnest",
+    # 青蛙池塘是角蛙刷新点：pond_mos 带后缀，单独列；裸 pond 在 is_hostile_nest 里精确匹配。
+    "pond_mos",
 )
 # 引擎通用攻击动作码。UnitCreature 带这个码就是能咬人的活怪，
 # UnitCampItem 带这个码就是会刷怪的巢穴，不用等人工补 prefab 白名单。
@@ -500,13 +506,16 @@ def is_hostile(prefab):
 
 
 def is_hostile_nest(prefab):
-    """敌怪巢穴/刷新点：蜘蛛巢、黄蜂巢、猎犬丘、鱼人屋、高鸟窝。
+    """敌怪巢穴/刷新点：蜘蛛巢、黄蜂巢、猎犬丘、鱼人屋、高鸟窝、青蛙池塘。
 
     大小写不敏感，_build 后缀也一并去掉。认识它们是为了绕开，不是为了逃跑。
+    池塘按引擎名精确判：pond / pond_build 认，pond_algae 这类地上杂物不认。
     """
     low = engine_prefab(prefab)
     if not low:
         return False
+    if low == "pond":
+        return True
     return any(key in low for key in NEST_KEYS)
 
 
