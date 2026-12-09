@@ -30,6 +30,8 @@ _HP_DROP_NOTE = 10
 # 连续这么多轮 R2 clear_panel 还没清掉面板就停手。地图/背包的红 X 打偏或者面板
 # 被反复重开时，反射会每轮都命中，干跑到 MAX_CYCLES 只是空耗（实机卡过 143 轮）。
 CLEAR_PANEL_STREAK_LIMIT = 5
+# 加载黑屏的 scene="unknown" 最多补读几次再交给皮层。
+UNKNOWN_SCENE_RETRIES = 4
 _GOALS = {
     "wood_2_stacks": (40, 40),
     "wood_20_stacks": (400, 140),
@@ -366,7 +368,8 @@ class NervousRunner(object):
     def __init__(self, sensory, reflex_shield, hippocampus, cerebellum, cortex,
                  hud_state_path=None, hud_events_path=None, escalation_path=None,
                  max_cycles=120, max_stalls=6, logger=None,
-                 max_clear_panel_streak=CLEAR_PANEL_STREAK_LIMIT):
+                 max_clear_panel_streak=CLEAR_PANEL_STREAK_LIMIT,
+                 unknown_retry_sleep_s=3.0):
         self.sensory = sensory
         self.reflex_shield = reflex_shield
         self.hippocampus = hippocampus
@@ -387,6 +390,12 @@ class NervousRunner(object):
             self.max_clear_panel_streak = max(1, int(max_clear_panel_streak))
         except (TypeError, ValueError):
             self.max_clear_panel_streak = CLEAR_PANEL_STREAK_LIMIT
+        try:
+            self.unknown_retry_sleep_s = max(0.0, float(unknown_retry_sleep_s))
+        except (TypeError, ValueError):
+            self.unknown_retry_sleep_s = 3.0
+        # 家园懒背包只在一次连续停留里唤醒一次；离开 home 清零。
+        self._home_bag_woke_streak = 0
         self.logger = logger
         self._live_ts = 0.0
         self._last_hp = None
@@ -408,6 +417,9 @@ class NervousRunner(object):
             while cycles < self.max_cycles:
                 cycles += 1
                 obs = self._observe()
+                # 回城/进沙盒的加载黑屏只给出 scene="unknown"：先等它落定，
+                # 别把瞬态当成「场景不明」丢给皮层触发 CORTEX_ESCALATE。
+                obs = self._settle_unknown_scene(obs)
                 self._note_cycle_hp(obs)
                 # 沙盒 hp<=0 是幽灵界面，任何宏都没有意义。先停手再谈目标。
                 if self._dead_guard(obs):
@@ -486,6 +498,9 @@ class NervousRunner(object):
                         )
                         return self._summary(False, "STALL_ESCALATE", cycles)
                     continue
+                # 家园主背包启动/回城是懒加载的：皮层规划前开合一次唤醒，
+                # 但同一次家园停留只做一次，空包也不会每轮空点。
+                obs = self._maybe_wake_home_bag(obs)
                 decision = self._think(obs, last_result)
                 last_decision = decision
                 status = str(decision.get("status") or "continue")
@@ -552,6 +567,78 @@ class NervousRunner(object):
         except Exception:
             return {}
         return snap if isinstance(snap, dict) else {}
+
+    @staticmethod
+    def _scene_of(obs):
+        if not isinstance(obs, dict):
+            return ""
+        return str(obs.get("scene_kind") or obs.get("scene") or "")
+
+    @classmethod
+    def _scene_is_unknown(cls, obs):
+        return cls._scene_of(obs) == "unknown"
+
+    @staticmethod
+    def _obs_dead(obs):
+        if not isinstance(obs, dict):
+            return False
+        hp = _num_or_none(obs.get("hp", obs.get("health")))
+        return hp is not None and hp <= 0
+
+    def _live_unknown_settle(self):
+        """加载瞬态的补读只有在真机装配下才值得 sleep，离线秒过。
+
+        真机有 tap_fn；DS_COORDS_NO_PROBE 是离线/干跑标记，两种都别拖慢单测。
+        """
+        if os.environ.get("DS_COORDS_NO_PROBE"):
+            return False
+        cb = self.cerebellum
+        return getattr(cb, "tap_fn", None) is not None
+
+    def _settle_unknown_scene(self, obs):
+        """加载瞬态 scene="unknown" 先补读，最多 4 次，等它落成 home/sandbox。
+
+        场景不明会把离线皮层逼进 CORTEX_ESCALATE。回城黑屏那一两帧不该停手；
+        但如果持续 unknown（或玩家已死），原样返回，后续行为与既有路径一致。
+        """
+        if not self._scene_is_unknown(obs):
+            return obs
+        for _ in range(UNKNOWN_SCENE_RETRIES):
+            if self._obs_dead(obs):
+                return obs
+            if self.unknown_retry_sleep_s > 0 and self._live_unknown_settle():
+                time.sleep(self.unknown_retry_sleep_s)
+            fresh = self._observe()
+            if not isinstance(fresh, dict) or not fresh:
+                continue
+            obs = fresh
+            if not self._scene_is_unknown(obs) or self._obs_dead(obs):
+                break
+        return obs
+
+    def _maybe_wake_home_bag(self, obs):
+        """家园主背包懒加载：一次家园停留只开合一次，离开 home 就清零。
+
+        小脑内部自己判断 _bag_looks_lazy / tap_fn，离线无副作用；这里只管
+        别在真·空包上每轮重复开合。
+        """
+        if self._scene_of(obs) != "home":
+            self._home_bag_woke_streak = 0
+            return obs
+        if self._home_bag_woke_streak > 0:
+            return obs
+        cb = self.cerebellum
+        fn = getattr(cb, "_wake_home_bag", None) if cb is not None else None
+        if not callable(fn):
+            return obs
+        self._home_bag_woke_streak = 1
+        try:
+            woke = fn(obs)
+        except Exception:
+            return obs
+        if isinstance(woke, dict) and woke:
+            return woke
+        return obs
 
     def _goal_done(self):
         hip = self.hippocampus

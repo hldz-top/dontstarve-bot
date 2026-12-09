@@ -2651,6 +2651,95 @@ class RunnerTests(unittest.TestCase):
         self.assertNotEqual(result["reason"], "STALL_ESCALATE")
 
 
+class UnknownSceneSettleTests(unittest.TestCase):
+    """加载黑屏的 scene="unknown" 先补读，别把瞬态丢给皮层触发 CORTEX_ESCALATE。"""
+
+    class _SeqSens(object):
+        def __init__(self, frames):
+            self.frames = [dict(frame) for frame in frames]
+            self.observes = 0
+
+        def observe(self, force=True, ttl=8.0, check_clock=True):
+            idx = min(self.observes, len(self.frames) - 1)
+            self.observes += 1
+            return dict(self.frames[idx])
+
+    def _runner(self, sens, brain=None, tap_fn=None, retry_sleep_s=0.0):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hip, _Reg(),
+            tap_fn=tap_fn,
+            now_fn=lambda: 1000.0, night_poll_s=0.0, rest_poll_s=0.0,
+            sweep_settle_s=0.0,
+        )
+        return run_brain.NervousRunner(
+            sens, reflex_shield.ReflexShield(), hip, cb,
+            brain if brain is not None else cortex.Cortex(offline=True, api_key=""),
+            hud_state_path=False, hud_events_path=False, escalation_path=False,
+            max_cycles=1, max_stalls=2, unknown_retry_sleep_s=retry_sleep_s,
+            logger=lambda line: None,
+        )
+
+    def test_transient_unknown_then_home_does_not_escalate(self):
+        home = _home()
+        unknown = dict(home, scene_kind="unknown")
+        sens = self._SeqSens([unknown, unknown, home])
+        scenes = []
+
+        class _Brain(object):
+            def think(self, obs, hippocampus, sensory=None, last_result=None):
+                scenes.append(obs.get("scene_kind"))
+                return {
+                    "thought": "", "status": "continue",
+                    "plan": [], "source": "stub",
+                }
+
+        result = self._runner(sens, _Brain()).run()
+        self.assertEqual(result["reason"], "MAX_CYCLES")
+        self.assertNotEqual(result["reason"], "CORTEX_ESCALATE")
+        # 皮层只看落定后的 home，看不到瞬态 unknown。
+        self.assertEqual(scenes, ["home"])
+        # 原始一帧 + 两次补读：第 3 次看到 home 就停，不再多读。
+        self.assertEqual(sens.observes, 3)
+
+    def test_persistent_unknown_still_escalates(self):
+        home = _home()
+        unknown = dict(home, scene_kind="unknown")
+        sens = self._SeqSens([unknown])
+        result = self._runner(sens).run()
+        self.assertEqual(result["reason"], "CORTEX_ESCALATE")
+        # 原始一帧 + 4 次补读后仍是 unknown：行为与既有单测一致。
+        self.assertEqual(sens.observes, 5)
+
+    def test_dead_unknown_frame_returns_without_retry(self):
+        dead = dict(_home(), scene_kind="unknown", hp=0)
+        sens = self._SeqSens([dead, _home()])
+        result = self._runner(sens).run()
+        # hp<=0 时不再补读等加载：看一眼就交回主循环处理死亡。
+        self.assertEqual(sens.observes, 1)
+        self.assertFalse(result["done"])
+
+    def test_live_unknown_retry_sleeps_between_reads(self):
+        """真机装配才有 tap_fn；每次补读前按注入间隔 sleep。"""
+        home = _home()
+        unknown = dict(home, scene_kind="unknown")
+        sens = self._SeqSens([unknown, home])
+        runner = self._runner(sens, tap_fn=lambda *a: None, retry_sleep_s=3.0)
+        saved = os.environ.pop("DS_COORDS_NO_PROBE", None)
+        sleeps = []
+        orig_sleep = run_brain.time.sleep
+        run_brain.time.sleep = lambda sec: sleeps.append(sec)
+        try:
+            obs = runner._settle_unknown_scene(dict(unknown))
+        finally:
+            run_brain.time.sleep = orig_sleep
+            if saved is not None:
+                os.environ["DS_COORDS_NO_PROBE"] = saved
+        self.assertEqual(obs.get("scene_kind"), "home")
+        self.assertEqual(sleeps, [3.0, 3.0])
+
+
 class V2R5FixTests(unittest.TestCase):
     def test_night_hold_equips_real_slot_not_forged_len(self):
         seen = []
@@ -5906,6 +5995,52 @@ class UrgentEscapeTests(unittest.TestCase):
         self.assertEqual(sens.clocks, 0)
         self.assertEqual(calls, ["escape_home"])
 
+    def test_escape_home_gets_post_flee_position(self):
+        """逃完 15 格再回城：escape_home 的 before 必须是逃跑后的新坐标。"""
+        seen = {}
+        holder = {}
+
+        class _FreshSens(_Sens):
+            def __init__(self, world):
+                _Sens.__init__(self, world)
+                self.fast = {
+                    "scene_kind": "sandbox", "hp": 140, "in_world": True,
+                    "position": [0.0, 0.0, 0.0],
+                }
+
+            def read_fast(self):
+                return dict(self.fast)
+
+        class _Move(object):
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                dest = [float(target[0]), 0.0, float(target[2])]
+                holder["world"].snap["position"] = list(dest)
+                holder["sens"].fast["position"] = list(dest)
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        class _Escape(object):
+            def escape_home(self, snap=None, **kwargs):
+                seen["snap"] = snap
+                return _res(reason="回家")
+
+        snap = _sandbox(hp=140, nearby=[self._spider(7.0)])
+        world = _World(snap)
+        sens = _FreshSens(world)
+        holder["world"] = world
+        holder["sens"] = sens
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hippocampus.Hippocampus(path=False),
+            _Reg(escape_home=_Escape()), move_skill=_Move(), now_fn=lambda: 5000.0,
+        )
+        cb._escape(snap)
+        got = seen.get("snap")
+        self.assertIsInstance(got, dict)
+        # 蜘蛛在东边 (+7)，逃跑落点往西；绝不能还是逃跑前的 (0,0,0)。
+        self.assertLess(got["position"][0], 0.0)
+        self.assertNotEqual(list(got["position"]), [0.0, 0.0, 0.0])
+        # 快读里没有背包字段，原 obs 的字段不能被 None 覆盖掉。
+        self.assertIsInstance(got.get("inventory"), dict)
+
 
 class WaitHomeDeathTests(unittest.TestCase):
     """回家读条途中死了就立刻停，不傻等 45 秒。"""
@@ -5940,6 +6075,99 @@ class WaitHomeDeathTests(unittest.TestCase):
                 read_fast_fn=lambda: {
                     "hp": 140, "in_world": True, "scene_kind": "home",
                     "position": [9.0, 0.0, 9.0],
+                },
+            )
+            got = skill._wait_home([0.0, 0.0, 0.0], clock["t"])
+        finally:
+            SP.time.sleep = orig_sleep
+            SP.time.time = orig_time
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+
+
+class WaitHomeSandboxSceneTests(unittest.TestCase):
+    """沙盒里先跑 15 格不算到家：只有 scene_kind=home 才收工。
+
+    实机 Phase 4 Run #10b：_escape 先逃 15 格再调 escape_home，_wait_home 用
+    moved>1.0 提前判到达，下一轮正好撞上沙盒->家园加载黑屏。
+    """
+
+    def test_sandbox_flee_never_counts_as_arrival(self):
+        reads, sleeps = [], []
+        clock = {"t": 3000.0}
+        sandbox = {
+            "hp": 140, "in_world": True, "scene_kind": "sandbox",
+            "position": [15.0, 0.0, 0.0],
+        }
+        frames = [dict(sandbox), dict(sandbox), dict(sandbox), {
+            "hp": 140, "in_world": True, "scene_kind": "home",
+            "position": [0.0, 0.0, 0.0],
+        }]
+
+        def read_fast():
+            reads.append(1)
+            return frames.pop(0)
+
+        orig_sleep, orig_time = SP.time.sleep, SP.time.time
+        SP.time.sleep = lambda sec: sleeps.append(sec)
+        SP.time.time = lambda: clock["t"]
+        try:
+            skill = SP.RecoverSkill(
+                tap_fn=lambda *a: None, read_fast_fn=read_fast, settle_s=1.0,
+            )
+            got = skill._wait_home([0.0, 0.0, 0.0], clock["t"])
+        finally:
+            SP.time.sleep = orig_sleep
+            SP.time.time = orig_time
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        # 前三帧都在沙盒里：一帧都不能判到家。
+        self.assertEqual(len(reads), 4)
+        self.assertEqual(sleeps[:3], [2.0, 2.0, 2.0])
+        self.assertIn(2.4, sleeps)
+
+    def test_sandbox_forever_times_out_instead_of_fake_arrival(self):
+        sleeps = []
+        clock = {"t": 4000.0}
+
+        def _sleep(sec):
+            sleeps.append(sec)
+            clock["t"] = clock["t"] + float(sec or 0.0)
+
+        orig_sleep, orig_time = SP.time.sleep, SP.time.time
+        SP.time.sleep = _sleep
+        SP.time.time = lambda: clock["t"]
+        try:
+            skill = SP.RecoverSkill(
+                tap_fn=lambda *a: None, settle_s=1.0,
+                read_fast_fn=lambda: {
+                    "hp": 140, "in_world": True, "scene_kind": "sandbox",
+                    "position": [15.0, 0.0, 0.0],
+                },
+            )
+            got = skill._wait_home([0.0, 0.0, 0.0], clock["t"])
+        finally:
+            SP.time.sleep = orig_sleep
+            SP.time.time = orig_time
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "STUCK")
+        self.assertIn("超时", got.reason)
+        # 只按 2 秒轮询到 45 秒上限，绝不在沙盒里走 2.4s 家园淡入/开背包。
+        self.assertGreaterEqual(len(sleeps), 20)
+        self.assertTrue(all(sec == 2.0 for sec in sleeps))
+        self.assertNotIn(2.4, sleeps)
+
+    def test_missing_scene_kind_keeps_legacy_moved_arrival(self):
+        """旧离线 stub 不带 scene_kind：仍按位移确认，别把老测试打断。"""
+        sleeps = []
+        orig_sleep, orig_time = SP.time.sleep, SP.time.time
+        clock = {"t": 5000.0}
+        SP.time.sleep = lambda sec: sleeps.append(sec)
+        SP.time.time = lambda: clock["t"]
+        try:
+            skill = SP.RecoverSkill(
+                read_fast_fn=lambda: {
+                    "hp": 140, "in_world": True, "position": [9.0, 0.0, 9.0],
                 },
             )
             got = skill._wait_home([0.0, 0.0, 0.0], clock["t"])
@@ -6297,6 +6525,57 @@ class HomeBagWakeupTests(unittest.TestCase):
         self.assertTrue(got.ok, got)
         self.assertEqual(world.taps, [])
 
+    def test_runner_wakes_home_bag_once_per_home_stay(self):
+        """主循环在 _think 前唤醒懒背包，但同一次家园停留只开合一次。"""
+        world = _LazyHomeWorld()
+        world.snap["inventory"] = {"log": 0, "axe": 1}
+        sens = _Sens(world)
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hip, _Reg(),
+            tap_fn=world.tap, coords=_coords_ok("btn_bag", "panel_close"),
+            now_fn=lambda: 1000.0, night_poll_s=0.0, rest_poll_s=0.0,
+            sweep_settle_s=0.0,
+        )
+        runner = run_brain.NervousRunner(
+            sens, reflex_shield.ReflexShield(), hip, cb,
+            cortex.Cortex(offline=True, api_key=""),
+            hud_state_path=False, hud_events_path=False, escalation_path=False,
+            max_cycles=3, max_stalls=2, unknown_retry_sleep_s=0,
+            logger=lambda line: None,
+        )
+        runner.run()
+        self.assertEqual(world.bag_opens, 1)
+        self.assertEqual(len(world.taps), 2)
+
+    def test_runner_rearms_home_bag_wake_after_leaving_home(self):
+        class _Cb(object):
+            def __init__(self):
+                self.calls = []
+
+            def _wake_home_bag(self, obs):
+                self.calls.append(obs.get("scene_kind"))
+                woke = dict(obs)
+                woke["woke"] = len(self.calls)
+                return woke
+
+        cb = _Cb()
+        runner = run_brain.NervousRunner(
+            None, None, None, cb, None,
+            hud_state_path=False, hud_events_path=False, escalation_path=False,
+        )
+        home = {"scene_kind": "home"}
+        first = runner._maybe_wake_home_bag(home)
+        second = runner._maybe_wake_home_bag(first)
+        self.assertEqual(cb.calls, ["home"])
+        self.assertEqual(second.get("woke"), 1)
+        # 离开家园清零：下次回城才允许再唤醒一次。
+        runner._maybe_wake_home_bag({"scene_kind": "sandbox"})
+        third = runner._maybe_wake_home_bag(home)
+        self.assertEqual(cb.calls, ["home", "home"])
+        self.assertEqual(third.get("woke"), 2)
+
 
 class SandboxBagWakeupTests(unittest.TestCase):
     """进沙盒后主背包也是懒加载：确认进沙盒后再开合一次背包唤醒 slot 0..9。"""
@@ -6481,6 +6760,43 @@ class CraftPanelCleanupTests(unittest.TestCase):
         self.assertEqual(got.delta.get("spear"), 1)
         self.assertEqual(reads["n"], 2)
         self.assertEqual(len(taps), 2)   # 开合一次背包
+
+    def test_sandbox_craft_axe_refreshes_lazy_bag_and_recounts(self):
+        """沙盒现场造斧也落懒槽：开合一次背包后必须确认成功，不能误报 NO_TOOL。"""
+        taps = []
+        reads = {"n": 0}
+
+        def read_full():
+            reads["n"] += 1
+            if reads["n"] == 1:
+                return {"inventory": {"twigs": 1, "flint": 1}, "inventory_items": []}
+            return {
+                "inventory": {"axe": 1, "twigs": 1},
+                "inventory_items": [
+                    {"prefab": "axe", "num": 1, "slot": 0, "bag_type": 1},
+                ],
+            }
+
+        def craft(item, snap=None, **kwargs):
+            return {"ok": True, "code": "OK", "reason": "造 %s" % item}
+
+        snap = {
+            "scene_kind": "sandbox",
+            "inventory": {"twigs": 2, "flint": 2},
+            "inventory_items": [],
+        }
+        skill = SP.CraftNamedSkill(
+            "craft_axe", "axe", craft_fn=craft,
+            tap_fn=lambda x, y: taps.append((x, y)),
+            coords=_coords_ok("btn_bag", "panel_close"),
+            read_full_fn=read_full,
+        )
+        got = skill.execute(snap=snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertEqual(got.delta.get("axe"), 1)
+        self.assertEqual(reads["n"], 2)
+        self.assertEqual(len(taps), 2)   # 沙盒也要开合一次背包
 
     def test_home_armorwood_counts_warehouse_logs(self):
         made = []

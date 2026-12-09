@@ -2733,9 +2733,16 @@ class RecoverSkill:
                 return _res(False, "STUCK", "回家途中玩家已死亡，停手等人工处理", True, t0=t0)
             pos = last.get("position")
             moved = _xz_dist(_xyz_pos(before), _xyz_pos(pos))
-            arrived = last.get("in_world") is True and (
-                last.get("scene_kind") == "home" or (moved is not None and moved > 1.0)
-            )
+            scene_kind = last.get("scene_kind")
+            if scene_kind == "home":
+                arrived = last.get("in_world") is True
+            elif scene_kind is None:
+                # 旧离线 stub 不带 scene_kind：仍按位移确认，保持兼容。
+                arrived = last.get("in_world") is True and moved is not None and moved > 1.0
+            else:
+                # 沙盒里先跑 15 格再回城：位移超过 1 格不代表到家。这里提前判到达
+                # 就会在沙盒->家园加载黑屏那一帧正好去点背包。
+                arrived = False
             if arrived:
                 # 回城加载瞬间仓库列表可能还挂在主背包上。固定等 2.4 秒：
                 # 真机 escape_settle_s=0.6 时 min(2.5, 0.6*2) 只剩 1.2s，
@@ -2965,9 +2972,13 @@ class CraftNamedSkill:
         )
 
     def _open_bag_refresh(self, snap):
-        """家园开合一次背包，逼 CInventory.itemLst 刷新。不可用（离线无坐标）返回 False。"""
+        """家园/沙盒开合一次背包，逼 CInventory.itemLst 刷新。不可用（离线无坐标）返回 False。
+
+        实机在沙盒现场造斧也会落进主背包懒槽：没开合前 itemLst 读不到新斧，
+        会误报 NO_TOOL 并浪费燧石重造。家园回城同理，两地都要能补这一次开合。
+        """
         scene = snap.get("scene_kind") if isinstance(snap, dict) else None
-        if scene != "home" or self.tap_fn is None:
+        if scene not in ("home", "sandbox") or self.tap_fn is None:
             return False
         bag_ok, bag_xy = _verified_xy(self.coords, "btn_bag")
         close_ok, close_xy = _verified_xy(self.coords, "panel_close")

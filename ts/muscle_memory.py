@@ -1595,18 +1595,43 @@ class Cerebellum(object):
         """
         params = _reflex_params(act)
         urgent = self._urgent_escape_now(obs, act)
+        fled = False
         if not urgent and (params.get("flee")
                            or _danger_near(obs, _FLEE_NEAR_RADIUS)
                            or _acute_drop(obs, act)):
             self._flee_from_danger(obs, act)
+            fled = True
+        escape_snap = obs
+        if fled:
+            # 逃跑已经推进了坐标：把最新快读并进快照，别让 escape_home 拿逃跑前的
+            # 旧坐标当 before，否则 _wait_home 会把「沙盒里跑了 15 格」误判成到家。
+            escape_snap = self._escape_snap(obs)
         skill = _skill(self.registry, "escape_home")
         if skill is not None and hasattr(skill, "escape_home"):
-            _call(skill, "escape_home", snap=obs)
+            _call(skill, "escape_home", snap=escape_snap)
         else:
-            _call(skill, "execute", snap=obs)
+            _call(skill, "execute", snap=escape_snap)
         if self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
             self.hippocampus.add_stat("escapes", 1)
         self._invalidate()
+
+    def _escape_snap(self, obs):
+        """逃跑后交给 escape_home 的快照：有带坐标的快读就合并最新位置。
+
+        快读拿不到 position 时就退回原快照（_land 已把落点写回 obs），绝不编坐标。
+        """
+        base = dict(obs) if isinstance(obs, dict) else {}
+        fast = self._read_fast()
+        if not isinstance(fast, dict) or not fast:
+            return base
+        if skill_pack._xyz_pos(fast.get("position")) is None:
+            return base
+        for key, val in fast.items():
+            # 快读里没扫到的字段是 None，别拿它覆盖 obs 已有的值。
+            if val is None and key in base:
+                continue
+            base[key] = val
+        return base
 
     def _urgent_escape_now(self, obs, act=None):
         """跑不过就别跑：血 ≤60 或 5 格内已有高速追击怪，直接读条回家。
