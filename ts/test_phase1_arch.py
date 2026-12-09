@@ -761,6 +761,160 @@ class WarehouseTests(unittest.TestCase):
         self.assertNotIn("warehouse_log_before", result.delta)
 
 
+class BagSurplusTests(unittest.TestCase):
+    """Run #12：BAG_FULL 乒乓的根因——杂物表漏了吃的，半残火把又无人精简。"""
+
+    COORDS = {
+        "warehouse_open": {"x": 585, "y": 860, "verified": True},
+        "warehouse_deposit_log": {"x": 1860, "y": 214, "verified": True},
+        "warehouse_close_left": {"x": 934, "y": 74, "verified": True},
+        "panel_close": {"x": 2205, "y": 55, "verified": True},
+    }
+
+    @staticmethod
+    def _cell(slot):
+        # 背包格原点 (1591, 216)，步长 (134, 131)，5 列。
+        return (1591 + (slot % 5) * 134, 216 + (slot // 5) * 131)
+
+    def _house(self, taps, after):
+        return SP.WarehouseSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            coords=self.COORDS, settle_s=0,
+            read_full_fn=lambda: dict(after),
+        )
+
+    def test_junk_table_covers_common_bag_clutter(self):
+        for prefab in ("berries", "red_cap", "smallmeat", "monstermeat"):
+            self.assertIn(prefab, SP.JUNK_PREFABS, prefab)
+            self.assertTrue(SP._is_junk(prefab), prefab)
+            self.assertNotIn(prefab, SP.PROTECTED_PREFABS, prefab)
+        # 保护契约一个都不许动。
+        for prefab in ("axe", "torch", "twigs", "flint", "cutgrass", "shovel",
+                       "spear", "armorwood", "armorgrass", "carrot"):
+            self.assertIn(prefab, SP.PROTECTED_PREFABS, prefab)
+            self.assertFalse(SP._is_junk(prefab), prefab)
+
+    def test_food_and_caps_are_deposited_as_junk(self):
+        taps = []
+        house = self._house(taps, {"inventory": {"torch": 1}, "scene_kind": "home"})
+        snap = {
+            "inventory": {
+                "berries": 5, "red_cap": 3, "smallmeat": 2, "monstermeat": 2,
+                "torch": 1,
+            },
+            "inventory_items": [
+                {"prefab": "berries", "slot": 0, "num": 5, "bag_type": 1},
+                {"prefab": "red_cap", "slot": 1, "num": 3, "bag_type": 1},
+                {"prefab": "smallmeat", "slot": 2, "num": 2, "bag_type": 1},
+                {"prefab": "monstermeat", "slot": 3, "num": 2, "bag_type": 1},
+                {"prefab": "torch", "slot": 4, "num": 1, "bag_type": 1},
+            ],
+            "bag_free_slots": 0,
+            "scene_kind": "home",
+        }
+        got = SP.FreeBagSkill(house).execute(snap=snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["deposited"], 0)
+        self.assertEqual(got.delta["junk"],
+                         {"berries": 5, "red_cap": 3, "smallmeat": 2, "monstermeat": 2})
+        for slot in (0, 1, 2, 3):
+            self.assertIn(self._cell(slot), taps)
+        # 只有 1 根火把，未超上限，不许动。
+        self.assertNotIn(self._cell(4), taps)
+
+    def test_surplus_torches_keep_two_freshest(self):
+        taps = []
+        house = self._house(taps, {"inventory": {"torch": 2}, "scene_kind": "home"})
+        snap = {
+            "inventory": {"torch": 5},
+            "inventory_items": [
+                {"prefab": "torch", "slot": 0, "num": 1, "bag_type": 1, "dur": 95},
+                {"prefab": "torch", "slot": 1, "num": 1, "bag_type": 1, "dur": 80},
+                {"prefab": "torch", "slot": 2, "num": 1, "bag_type": 1, "dur": 30},
+                {"prefab": "torch", "slot": 3, "num": 1, "bag_type": 1, "dur": 15},
+                {"prefab": "torch", "slot": 4, "num": 1, "bag_type": 1, "dur": 5},
+            ],
+            "bag_free_slots": 1,
+            "scene_kind": "home",
+        }
+        got = SP.FreeBagSkill(house).execute(snap=snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        # 存火把不是入库原木。
+        self.assertEqual(got.delta["deposited"], 0)
+        self.assertEqual(got.delta["junk"], {"torch": 3})
+        for slot in (2, 3, 4):
+            self.assertIn(self._cell(slot), taps)
+        for slot in (0, 1):
+            self.assertNotIn(self._cell(slot), taps)
+
+    def test_two_torches_kept_and_direct_target_still_blocked(self):
+        taps = []
+        house = self._house(taps, {"inventory": {"torch": 2}})
+        snap = {
+            "inventory": {"torch": 2},
+            "inventory_items": [
+                {"prefab": "torch", "slot": 0, "num": 1, "bag_type": 1, "dur": 90},
+                {"prefab": "torch", "slot": 1, "num": 1, "bag_type": 1, "dur": 20},
+            ],
+            "bag_free_slots": 1,
+            "scene_kind": "home",
+        }
+        got = SP.FreeBagSkill(house).execute(snap=snap)
+        self.assertFalse(got.ok, got)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertEqual(taps, [])
+        # 不传 surplus_keep 时，直接拿 targets=["torch"] 仍被 PROTECTED_PREFABS 拦住。
+        blocked = house.execute(snap=snap, targets=["torch"])
+        self.assertFalse(blocked.ok, blocked)
+        self.assertEqual(blocked.code, "NO_TARGET")
+        self.assertEqual(taps, [])
+
+    def test_armorgrass_pruned_only_when_wood_armor_owned(self):
+        taps = []
+        house = self._house(taps, {"inventory": {"armorwood": 1, "twigs": 4}})
+        with_wood = {
+            "inventory": {"armorwood": 1, "armorgrass": 2, "twigs": 4},
+            "inventory_items": [
+                {"prefab": "armorwood", "slot": 0, "num": 1, "bag_type": 1, "dur": 100},
+                {"prefab": "armorgrass", "slot": 1, "num": 1, "bag_type": 1, "dur": 60},
+                {"prefab": "armorgrass", "slot": 2, "num": 1, "bag_type": 1, "dur": 20},
+                {"prefab": "twigs", "slot": 3, "num": 4, "bag_type": 1},
+            ],
+            "bag_free_slots": 0,
+            "scene_kind": "home",
+        }
+        got = SP.FreeBagSkill(house).execute(snap=with_wood)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["deposited"], 0)
+        self.assertEqual(got.delta["junk"], {"armorgrass": 2})
+        self.assertIn(self._cell(1), taps)
+        self.assertIn(self._cell(2), taps)
+        self.assertNotIn(self._cell(0), taps)
+
+        # 没有木甲就别清草甲，不然夜里裸奔。
+        bare_taps = []
+        bare = SP.WarehouseSkill(
+            tap_fn=lambda x, y=None: bare_taps.append((x, y)),
+            coords=self.COORDS, settle_s=0,
+            read_full_fn=lambda: {"inventory": {"armorgrass": 2, "twigs": 4}},
+        )
+        no_wood = {
+            "inventory": {"armorgrass": 2, "twigs": 4},
+            "inventory_items": [
+                {"prefab": "armorgrass", "slot": 1, "num": 1, "bag_type": 1, "dur": 60},
+                {"prefab": "armorgrass", "slot": 2, "num": 1, "bag_type": 1, "dur": 20},
+                {"prefab": "twigs", "slot": 3, "num": 4, "bag_type": 1},
+            ],
+            "bag_free_slots": 0,
+            "scene_kind": "home",
+        }
+        kept = SP.FreeBagSkill(bare).execute(snap=no_wood)
+        self.assertFalse(kept.ok, kept)
+        self.assertEqual(kept.code, "NO_TARGET")
+        self.assertEqual(bare_taps, [])
+
+
 class ExpectationTests(unittest.TestCase):
     def test_three_strikes_write_diagnostic(self):
         fd, path = tempfile.mkstemp(prefix="esc-", suffix=".json")

@@ -608,7 +608,16 @@ PROTECTED_PREFABS = {
 JUNK_PREFABS = (
     "pinecone", "acorn", "seeds", "spoiled_food", "silk", "gems", "rocks",
     "pickaxe", "flute_pipe",
+    # Run #12 卡死在 BAG_FULL：浆果/蘑菇/小肉/花瓣这类随手捡的占格最多，
+    # 不列进杂物表清包就一格也清不出来。
+    "berries", "red_cap", "blue_cap", "green_cap", "smallmeat", "meat",
+    "monstermeat", "petals", "charcoal", "ash", "houndstooth", "spidergland",
+    "stinger", "froglegs", "foliage", "manure", "poop", "nitre", "goldnugget",
 )
+# 半残火把会越背越多。清包/存仓时只保留前 N 个最高耐久的，多余的勤存掉。
+# 注意：这表只放开「超出 keep 上限的多余格子」，PROTECTED_PREFABS 的
+# 整体保护契约不变（不传 surplus_keep 时一只都存不走）。
+SURPLUS_KEEP_MAX = {"torch": 2}
 CRAFT_CATEGORY = {
     "axe": ("craft_tab_fire", "craft_cat_tools", "craft_slot_axe"),
     "torch": ("craft_tab_fire", "craft_cat_light", "craft_slot_torch"),
@@ -750,6 +759,74 @@ def _is_junk(prefab):
     if p in JUNK_PREFABS or p.endswith("gem"):
         return True
     return False
+
+
+def _surplus_keep_map(surplus_keep):
+    """规范化 surplus_keep：{prefab: 保留格数}。非法条目丢弃，负数当 0。"""
+    out = {}
+    if not isinstance(surplus_keep, dict):
+        return out
+    for pref, keep in surplus_keep.items():
+        p = str(pref or "")
+        if not p:
+            continue
+        try:
+            n = int(keep)
+        except (TypeError, ValueError):
+            continue
+        out[p] = max(0, n)
+    return out
+
+
+def _main_bag_items(snap, prefab):
+    """主背包里的同名明细：bag_type None/1/2/4、有 slot、num>0。
+
+    快捷栏（bag_type 3）和装备槽不在清包范围，不能拿去点存仓格。
+    """
+    out = []
+    if not isinstance(snap, dict) or not prefab:
+        return out
+    for it in snap.get("inventory_items") or []:
+        if not isinstance(it, dict) or it.get("prefab") != prefab:
+            continue
+        if it.get("bag_type") not in (None, 1, 2, 4):
+            continue
+        if it.get("slot") is None:
+            continue
+        try:
+            num = int(it.get("num") or it.get("count") or 0)
+        except (TypeError, ValueError):
+            continue
+        if num <= 0:
+            continue
+        out.append(it)
+    return out
+
+
+def _main_bag_slot_count(snap, prefab):
+    """主背包占格数。没有明细时退回背包读数（离线 mock 常只给 inventory）。"""
+    rows = _main_bag_items(snap, prefab)
+    if rows:
+        return len(rows)
+    try:
+        return int(_count(snap, prefab) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _bag_surplus_keep(snap):
+    """清包时该精简的多余装备。只算超出上限的部分，上限内的原样带走。"""
+    out = {}
+    try:
+        torch_keep = int(SURPLUS_KEEP_MAX.get("torch") or 0)
+    except (TypeError, ValueError):
+        torch_keep = 0
+    if _main_bag_slot_count(snap, "torch") > torch_keep:
+        out["torch"] = torch_keep
+    # 已经有木甲时，草甲就是纯占格；没有木甲还要留着保命。
+    if _owns_count(snap, "armorwood") > 0 and _main_bag_slot_count(snap, "armorgrass") > 0:
+        out["armorgrass"] = 0
+    return out
 
 
 class EquipSkill:
@@ -2409,7 +2486,7 @@ class WarehouseSkill:
         self.step_y = step_y
         self.cols = cols or 5
 
-    def execute(self, snap=None, coords=None, **kwargs):
+    def execute(self, snap=None, coords=None, surplus_keep=None, **kwargs):
         t0 = time.time()
         coords = coords if coords is not None else self.coords
         open_ok, open_xy = _verified_xy(coords, "warehouse_open")
@@ -2431,11 +2508,29 @@ class WarehouseSkill:
             before = _log_of(self._full() or {})
         if before is None:
             before = 0
-        targets = kwargs.get("targets") or kwargs.get("prefabs") or ["log"]
-        targets = [p for p in targets if p and p not in PROTECTED_PREFABS]
-        if not targets:
+        raw_targets = kwargs.get("targets")
+        if raw_targets is None:
+            raw_targets = kwargs.get("prefabs")
+        if raw_targets is None:
+            raw_targets = ["log"]
+        keep_map = _surplus_keep_map(surplus_keep)
+        targets = []
+        for p in raw_targets or []:
+            p = str(p or "")
+            if not p:
+                continue
+            # PROTECTED_PREFABS 照旧拦：只有 surplus_keep 点名的才放开多余格子。
+            if p in PROTECTED_PREFABS and p not in keep_map:
+                continue
+            if p not in targets:
+                targets.append(p)
+        count_keys = list(targets)
+        for p in keep_map:
+            if p not in count_keys:
+                count_keys.append(p)
+        if not targets and not keep_map:
             return _res(False, "NO_TARGET", "没有允许存入的物品", False, t0=t0)
-        before_counts = {p: _count(snap, p) for p in targets}
+        before_counts = {p: _count(snap, p) for p in count_keys}
         pos = snap.get("position")
         door = snap.get("warehouse_pos") or self._warehouse_xyz(snap)
         before_house = _warehouse_count(snap, "log")
@@ -2449,13 +2544,16 @@ class WarehouseSkill:
         _tap(self.tap_fn, open_xy)
         self._pause()
         snap, before, before_house, before_counts = self._hydrate_opened(
-            snap, before, before_house, before_counts, targets,
+            snap, before, before_house, before_counts, count_keys,
         )
         select_ok, select_xy = _verified_xy(coords, "warehouse_select_log")
         if select_ok and "log" in targets:
             _tap(self.tap_fn, select_xy)
             self._pause()
-        cells = self._item_cells(snap, targets)
+        # surplus_keep 点名的 prefab 走「只存多余格子」，不能整类一锅端，免得重复点。
+        plain_targets = [p for p in targets if p not in keep_map]
+        cells = self._item_cells(snap, plain_targets)
+        cells += self._surplus_cells(snap, keep_map)
         if not cells and "log" in targets:
             cells = [dep_xy]
         if not cells:
@@ -2478,7 +2576,7 @@ class WarehouseSkill:
         junk_drop = 0
         dropped = {}
         if after_snap is not None:
-            for pref in targets:
+            for pref in count_keys:
                 if pref == "log":
                     continue
                 got = max(0, int(before_counts.get(pref) or 0) - _count(after_snap, pref))
@@ -2488,7 +2586,10 @@ class WarehouseSkill:
         after_house = _warehouse_count(after_snap, "log") if after_snap else None
         # 离线单测没注入 warehouse 时两边都是 None，仍按背包减量记账。
         # 真机两边都读到了才双账核验：背包减了但仓库没涨，坚决不计入库。
-        if "log" in targets and before_house is not None and after_house is not None:
+        if "log" not in targets:
+            # 这一趟没点原木：背包减量全是杂物，不许算进木头战役进度。
+            actual = 0
+        elif before_house is not None and after_house is not None:
             house_gain = max(0, int(after_house) - int(before_house))
             actual = min(bag_drop, house_gain)
         else:
@@ -2604,6 +2705,32 @@ class WarehouseSkill:
             col = slot % self.cols
             row = slot // self.cols
             cells.append((int(self.origin_x + col * self.step_x), int(self.origin_y + row * self.step_y)))
+        return cells
+
+    def _surplus_cells(self, snap, keep_map):
+        """受保护装备的多余格子。按耐久从高到低排，保留前 keep 个，其余点走。"""
+        if not keep_map:
+            return []
+        cells = []
+        for pref, keep in keep_map.items():
+            rows = []
+            for idx, it in enumerate(_main_bag_items(snap, pref)):
+                try:
+                    slot = int(it.get("slot"))
+                except (TypeError, ValueError):
+                    continue
+                dur = _dur(it)
+                # 耐久读不到的排最后（优先存掉）。同耐久按格子顺序，保证稳定。
+                rank = -1.0 if dur is None else dur
+                rows.append((rank, -idx, slot))
+            rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
+            for _rank, _idx, slot in rows[keep:]:
+                col = slot % self.cols
+                row = slot // self.cols
+                cells.append((
+                    int(self.origin_x + col * self.step_x),
+                    int(self.origin_y + row * self.step_y),
+                ))
         return cells
 
     def _log_cell(self, snap):
@@ -3510,9 +3637,13 @@ class FreeBagSkill:
         for it in snap.get("inventory_items") or []:
             if isinstance(it, dict) and _is_junk(it.get("prefab")) and it.get("prefab") not in junk:
                 junk.append(it.get("prefab"))
-        if not junk:
+        # 半残火把和冗余草甲也占格：上限内的保留，多出来的跟杂物一起存掉。
+        surplus_keep = _bag_surplus_keep(snap)
+        if not junk and not surplus_keep:
             return _res(False, "NO_TARGET", "没有可存的非必需杂物，核心工具原料不存", True)
-        return self.deposit.execute(snap=snap, targets=junk, **kwargs)
+        return self.deposit.execute(
+            snap=snap, targets=junk, surplus_keep=surplus_keep or None, **kwargs,
+        )
 
 
 class IdleSkill:
