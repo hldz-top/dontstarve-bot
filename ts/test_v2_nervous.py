@@ -5448,6 +5448,206 @@ class HarvestBatchCerebellumTests(unittest.TestCase):
         self.assertEqual(hip.stats["stumps_dug"], 0)
 
 
+class WoodcutFallenLogWaitTests(unittest.TestCase):
+    """Run #6 真机根因：树倒后倒地动画约 0.9s 才把圆木吐到地上。
+
+    那一帧的 post_chop_snap 里只有松果。批砍模式（dig_stump=False）当场判
+    「树倒了但背包圆木没有增加」，连着两轮就退出，连批挖树桩都来不及。
+    swing_sleep=0.001 只用来打开真机路径，不拖慢单测。
+    """
+
+    def _rig(self):
+        state = {
+            "swings": 0, "log": 0, "pinecone_picks": 0,
+            "nearby_reads": 0, "logs_on_ground": False,
+        }
+        moves = []
+
+        def tap(x, y=None):
+            if (x, y) == (1904, 660):
+                state["swings"] += 1
+            elif (x, y) == (1980, 845):
+                if state["logs_on_ground"]:
+                    state["log"] += 1
+                else:
+                    state["pinecone_picks"] += 1
+
+        def read_fast():
+            # 真机快门快照：没有 equipped / axe_dur，也没有 nearby。
+            return {
+                "scene_kind": "sandbox", "in_world": True, "hp": 140,
+                "position": [1.0, 0.0, 1.0], "equipped": None,
+            }
+
+        def read_inv():
+            return {"inventory": {"axe": 1, "log": state["log"]}}
+
+        def view(nearby):
+            return {
+                "scene_kind": "sandbox", "position": [1.0, 0.0, 1.0],
+                "inventory": {"axe": 1, "log": state["log"]},
+                "nearby": nearby,
+            }
+
+        def read_nearby():
+            state["nearby_reads"] += 1
+            stump = {
+                "unit_id": 5, "prefab": "evergreen_stump", "actions": [11],
+                "x": 1.5, "z": 1.5, "dist": 0.6,
+            }
+            cones = [
+                {"unit_id": 71, "prefab": "pinecone", "actions": [9],
+                 "x": 1.2, "z": 1.1, "dist": 0.3},
+                {"unit_id": 72, "prefab": "pinecone", "actions": [9],
+                 "x": 1.3, "z": 1.4, "dist": 0.4},
+            ]
+            if state["nearby_reads"] == 1:
+                # 树刚倒这一帧：地上只有松果，圆木还在倒地动画里。
+                return view([stump] + cones)
+            state["logs_on_ground"] = True
+            log = {"prefab": "log", "x": 1.6, "z": 1.6, "dist": 0.6}
+            return view([stump, log] + cones)
+
+        class _Move(object):
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                moves.append(arrive_dist)
+                return {"ok": True, "arrived": True, "dist": 0.3}
+
+        skill = SP.WoodcutSkill(
+            tap_fn=tap, read_fast_fn=read_fast, read_inv_fn=read_inv,
+            read_nearby_fn=read_nearby, move_skill=_Move(),
+            swing_sleep=0.001,
+            btn_fn=lambda name: (1904, 660) if name == "chop" else (1980, 845),
+        )
+        snap = {
+            "equipped": {"prefab": "axe", "dur": 100},
+            "axe_dur": 100,
+            "position": [1.0, 0.0, 1.0],
+            "inventory": {"axe": 1, "log": 0},
+            "choppable_trees": [{
+                "unit_id": 5, "prefab": "evergreen", "actions": [5],
+                "dist": 1.2, "x": 1.5, "z": 1.5,
+            }],
+        }
+        return skill, snap, state, moves
+
+    def test_batch_mode_waits_for_fallen_log_then_picks_it(self):
+        skill, snap, state, moves = self._rig()
+        result = skill.execute(snap, dig_stump=False)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        self.assertEqual(result.delta["log"], 1)
+        self.assertEqual(result.delta["swings"], 5)
+        self.assertEqual(state["log"], 1)
+        # 落地前那一帧没去点松果；等动画落地后重读视野，走近 0.9 格再捡。
+        self.assertEqual(state["pinecone_picks"], 0)
+        self.assertGreaterEqual(state["nearby_reads"], 2)
+        self.assertEqual(moves[-1], 0.9)
+
+
+class HarvestRoamRefreshTests(unittest.TestCase):
+    """Run #6：WoodcutSkill 漫游寻林成功被当成失败，拿旧 obs 复读两次就 BLOCKED。"""
+
+    def _rig(self, snap, wood):
+        world = _World(snap)
+        sens = _CountingSens(world)
+        hip = hippocampus.Hippocampus(path=False)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hip, _Reg(woodcut=wood),
+            now_fn=lambda: 1000.0, night_poll_s=0.0, rest_poll_s=0.0,
+            sweep_settle_s=0.0,
+        )
+        return cb, world, sens, hip
+
+    def test_roam_result_refreshes_obs_and_keeps_chopping(self):
+        snap = _sandbox(choppable_trees=[_tree(1, 2.0, 0.0)])
+        calls = {"n": 0}
+
+        def chop(snap=None, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _res(
+                    reason="漫游寻林 8.0 格，发现活树 0 棵",
+                    delta={"roam_dist": 8.0, "trees_found": 0},
+                )
+            if calls["n"] == 2:
+                return _res(
+                    reason="漫游寻林 5.0 格，发现活树 2 棵",
+                    delta={"roam_dist": 5.0, "trees_found": 2},
+                )
+            inv = snap.setdefault("inventory", {})
+            inv["log"] = int(inv.get("log") or 0) + 2
+            snap["choppable_trees"] = []
+            return _res(reason="砍倒并捡木 +2", delta={"log": 2})
+
+        wood = _FnSkill(chop, "woodcut")
+        cb, world, sens, hip = self._rig(snap, wood)
+        got = cb.harvest_forest(target_logs=40, max_trees=3)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.stop_reason, "DONE")
+        self.assertEqual(got.delta["log"], 2)
+        self.assertEqual(got.delta["trees"], 1)
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(hip.stats["trees_chopped"], 1)
+        # 进门 1 次 + 两次漫游各刷 1 次 + 砍倒后刷 1 次。漫游没累加 fails，
+        # 否则第 2 次漫游就会 fail>=2 以 BLOCKED 收尾，第三刀根本轮不到。
+        self.assertEqual(sens.observes, 4)
+
+
+class HarvestFailsDigStumpsTests(unittest.TestCase):
+    """连着两棵砍不成也要先把身边安全树桩批挖掉再收尾，别白丢一地原木。"""
+
+    class _Wood(_FnSkill):
+        def __init__(self, fn):
+            _FnSkill.__init__(self, fn, "woodcut")
+            self.digs = []
+
+        def dig_nearby_stumps(self, snap=None, reflex_check_fn=None, stop_check_fn=None):
+            self.digs.append({
+                "snap": snap, "reflex": reflex_check_fn, "stop": stop_check_fn,
+            })
+            snap["diggable_stumps"] = []
+            inv = snap.setdefault("inventory", {})
+            inv["log"] = int(inv.get("log") or 0) + 3
+            return _res(
+                reason="挖桩",
+                delta={"stumps_dug": 2, "log": 3, "reflex": None},
+            )
+
+    def test_two_fails_still_digs_stumps_before_blocked(self):
+        snap = _sandbox(
+            choppable_trees=[_tree(1, 2.0, 0.0)],
+            inventory={
+                "axe": 1, "shovel": 1, "log": 0,
+                "twigs": 20, "flint": 20, "cutgrass": 20,
+            },
+            diggable_stumps=[{
+                "prefab": "evergreen_stump", "actions": [11],
+                "x": 4.0, "z": 0.0, "dist": 4.0,
+            }],
+        )
+        state = {"n": 0}
+
+        def chop(snap=None, **kwargs):
+            state["n"] += 1
+            if state["n"] == 1:
+                inv = snap.setdefault("inventory", {})
+                inv["log"] = int(inv.get("log") or 0) + 2
+                return _res(reason="砍倒并捡木 +2", delta={"log": 2})
+            return _res(ok=False, code="TIMEOUT", reason="树倒了但背包圆木没有增加")
+
+        wood = self._Wood(chop)
+        cb, _hip = _cb(_World(snap), {"woodcut": wood})
+        got = cb.harvest_forest(target_logs=40, max_trees=3)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.stop_reason, "BLOCKED")
+        # 退场前补一次换铲批挖，把身边安全树桩清掉。
+        self.assertEqual(len(wood.digs), 1)
+        self.assertTrue(callable(wood.digs[0]["reflex"]))
+        self.assertEqual(got.delta["stumps_dug"], 2)
+        self.assertEqual(got.delta["log"], 5)
+
+
 class UrgentEscapeTests(unittest.TestCase):
     """猎犬/低血/突发掉血秒点回家；中远距蜘蛛仍先反向脱战。"""
 

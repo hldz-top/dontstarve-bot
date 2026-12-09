@@ -30,6 +30,9 @@ WOOD_DANGER_RADIUS = 10.0
 # 砍树途中痛觉红线：hp 掉到 60 以下、一次掉 10 点、或已经死了，立刻中断保命。
 WOOD_HP_RED = 60.0
 WOOD_HP_DROP = 10.0
+# 树倒后倒地动画约 0.9s 才把圆木吐到地上。这之前视野里只有松果，
+# 急着捡会先点松果，然后误判「树倒了但背包圆木没有增加」。
+WOOD_LOG_FALL_S = 0.9
 
 
 def _res(ok, code, reason, retryable, delta=None, t0=None, next_panel=None):
@@ -1480,9 +1483,18 @@ class WoodcutSkill:
             if stumps_dug:
                 full = self._full() or full
         logs = self._nearby_logs(full, xyz, pos)
+        if not logs and not timed_out and self.swing_sleep:
+            # 树刚倒：倒地动画还要约 0.9s 才掉出圆木，这一帧视野里只有松果。
+            # 等落地再读一次视野，别当下就判「树倒了但背包圆木没有增加」。
+            time.sleep(WOOD_LOG_FALL_S)
+            full = self._nearby() or {}
+            if not isinstance(full, dict):
+                full = {}
+            logs = self._nearby_logs(full, xyz, pos)
         interact_at = self._locate_once("interact", INTERACT_BTN) if logs else None
         for lg in logs:
-            _walk(self.move_skill, pos, _xyz(lg) or xyz, arrive=1.2, pos_fn=pos_fn)
+            # 走近距离收紧到 0.9：站远一点时交互焦点容易被旁边松果抢走。
+            _walk(self.move_skill, pos, _xyz(lg) or xyz, arrive=0.9, pos_fn=pos_fn)
             _tap(self.tap_fn, interact_at)
             # swing_sleep==0 是离线单测，不睡。真机默认 0.65，捡木间隔 0.35。
             if self.swing_sleep:
@@ -1497,6 +1509,28 @@ class WoodcutSkill:
         if after is None:
             after = before
         delta_log = max(0, int(after) - int(before))
+        if delta_log <= 0 and not timed_out and self.swing_sleep:
+            # 补捡一次：原木散在松果堆里，第一轮 interact 可能先点了松果。
+            # 只再读一次视野，有剩余圆木就逐个走近点掉，最后轻量读背包核验。
+            retry_view = self._nearby() or {}
+            if not isinstance(retry_view, dict):
+                retry_view = {}
+            retry_logs = self._nearby_logs(retry_view, xyz, pos)
+            if retry_logs:
+                retry_at = self._locate_once("interact", INTERACT_BTN)
+                for lg in retry_logs:
+                    _walk(self.move_skill, pos, _xyz(lg) or xyz, arrive=0.8, pos_fn=pos_fn)
+                    _tap(self.tap_fn, retry_at)
+                    time.sleep(0.35)
+                again = None
+                if self.read_inv_fn is not None:
+                    again = _log_of(self._inv() or {})
+                if again is None and self.read_full_fn:
+                    again = _log_of(self._full() or {})
+                if again is None:
+                    again = _log_of(self._fast() or {})
+                if again is not None:
+                    delta_log = max(0, int(again) - int(before))
         axe_delta = 0
         if dur_start is not None and dur_now is not None:
             axe_delta = dur_now - dur_start

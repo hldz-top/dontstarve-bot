@@ -833,6 +833,13 @@ class Cerebellum(object):
                     _reflex_text(reflex) or _reason(result),
                     chopped, log_gain, stumps, obs, reflex=reflex,
                 )
+            chop_delta = _delta(result)
+            if _ok(result) and ("roam_dist" in chop_delta or "trees_found" in chop_delta):
+                # 漫游寻林是成功推进，不是砍树失败。拿旧 obs 复读一次漫游就会
+                # 直接 BLOCKED，所以先换一份新观测再继续找树，不累加 fails。
+                self._sync_explorer()
+                obs = self._observe(force=True) or obs
+                continue
             if self._chop_succeeded(result):
                 fails = 0
                 chopped += 1
@@ -856,6 +863,20 @@ class Cerebellum(object):
             last_fail = _map_stop(_code(result)) or "BLOCKED"
             self._sync_explorer()
             if fails >= 2:
+                # 批砍模式斧头不离手，树桩全堆到最后。连着两棵砍不成也要先把
+                # 身边的安全树桩清掉再收尾，别白丢一地能挖出原木的树桩。
+                stumps_here = obs.get("diggable_stumps") if isinstance(obs, dict) else None
+                if dig_stumps and (chopped > 0 or stumps_here):
+                    dug, gain, reflex = self._batch_dig_stumps(
+                        obs, target_logs, dig_stumps,
+                    )
+                    stumps += dug
+                    log_gain += gain
+                    if reflex is not None:
+                        return self._harvest_stop(
+                            False, _reflex_stop(reflex), _reflex_text(reflex),
+                            chopped, log_gain, stumps, obs, reflex=reflex,
+                        )
                 return self._harvest_stop(
                     False, last_fail, _reason(result) or "连续砍树失败",
                     chopped, log_gain, stumps, obs,
