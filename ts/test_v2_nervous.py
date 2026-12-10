@@ -5591,6 +5591,503 @@ class BagCloseXTests(unittest.TestCase):
             self.assertEqual(clock.has_close_x(arr), want, path)
 
 
+def _paint_red_x(arr, xf, yf, half=28, t=5, color=(220, 30, 30)):
+    """在归一化坐标处画一个红叉。t 是笔画粗细，覆盖率要过 0.12 门槛。"""
+    h, w = arr.shape[:2]
+    cx, cy = int(w * float(xf)), int(h * float(yf))
+    half = max(2, int(half))
+    span = max(0, int(t) // 2)
+    for i in range(-half, half + 1):
+        y = min(max(0, cy + i), h - 1)
+        for d in range(-span, span + 1):
+            for x in (cx + i + d, cx - i + d):
+                x = min(max(0, x), w - 1)
+                arr[y, x] = color
+    return arr
+
+
+class DailyPopupCloseXTests(unittest.TestCase):
+    """04:00 每日签到弹窗《探险启程》的红叉内缩在 (1875,132)，不是 panel_close。"""
+
+    def test_daily_popup_x_detected_and_keyed(self):
+        arr = _paint_red_x(_world_frame("grass"), 0.78125, 0.122222)
+        self.assertTrue(clock.has_daily_popup_close_x(arr))
+        # 它离 panel_close 很远，普通红叉检测必须还是 False。
+        self.assertFalse(clock.has_red_close_x(arr))
+        self.assertFalse(clock.has_bag_close_x(arr))
+        self.assertEqual(clock.close_x_coord_key(arr), "popup_daily_close")
+        self.assertTrue(clock.has_close_x(arr))
+
+    def test_plain_world_has_no_close_key(self):
+        for kind in ("black", "grass", "minimap"):
+            arr = _world_frame(kind)
+            self.assertFalse(clock.has_daily_popup_close_x(arr), kind)
+            self.assertIsNone(clock.close_x_coord_key(arr), kind)
+            self.assertFalse(clock.has_close_x(arr), kind)
+
+    def test_panel_close_keeps_priority(self):
+        arr = _paint_red_x(_world_frame("grass"), 0.9187, 0.0509)
+        arr = _paint_red_x(arr, 0.78125, 0.122222)
+        self.assertTrue(clock.has_red_close_x(arr))
+        self.assertTrue(clock.has_daily_popup_close_x(arr))
+        self.assertEqual(clock.close_x_coord_key(arr), "panel_close")
+
+    def test_bag_close_key_is_panel_close(self):
+        self.assertEqual(clock.close_x_coord_key(_bag_panel_frame()), "panel_close")
+
+    def test_daily_popup_requires_red_x(self):
+        # 同一位置不是红叉就不许点（比如世界画面里的草地/小地图）。
+        arr = _world_frame("grass")
+        self.assertFalse(clock.has_daily_popup_close_x(arr))
+        self.assertIsNone(clock.close_x_coord_key(arr))
+
+    def test_input_guards(self):
+        import numpy as np
+        self.assertFalse(clock.has_daily_popup_close_x(None))
+        self.assertFalse(clock.has_daily_popup_close_x(np.zeros((4, 4, 3), dtype=np.uint8)))
+        self.assertIsNone(clock.close_x_coord_key(None))
+
+
+class _RockMove(object):
+    """地形 mock：walk_to 直接把玩家挪到目标，记录落点。"""
+
+    def __init__(self, snap):
+        self.snap = snap
+        self.calls = []
+
+    def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+        x, z = float(target[0]), float(target[2])
+        self.calls.append((x, z))
+        self.snap["position"] = [x, 0.0, z]
+        return {"ok": True, "arrived": True, "dist": 0.4}
+
+
+def _rock(uid, prefab, x, z, dist=None, actions=(10,)):
+    return {
+        "id": uid, "prefab": prefab, "actions": list(actions),
+        "x": float(x), "z": float(z),
+        "dist": float(dist if dist is not None else abs(x) + abs(z)),
+    }
+
+
+_MINE_COORDS = {
+    "btn_chop": {"x": 1900, "y": 660, "verified": True},
+    "btn_interact": {"x": 1980, "y": 845, "verified": True},
+}
+
+
+class _MineSnap(object):
+    """沙盒矿点：一只蜘蛛巢挡在 (0,12)，三块矿。"""
+
+    def __init__(self, **over):
+        self.snap = {
+            "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0],
+            "inventory": {"pickaxe": 1}, "equipped": {"prefab": "pickaxe"},
+            "nearby": [
+                # 最近的 rock2 在蜘蛛巢 10 格禁区里，绝不能选。
+                _rock(1, "rock2", 0, 11, dist=1.0),
+                _rock(2, "rock1", 0, -15, dist=8.0),
+                _rock(3, "rock2", 0, -20, dist=12.0),
+            ],
+            "hostiles": [],
+            "hostile_nests": [
+                {"prefab": "spiderden", "cls": "UnitCampItem",
+                 "dist": 11.0, "x": 0.0, "z": 12.0},
+            ],
+        }
+        self.snap.update(over)
+
+
+class MineRockSkillTests(unittest.TestCase):
+    """鹤嘴锄挖矿：金矿优先、避开 10 格禁区、碎矿后捡 goldnugget/rocks/flint。"""
+
+    def _after_mine(self, inventory=None):
+        snap = {
+            "scene_kind": "sandbox", "position": [0.0, 0.0, -18.0],
+            "inventory": {"pickaxe": 1},
+            "nearby": [
+                {"id": 9, "prefab": "goldnugget", "dist": 1.0, "x": 0.0, "z": -18.0},
+                {"id": 10, "prefab": "rocks", "dist": 1.5, "x": 0.5, "z": -19.0},
+                {"id": 11, "prefab": "flint", "dist": 2.0, "x": 0.0, "z": -21.0},
+                # 禁区里的一颗金块：走过去就踩蜘蛛网，不许捡。
+                {"id": 12, "prefab": "goldnugget", "dist": 3.0, "x": 0.0, "z": 11.0},
+            ],
+        }
+        if inventory is not None:
+            snap["inventory"] = inventory
+        return snap
+
+    def test_no_pickaxe_reports_no_tool(self):
+        taps = []
+        skill = SP.MineRockSkill(
+            tap_fn=lambda x, y: taps.append((x, y)), coords=_MINE_COORDS,
+        )
+        got = skill.execute({
+            "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0],
+            "inventory": {}, "equipped": None,
+            "nearby": [_rock(1, "rock2", 3, 0)],
+        })
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "NO_TOOL")
+        self.assertEqual(taps, [])
+
+    def test_safe_rocks_prefer_gold_and_skip_danger(self):
+        snap = _MineSnap().snap
+        rows = SP.safe_mineable_rocks(snap)
+        # 禁区里的 1 号被刨掉；金矿 3 比普通矿 2 优先。
+        self.assertEqual([u["id"] for u in rows], [3, 2])
+        plain = SP.safe_mineable_rocks(snap, prefer_gold=False)
+        self.assertEqual([u["id"] for u in plain], [2, 3])
+
+    def test_mines_gold_rock_and_picks_drops(self):
+        holder = _MineSnap()
+        taps = []
+        move = _RockMove(holder.snap)
+        seq = [
+            self._after_mine(),
+            self._after_mine({"pickaxe": 1, "goldnugget": 2, "rocks": 3, "flint": 1}),
+        ]
+
+        def read_full():
+            return seq.pop(0) if seq else self._after_mine(
+                {"pickaxe": 1, "goldnugget": 2, "rocks": 3, "flint": 1})
+
+        skill = SP.MineRockSkill(
+            move_skill=move, tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=read_full, coords=_MINE_COORDS,
+            max_swings=3, swing_interval=0.0,
+        )
+        got = skill.execute(holder.snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertEqual(got.delta, {"goldnugget": 2, "rocks": 3, "flint": 1})
+        # 先走到安全的 rock2(0,-20)，绝不进蜘蛛巢旁的 rock2(0,11)。
+        self.assertEqual(move.calls[0], (0.0, -20.0))
+        self.assertNotIn((0.0, 11.0), move.calls)
+        # 前三下是 btn_chop 挥镐，之后全是 btn_interact 捡掉落物。
+        self.assertEqual(taps[:3], [(1900, 660)] * 3)
+        self.assertTrue(all(t == (1980, 845) for t in taps[3:]), taps)
+
+    def test_equips_pickaxe_from_bag_before_mining(self):
+        holder = _MineSnap(equipped=None, inventory={"pickaxe": 1})
+        taps = []
+        move = _RockMove(holder.snap)
+        seq = [
+            self._after_mine(),
+            self._after_mine({"pickaxe": 1, "rocks": 1}),
+        ]
+
+        class _Equip(object):
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, prefab, snap=None, **kwargs):
+                self.calls.append(prefab)
+                return SB.SkillResult(
+                    ok=True, code="OK", delta={"equipped": prefab},
+                    cost_s=0.0, reason="", retryable=False, next_panel=None,
+                )
+
+        equip = _Equip()
+        skill = SP.MineRockSkill(
+            move_skill=move, equip_skill=equip,
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: seq.pop(0) if seq else {},
+            coords=_MINE_COORDS, max_swings=3, swing_interval=0.0,
+        )
+        got = skill.execute(holder.snap)
+        self.assertEqual(equip.calls, ["pickaxe"])
+        self.assertTrue(got.ok, got)
+        self.assertGreaterEqual(len(taps), 3)
+
+    def test_no_target_when_all_rocks_in_danger(self):
+        snap = _MineSnap(nearby=[_rock(1, "rock2", 0, 11, dist=1.0)])
+        move = _RockMove(snap.snap)
+        skill = SP.MineRockSkill(
+            move_skill=move, tap_fn=lambda x, y: None, coords=_MINE_COORDS,
+        )
+        got = skill.execute(snap.snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertEqual(move.calls, [])
+
+    def test_abort_fn_interrupts_every_three_swings(self):
+        holder = _MineSnap()
+        calls, taps = [], []
+
+        def abort():
+            calls.append(1)
+            return {"rule_id": "R0"} if len(calls) >= 2 else None
+
+        skill = SP.MineRockSkill(
+            move_skill=_RockMove(holder.snap),
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: self._after_mine(),
+            coords=_MINE_COORDS, max_swings=14, swing_interval=0.0,
+        )
+        got = skill.execute(holder.snap, abort_fn=abort)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "ABORTED")
+        # 第 0 镐前查一次放行，第 3 镐前第二次命中：只挥了 3 镐就交还主循环。
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(taps, [(1900, 660)] * 3)
+
+
+_BUILD_COORDS = {
+    "btn_place_confirm": {"x": 1280, "y": 900, "verified": True},
+    "btn_place_cancel": {"x": 1137, "y": 901, "verified": True},
+    "craft_tab_science": {"x": 2230, "y": 705, "verified": True},
+    "craft_cat_science": {"x": 2070, "y": 396, "verified": True},
+    "craft_slot_researchlab": {"x": 1660, "y": 108, "verified": True},
+}
+
+
+def _home_site(**over):
+    snap = {
+        "scene_kind": "home", "position": [0.0, 0.0, 0.0],
+        "nearby": [], "inventory": {},
+        "warehouse": {"goldnugget": 2, "log": 8, "rocks": 5},
+    }
+    snap.update(over)
+    return snap
+
+
+class _BuildCraft(object):
+    def __init__(self, result=None):
+        self.calls = []
+        self.result = result or {
+            "ok": True, "next_panel": "placing", "needs_place": True,
+        }
+
+    def execute(self, prefab, cn, **kwargs):
+        self.calls.append((prefab, cn, dict(kwargs)))
+        return dict(self.result)
+
+
+class _BuildMove(object):
+    def __init__(self):
+        self.calls = []
+
+    def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+        self.calls.append((float(target[0]), float(target[2])))
+        return {"ok": True, "arrived": True, "dist": 0.2}
+
+
+class PlaceBuildingSkillTests(unittest.TestCase):
+    """家园造科学机器：幂等、材料判仓库、放置核验、失败自动取消。"""
+
+    def test_already_built_is_idempotent(self):
+        taps = []
+        craft = _BuildCraft()
+        snap = _home_site(nearby=[{"prefab": "researchlab", "x": 3.0, "z": 3.0}])
+        got = SP.PlaceBuildingSkill(
+            craft_skill=craft, tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: snap, coords=_BUILD_COORDS, place_settle_s=0,
+        ).execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta, {"already_built": 1})
+        self.assertEqual(taps, [])
+        self.assertEqual(craft.calls, [])
+
+    def test_missing_material_reports_no_tool(self):
+        taps = []
+        craft = _BuildCraft()
+        snap = _home_site(
+            inventory={}, warehouse={"goldnugget": 0, "log": 20, "rocks": 20},
+        )
+        got = SP.PlaceBuildingSkill(
+            craft_skill=craft, tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: snap, coords=_BUILD_COORDS, place_settle_s=0,
+        ).execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "NO_TOOL")
+        self.assertIn("goldnugget", got.reason)
+        self.assertEqual(craft.calls, [])
+        self.assertEqual(taps, [])
+
+    def test_wrong_scene_is_refused(self):
+        craft = _BuildCraft()
+        snap = _home_site(scene_kind="sandbox", inventory={"goldnugget": 9, "log": 9, "rocks": 9})
+        got = SP.PlaceBuildingSkill(
+            craft_skill=craft, tap_fn=lambda x, y: None,
+            read_full_fn=lambda: snap, coords=_BUILD_COORDS, place_settle_s=0,
+        ).execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "WRONG_SCENE")
+        self.assertEqual(craft.calls, [])
+
+    def test_unverified_place_keys_refuse_to_tap(self):
+        taps = []
+        craft = _BuildCraft()
+        snap = _home_site()
+        got = SP.PlaceBuildingSkill(
+            craft_skill=craft, tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: snap,
+            coords={"btn_place_confirm": {"x": 1, "y": 2, "verified": False}},
+            place_settle_s=0,
+        ).execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "UNVERIFIED_COORDS")
+        self.assertEqual(taps, [])
+        self.assertEqual(craft.calls, [])
+
+    def test_builds_from_bag_plus_warehouse_and_confirms(self):
+        # 背包只有一半，仓库补另一半：家园实机会自动扣仓库材料。
+        snap = _home_site(
+            inventory={"log": 2, "rocks": 2},
+            warehouse={"goldnugget": 1, "log": 2, "rocks": 2},
+        )
+        no_lab = {"scene_kind": "home", "position": [1.0, 0.0, 1.0], "nearby": []}
+        with_lab = {
+            "scene_kind": "home", "position": [4.5, 0.0, 4.5],
+            "nearby": [{"prefab": "researchlab", "x": 4.0, "z": 4.0}],
+        }
+        seq = [no_lab, with_lab]
+        taps = []
+        craft = _BuildCraft()
+        move = _BuildMove()
+        skill = SP.PlaceBuildingSkill(
+            craft_skill=craft, move_skill=move,
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: seq.pop(0) if seq else with_lab,
+            coords=_BUILD_COORDS, place_settle_s=0,
+        )
+        got = skill.execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta, {"researchlab": 1})
+        self.assertEqual(len(craft.calls), 1)
+        prefab, cn, kwargs = craft.calls[0]
+        self.assertEqual((prefab, cn), ("researchlab", "科学机器"))
+        self.assertEqual(kwargs.get("strategy"), "category")
+        self.assertEqual(kwargs.get("tab_key"), "craft_tab_science")
+        self.assertEqual(kwargs.get("cat_key"), "craft_cat_science")
+        self.assertEqual(kwargs.get("slot_key"), "craft_slot_researchlab")
+        self.assertIs(kwargs.get("is_building"), True)
+        # 首次落点没生成：确认 → 挪 3.5 格 → 再确认 → 核验成功。
+        self.assertEqual(taps, [(1280, 900), (1280, 900)])
+        self.assertEqual(move.calls, [(4.5, 4.5)])
+
+    def test_place_failure_cancels_placing(self):
+        snap = _home_site()
+        no_lab = {"scene_kind": "home", "position": [1.0, 0.0, 1.0], "nearby": []}
+        taps = []
+        craft = _BuildCraft()
+        skill = SP.PlaceBuildingSkill(
+            craft_skill=craft, move_skill=_BuildMove(),
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: no_lab,
+            coords=_BUILD_COORDS, place_settle_s=0,
+        )
+        got = skill.execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "BLOCKED")
+        # 两次确认都建不出来，必须点取消退出 placing 态。
+        self.assertEqual(taps, [(1280, 900), (1280, 900), (1137, 901)])
+        self.assertIsNone(got.next_panel)
+
+    def test_craft_failure_does_not_tap_place_keys(self):
+        snap = _home_site()
+        taps = []
+        craft = _BuildCraft({"ok": False, "reason": "材料不足或未找到确认按钮"})
+        got = SP.PlaceBuildingSkill(
+            craft_skill=craft, tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: snap, coords=_BUILD_COORDS, place_settle_s=0,
+        ).execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(taps, [])
+        self.assertIn("材料不足", got.reason)
+
+    def test_craft_named_researchlab_counts_warehouse(self):
+        class _Craft(object):
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, *a, **k):
+                self.calls.append((a, k))
+                return {"ok": True, "next_panel": "craft"}
+
+        craft = _Craft()
+        craft_coords = {
+            "craft_tab_science": {"x": 2230, "y": 705, "verified": True},
+            "craft_cat_science": {"x": 2070, "y": 396, "verified": True},
+            "craft_slot_researchlab": {"x": 1660, "y": 108, "verified": True},
+        }
+        skill = SP.CraftNamedSkill(
+            "craft_researchlab", "researchlab", craft_skill=craft, coords=craft_coords,
+        )
+        snap = _home_site(
+            inventory={}, warehouse={"goldnugget": 1, "log": 4, "rocks": 4},
+        )
+        got = skill.execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(len(craft.calls), 1)
+
+        # 仓库懒加载成 None：存量未知，不许提前拦死，交给真机面板判料。
+        lazy = _home_site(inventory={}, warehouse=None)
+        got2 = skill.execute(lazy)
+        self.assertTrue(got2.ok, got2)
+        self.assertEqual(len(craft.calls), 2)
+
+
+class DailyPopupClearTests(unittest.TestCase):
+    """R2 关遮挡面板要认得签到弹窗，并优先点已标定的 popup_daily_close。"""
+
+    def test_clear_panel_prefers_daily_popup_xy(self):
+        taps = []
+        coords = {
+            "popup_daily_close": {"x": 1875, "y": 132, "verified": True},
+            "panel_close": {"x": 2205, "y": 55, "verified": True},
+        }
+        skill = SP.ClearPanelSkill(
+            tap_fn=lambda *a: taps.append(a), coords=coords,
+            daily_popup_fn=lambda: True,
+        )
+        got = skill.execute(snap={"panel": "overlay"}, panel="overlay")
+        self.assertTrue(got.ok, got)
+        self.assertEqual(taps, [(1875, 132)])
+        self.assertIn("popup_daily_close", got.reason)
+
+    def test_clear_panel_without_detection_uses_close_panel(self):
+        taps = []
+        coords = {"popup_daily_close": {"x": 1875, "y": 132, "verified": True}}
+        skill = SP.ClearPanelSkill(
+            tap_fn=lambda act: taps.append(act), coords=coords,
+            daily_popup_fn=lambda: False,
+        )
+        got = skill.execute(panel="overlay")
+        self.assertTrue(got.ok, got)
+        self.assertEqual(taps, ["close_panel"])
+
+    def test_clear_panel_needs_verified_popup_coords(self):
+        taps = []
+        skill = SP.ClearPanelSkill(
+            tap_fn=lambda act: taps.append(act), coords={},
+            daily_popup_fn=lambda: True,
+        )
+        self.assertTrue(skill.execute(panel="overlay").ok)
+        self.assertEqual(taps, ["close_panel"])
+
+    def test_r2_recognizes_daily_popup_without_panel(self):
+        shield = reflex_shield.ReflexShield(daily_popup_fn=lambda: True)
+        act = shield.evaluate(_healthy(panel=None))
+        self.assertIsNotNone(act)
+        self.assertEqual(act.rule_id, "R2")
+        self.assertEqual(act.action, "clear_panel")
+        self.assertEqual(act.params.get("panel"), "overlay")
+        self.assertEqual(act.params.get("coord"), "popup_daily_close")
+        # 默认没有检测钩子：旧装配/旧单测行为完全不变。
+        self.assertIsNone(reflex_shield.ReflexShield().evaluate(_healthy(panel=None)))
+
+    def test_r2_keeps_old_panel_params(self):
+        act = reflex_shield.ReflexShield().evaluate(_healthy(panel="craft"))
+        self.assertEqual(act.rule_id, "R2")
+        self.assertEqual(act.params, {"panel": "craft"})
+        # waiting / loading 不算遮挡，签到钩子也不许把加载页当弹窗。
+        shield = reflex_shield.ReflexShield(daily_popup_fn=lambda: True)
+        self.assertIsNone(shield.evaluate(_healthy(panel="loading")))
+        self.assertIsNone(shield.evaluate(_healthy(panel="waiting")))
+
+
 class _CountingSens(_Sens):
     """记录 observe / check_clock_only 次数，用来证明没有双读、没有多余截屏。"""
 

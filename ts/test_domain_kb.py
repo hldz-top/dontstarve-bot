@@ -217,5 +217,68 @@ class TallbirdEnginePrefab(unittest.TestCase):
             {"prefab": "tallbird_egg", "cls": "UnitItem", "actions": [8, 22, 328]}))
 
 
+class MiningAndScience(unittest.TestCase):
+    """2026-12-10 实机标定：MINE=10，rock2 是金矿，researchlab 是科学机器。"""
+
+    def test_mine_action_and_rock_keys(self):
+        self.assertEqual(D.MINE_ACTION, 10)
+        for prefab in ("rock1", "rock2", "rock_flintless", "rock_moon",
+                       "rock_petrified_tree", "boulder"):
+            self.assertIn(prefab, D.ROCK_PREFAB_KEYS, prefab)
+            self.assertTrue(
+                D.is_mineable_rock({"prefab": prefab, "actions": [10]}), prefab)
+        # 引擎前缀/后缀先剥掉再判，ds_rock1_build 仍是普通矿石。
+        self.assertTrue(D.is_mineable_rock(
+            {"prefab": "ds_rock1_build", "actions": [10]}))
+        # 表外带 rock_ 前缀的也算，漏了不至于空手。
+        self.assertTrue(D.is_mineable_rock(
+            {"prefab": "rock_new_variant", "actions": [10]}))
+
+    def test_mine_action_is_required(self):
+        self.assertFalse(D.is_mineable_rock({"prefab": "rock1", "actions": [5]}))
+        self.assertFalse(D.is_mineable_rock({"prefab": "rock2"}))
+        self.assertFalse(D.is_mineable_rock({"prefab": "rock2", "actions": []}))
+        self.assertFalse(D.is_mineable_rock({"prefab": "rock2", "actions": ["x"]}))
+        self.assertFalse(D.is_mineable_rock(None))
+        self.assertEqual(D.CHOP_ACTION, 5)
+        self.assertEqual(D.DIG_ACTION, 11)
+        self.assertEqual(D.MINE_ACTION, 10)
+
+    def test_non_rocks_are_not_mined(self):
+        # 地上的燧石散落物、大理石、树桩、墙、树都不能当矿挖。
+        for prefab in ("flint", "marble", "evergreen_stump", "wall_wood",
+                       "marble_tree", "evergreen", "sapling"):
+            self.assertFalse(
+                D.is_mineable_rock({"prefab": prefab, "actions": [10]}), prefab)
+        # rock_flintless 名字里带 flint，但它是已知普通矿，不能被误排除。
+        self.assertTrue(D.is_mineable_rock(
+            {"prefab": "rock_flintless", "actions": [10]}))
+
+    def test_gold_rock(self):
+        # rock2 就是饥荒金矿石（实机详情金块1+木头4+石头4）。
+        self.assertIn("rock2", D.GOLD_ROCK_KEYS)
+        self.assertTrue(D.is_gold_rock({"prefab": "rock2", "actions": [10]}))
+        self.assertTrue(D.is_gold_rock(
+            {"prefab": "ds_rock2_build", "actions": [10]}))
+        self.assertTrue(D.is_gold_rock({"prefab": "rock_gold", "actions": [10]}))
+        # 普通石矿不是金矿。
+        self.assertFalse(D.is_gold_rock({"prefab": "rock1", "actions": [10]}))
+        self.assertFalse(D.is_gold_rock(
+            {"prefab": "rock_flintless", "actions": [10]}))
+        self.assertFalse(D.is_gold_rock({"prefab": "rock_moon", "actions": [10]}))
+        # 不带 MINE 动作的 rock2 不是可挖金矿。
+        self.assertFalse(D.is_gold_rock({"prefab": "rock2", "actions": [5]}))
+
+    def test_science_machine(self):
+        self.assertEqual(D.SCIENCE_MACHINE_PREFABS, ("researchlab", "researchlab2"))
+        self.assertTrue(D.is_science_machine({"prefab": "researchlab"}))
+        self.assertTrue(D.is_science_machine({"prefab": "researchlab2"}))
+        self.assertTrue(D.is_science_machine({"prefab": "ds_researchlab_build"}))
+        self.assertFalse(D.is_science_machine({"prefab": "sciencemachine"}))
+        self.assertFalse(D.is_science_machine({"prefab": "rock2"}))
+        self.assertFalse(D.is_science_machine({"prefab": "researchlab_blueprint"}))
+        self.assertFalse(D.is_science_machine(None))
+
+
 if __name__ == "__main__":
     unittest.main()

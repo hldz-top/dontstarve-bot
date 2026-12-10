@@ -343,10 +343,22 @@ def estimate_wood_campaign(target_stacks=20, have_inventory=None, home_level=4):
 # 5 = CHOP 砍伐。11 = DIG。活树不挖，只挖砍倒后留下的树类树桩。
 CHOP_ACTION = 5
 DIG_ACTION = 11
+# 10 = MINE 采矿。手持鹤嘴锄时右侧动作键对矿石发的就是这个码。
+MINE_ACTION = 10
 TREE_PREFAB_KEYS = (
     "evergreen", "deciduous", "twiggy", "marsh_tree", "tree_marsh",
     "mushtree", "livingtree", "palm",
 )
+# 可挖矿石。rock2 是饥荒金矿石（实机详情金块1+木头4+石头4）；rock1/rock_flintless 是普通石矿。
+# boulder 是手游的大石堆。表外带 rock_ 前缀的也算，漏了不至于空手。
+ROCK_PREFAB_KEYS = (
+    "rock1", "rock2", "rock_flintless", "rock_moon", "rock_petrified_tree", "boulder",
+)
+GOLD_ROCK_KEYS = ("rock2", "rock_gold")
+# 科学机器。researchlab 是 1 级，researchlab2 是炼金引擎。造过一台就不再造第二台。
+SCIENCE_MACHINE_PREFABS = ("researchlab", "researchlab2")
+# 名字带这些词的不是矿石：大理石/树桩/墙/地上的燧石散落物。
+ROCK_FORBID_KEYS = ("marble", "stump", "wall", "flint")
 # 这些词出现在 prefab 里就绝不能当树桩挖。树苗/草/浆果/坟墓/大理石都在这里。
 STUMP_FORBID_KEYS = (
     "sapling", "grass", "berry", "grave", "mound", "marble", "flower", "reeds",
@@ -387,6 +399,42 @@ def is_diggable_stump(unit):
     if "stump" in low or any(k in low for k in TREE_PREFAB_KEYS):
         return True
     return False
+
+
+def is_mineable_rock(unit):
+    """带 MINE 动作的可采矿。rock2 是金矿，rock1/rock_flintless 是普通矿。
+
+    大理石/树桩/墙/地上的燧石散落物一律不是矿：名字里带 marble/stump/wall/flint
+    的排除（rock_flintless 这种已知矿石在排除前先按表命中）。
+    """
+    if not isinstance(unit, dict):
+        return False
+    if MINE_ACTION not in _unit_actions(unit):
+        return False
+    low = engine_prefab(unit.get("prefab") or unit.get("name"))
+    if not low:
+        return False
+    if low in ROCK_PREFAB_KEYS:
+        return True
+    if any(k in low for k in ROCK_FORBID_KEYS):
+        return False
+    return low.startswith("rock_")
+
+
+def is_gold_rock(unit):
+    """金矿石。手游 rock2 就是饥荒金矿石，优先挖它；rock1/rock_flintless 只是普通石头。"""
+    if not is_mineable_rock(unit):
+        return False
+    low = engine_prefab(unit.get("prefab") or unit.get("name"))
+    return bool(low) and any(k in low for k in GOLD_ROCK_KEYS)
+
+
+def is_science_machine(unit):
+    """科学机器/炼金引擎。引擎前缀 ds_ 和后缀 _build 先剥掉再比。"""
+    if not isinstance(unit, dict):
+        return False
+    stem = engine_prefab(unit.get("prefab") or unit.get("name"))
+    return bool(stem) and stem in SCIENCE_MACHINE_PREFABS
 
 
 # 真机 threats 表里出现过的等级。表外等级不当敌怪。

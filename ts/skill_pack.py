@@ -39,6 +39,10 @@ BODY_ARMOR_PREFABS = (
     "armorsnurtleshell", "armordragonfly",
 )
 AXE_NAMES = ("axe", "goldenaxe")
+# 采矿工具。手持镐时右侧动作键（btn_chop 同位）变成采矿，砍树/挖矿共用这颗键。
+PICKAXE_NAMES = ("pickaxe", "goldenpickaxe")
+# 挖矿掉在地上的三类可捡物。gold_nugget 是另一种写法，delta 仍归到 goldnugget。
+MINE_DROPS = ("goldnugget", "rocks", "flint")
 SHOVEL_NAMES = ("shovel", "goldenshovel")
 SHOVEL_PREFER = ("goldenshovel", "shovel")
 # 火把低耐久红线 35%：换装约 6 秒，火焰每秒掉约 1.3%，35% 还留 ~26 秒安全余量。
@@ -550,6 +554,55 @@ def safe_choppable_trees(snap, radius=WOOD_DANGER_RADIUS):
     return out
 
 
+def _unit_dist(unit, cur_xz=None):
+    """节点距离。优先用感知给的 dist；没有就用当前位置算，再不行排到最后。"""
+    if not isinstance(unit, dict):
+        return 1e9
+    try:
+        return float(unit.get("dist"))
+    except (TypeError, ValueError):
+        pass
+    xyz = _xyz(unit)
+    if xyz is not None and cur_xz is not None:
+        xz = _as_xz(xyz)
+        if xz is not None:
+            dist = _xz_dist(cur_xz, xz)
+            if dist is not None:
+                return dist
+    return 1e9
+
+
+def safe_mineable_rocks(snap, prefer_gold=True):
+    """视野里能安全挖的矿石。纯读、无副作用，皮层/小脑/感官共用同一套判定。
+
+    刨掉敌怪/敌怪巢穴 10 格禁区内的那批（宁可不挖也不站蜘蛛网上）。
+    prefer_gold=True 时按 (0=金矿 / 1=普通矿, 距离) 排序：rock2 是金矿石，优先挖。
+    """
+    if not isinstance(snap, dict):
+        return []
+    import domain_kb as D
+    cur = _as_xz(snap.get("position"))
+    zones = collect_danger_zones(snap)
+    out = []
+    for unit in snap.get("nearby") or []:
+        if not isinstance(unit, dict) or not D.is_mineable_rock(unit):
+            continue
+        if zones:
+            xyz = _xyz(unit)
+            if xyz is not None:
+                xz = _as_xz(xyz)
+                if xz is not None and point_in_danger(xz, zones):
+                    continue
+        out.append(unit)
+    if prefer_gold:
+        out.sort(key=lambda u: (
+            0.0 if D.is_gold_rock(u) else 1.0, _unit_dist(u, cur),
+        ))
+    else:
+        out.sort(key=lambda u: _unit_dist(u, cur))
+    return out
+
+
 def _seg_point_dist(ax, az, bx, bz, px, pz):
     """点到线段的最短距离。"""
     dx = bx - ax
@@ -622,9 +675,13 @@ CRAFT_CATEGORY = {
     "axe": ("craft_tab_fire", "craft_cat_tools", "craft_slot_axe"),
     "torch": ("craft_tab_fire", "craft_cat_light", "craft_slot_torch"),
     "shovel": ("craft_tab_fire", "craft_cat_tools", "craft_slot_shovel"),
+    # 火页→工具第2行是鹤嘴锄（树枝2+燧石2），2026-12-10 实机点验。
+    "pickaxe": ("craft_tab_fire", "craft_cat_tools", "craft_slot_pickaxe"),
     # 装备页→战斗第1行是长矛，→护甲第1行是木甲。2026-12-09 实机点验。
     "spear": ("craft_tab_gear", "craft_cat_war", "craft_slot_spear"),
     "armorwood": ("craft_tab_gear", "craft_cat_armor", "craft_slot_armorwood"),
+    # 科技页→科技第1行是科学机器（金块1+木头4+石头4），2026-12-10 实机点验。
+    "researchlab": ("craft_tab_science", "craft_cat_science", "craft_slot_researchlab"),
 }
 # 沙盒右列没有家园顶格绿植花，火页上移到第 1 格，装备页也跟着上移。
 # 左栏分类和格子与家园相同。
@@ -632,8 +689,11 @@ CRAFT_CATEGORY_SANDBOX = {
     "axe": ("craft_tab_fire_sandbox", "craft_cat_tools", "craft_slot_axe"),
     "torch": ("craft_tab_fire_sandbox", "craft_cat_light", "craft_slot_torch"),
     "shovel": ("craft_tab_fire_sandbox", "craft_cat_tools", "craft_slot_shovel"),
+    "pickaxe": ("craft_tab_fire_sandbox", "craft_cat_tools", "craft_slot_pickaxe"),
     "spear": ("craft_tab_gear_sandbox", "craft_cat_war", "craft_slot_spear"),
     "armorwood": ("craft_tab_gear_sandbox", "craft_cat_armor", "craft_slot_armorwood"),
+    # 科学机器只在家园造（PlaceBuildingSkill 默认 scene_kind=home）。
+    # 沙盒右列只有 3 格、科技页位置未实机标定，不给沙盒路径。
 }
 
 
@@ -2276,6 +2336,267 @@ def _xyz_pos(pos):
     return [x, 0.0, z]
 
 
+def _mine_counts(snap):
+    """背包里的 rocks / goldnugget / flint 三件套。gold_nugget 归到 goldnugget。"""
+    out = {}
+    for mat in MINE_DROPS:
+        n = _count(snap, mat)
+        if mat == "goldnugget":
+            n += _count(snap, "gold_nugget")
+        out[mat] = n
+    return out
+
+
+def _mine_drop_present(rows):
+    if not isinstance(rows, (list, tuple)):
+        return False
+    for unit in rows:
+        if isinstance(unit, dict) and unit.get("prefab") in MINE_DROPS + ("gold_nugget",):
+            return True
+    return False
+
+
+def _mine_target_gone(rows, target):
+    """目标矿石还在不在。uid 相同、或同位置还有一块可采矿，都算还在。"""
+    if not isinstance(rows, (list, tuple)):
+        return None
+    import domain_kb as D
+    uid = _uid(target)
+    pos = _as_xz(_xyz(target))
+    for unit in rows:
+        if not isinstance(unit, dict):
+            continue
+        if uid is not None and _uid(unit) == uid and D.is_mineable_rock(unit):
+            return False
+        if pos is not None and D.is_mineable_rock(unit):
+            xz = _as_xz(_xyz(unit))
+            if xz is not None and math.hypot(xz[0] - pos[0], xz[1] - pos[1]) <= 1.0:
+                return False
+    return True
+
+
+class MineRockSkill:
+    """挖石/金矿。选最近的安全矿石（rock2 金矿优先），走近后点已验证的 btn_chop。
+
+    结构与 WoodcutSkill 对齐：先保证手持鹤嘴锄，再走到矿石 2.2 格内。
+    每 3 镐查一次 abort_fn，让 R0/R1 插队零延迟（挥镐期间主循环不转）。
+    矿石碎裂后顺手用 btn_interact 捡 rocks/goldnugget/flint，同样避开 10 格禁区。
+    """
+
+    name = "mine_rock"
+
+    def __init__(self, move_skill=None, equip_skill=None, tap_fn=None,
+                 read_fast_fn=None, read_full_fn=None, coords=None,
+                 settle_s=0.0, max_swings=14, swing_interval=0.75,
+                 blacklist=None, now_fn=None):
+        self.move_skill = move_skill
+        self.equip_skill = equip_skill
+        self.tap_fn = tap_fn
+        self.read_fast_fn = read_fast_fn
+        self.read_full_fn = read_full_fn
+        self.coords = coords
+        try:
+            self.settle_s = float(settle_s or 0.0)
+        except (TypeError, ValueError):
+            self.settle_s = 0.0
+        try:
+            self.max_swings = max(1, int(max_swings))
+        except (TypeError, ValueError):
+            self.max_swings = 14
+        try:
+            self.swing_interval = max(0.0, float(swing_interval))
+        except (TypeError, ValueError):
+            self.swing_interval = 0.75
+        self.blacklist = blacklist if isinstance(blacklist, dict) else {}
+        self.now_fn = now_fn or time.time
+
+    def execute(self, snap=None, **kwargs):
+        t0 = time.time()
+        if snap is None:
+            snap = self._full()
+        snap = snap if isinstance(snap, dict) else {}
+        now = self.now_fn()
+        prefer_gold = kwargs.get("prefer_gold", True)
+        if not isinstance(prefer_gold, bool):
+            prefer_gold = True
+        abort_fn = kwargs.get("abort_fn") or kwargs.get("reflex_check_fn")
+        if not _owns_any(snap, PICKAXE_NAMES):
+            return _res(
+                False, "NO_TOOL",
+                "背包/手里没有鹤嘴锄(pickaxe/goldenpickaxe)，无法采矿",
+                True, t0=t0,
+            )
+        if _prefab(snap.get("equipped")) not in PICKAXE_NAMES:
+            name = "pickaxe"
+            for cand in PICKAXE_NAMES:
+                if _owns_any(snap, (cand,)):
+                    name = cand
+                    break
+            equip = self.equip_skill or EquipSkill(
+                tap_fn=self.tap_fn, read_fast_fn=self.read_fast_fn,
+                read_full_fn=self.read_full_fn, coords=self.coords,
+            )
+            got = equip.execute(name, snap=snap)
+            if not _ok_of(got):
+                if isinstance(got, SB.SkillResult):
+                    return got
+                return _res(False, "NO_TOOL", "装备 %s 失败" % name, True, t0=t0)
+            snap = dict(snap)
+            env = _delta_of(got)
+            if isinstance(env.get("equipped_obj"), dict):
+                snap["equipped"] = env.get("equipped_obj")
+            elif env.get("equipped"):
+                snap["equipped"] = env.get("equipped")
+            else:
+                snap["equipped"] = {"prefab": name}
+
+        rocks = safe_mineable_rocks(snap, prefer_gold=prefer_gold)
+        target = None
+        for cand in rocks:
+            uid = _uid(cand)
+            until = self.blacklist.get(uid) if uid is not None else None
+            if until is not None and now < until:
+                continue
+            target = cand
+            break
+        if target is None:
+            return _res(False, "NO_TARGET", "附近没有可安全开采的矿石", True, t0=t0)
+
+        xyz = _xyz(target)
+        pos = snap.get("position")
+        pos_fn = _live_pos(self.read_fast_fn, pos)
+        walked = _walk(self.move_skill, pos, xyz, arrive=2.2, pos_fn=pos_fn)
+        if _walk_too_far(walked, 3.0):
+            uid = _uid(target)
+            if uid is not None:
+                self.blacklist[uid] = self.now_fn() + BLACKLIST_S
+            return _res(False, "STUCK", "未走到矿石旁，已拉黑", True, t0=t0)
+
+        chop_at = self._locate_once("chop", CHOP_BTN)
+        interact_at = self._locate_once("interact", INTERACT_BTN)
+        before = _mine_counts(snap)
+        swings = 0
+        broke_early = False
+        while swings < self.max_swings:
+            # 每 3 镐一次。挥镐循环里主循环不转，R0/R1 必须能在这里插队。
+            if swings % 3 == 0 and callable(abort_fn):
+                try:
+                    hit = abort_fn()
+                except Exception:
+                    hit = None
+                if hit is not None:
+                    return _res(
+                        False, "ABORTED",
+                        "挖矿途中脊髓插队：%s" % (hit,),
+                        True, delta={"swings": swings}, t0=t0,
+                    )
+            _tap(self.tap_fn, chop_at)
+            swings += 1
+            if self.swing_interval:
+                time.sleep(self.swing_interval)
+            if swings % 3 == 0:
+                probe = self._fast() or {}
+                nearby = probe.get("nearby") if isinstance(probe, dict) else None
+                if isinstance(nearby, list) and (
+                    _mine_target_gone(nearby, target) or _mine_drop_present(nearby)
+                ):
+                    broke_early = True
+                    break
+
+        # 矿石碎裂有约 0.5s 的碎块动画，等落地再读视野，别把还没吐出来的矿判成没挖到。
+        if self.settle_s and self.tap_fn is not None:
+            time.sleep(self.settle_s)
+        full = self._full() or {}
+        nearby_after = full.get("nearby") if isinstance(full, dict) else None
+        if isinstance(nearby_after, list):
+            broken = _mine_target_gone(nearby_after, target) or _mine_drop_present(nearby_after)
+            picked = self._pickup_drops(full, pos, pos_fn, interact_at, snap=snap)
+        else:
+            broken = broke_early
+            picked = 0
+        after_snap = self._full() if picked else full
+        after = _mine_counts(after_snap) if isinstance(after_snap, dict) and after_snap else before
+        delta = {
+            mat: max(0, int(after.get(mat, 0)) - int(before.get(mat, 0)))
+            for mat in MINE_DROPS
+        }
+        gained = sum(delta.values())
+        if not broken and gained <= 0:
+            return _res(
+                False, "TIMEOUT",
+                "挥镐 %d 次矿石未碎" % swings,
+                True, delta=delta, t0=t0,
+            )
+        return _res(
+            True, "OK",
+            "挖矿 %d 镐，捡回 %d 件" % (swings, gained),
+            False, delta=delta, t0=t0,
+        )
+
+    def _pickup_drops(self, full, player_pos, pos_fn, interact_at, snap=None):
+        """矿石碎后的掉落物。只捡 rocks/goldnugget/flint，禁区里的一概不捡。"""
+        if not isinstance(full, dict):
+            return 0
+        # 视野快照不一定带 hostiles/hostile_nests，出发前的快照也要并进来，
+        # 否则会为了一颗金块走进蜘蛛网。
+        zones = collect_danger_zones(full)
+        for zone in collect_danger_zones(snap):
+            if zone not in zones:
+                zones.append(zone)
+        cur_xz = _as_xz(full.get("position")) or _as_xz(player_pos)
+        rows = []
+        for unit in full.get("nearby") or []:
+            if not isinstance(unit, dict):
+                continue
+            if unit.get("prefab") not in MINE_DROPS + ("gold_nugget",):
+                continue
+            xyz = _xyz(unit)
+            if xyz is None:
+                continue
+            xz = _as_xz(xyz)
+            if zones and xz is not None and point_in_danger(xz, zones):
+                continue
+            rows.append((_unit_dist(unit, cur_xz), unit, xyz))
+        rows.sort(key=lambda row: row[0])
+        picked = 0
+        for _dist, _unit, xyz in rows[:8]:
+            walked = _walk(
+                self.move_skill, full.get("position") or player_pos, xyz,
+                arrive=1.2, pos_fn=pos_fn,
+            )
+            if _walk_too_far(walked, 2.5):
+                continue
+            _tap(self.tap_fn, interact_at)
+            if self.swing_interval:
+                time.sleep(0.35)
+            picked += 1
+        return picked
+
+    def _locate_once(self, name, fallback):
+        key = {"chop": "btn_chop", "interact": "btn_interact"}.get(name)
+        if key and self.coords is not None:
+            ok, xy = _verified_xy(self.coords, key)
+            if ok:
+                return xy
+        return fallback
+
+    def _fast(self):
+        if not self.read_fast_fn:
+            return None
+        try:
+            return self.read_fast_fn()
+        except Exception:
+            return None
+
+    def _full(self):
+        if not self.read_full_fn:
+            return None
+        try:
+            return self.read_full_fn()
+        except Exception:
+            return None
+
+
 class NightHoldSkill:
     """沙盒原地守夜。低耐久先造再换，绝不往树林里跑。"""
 
@@ -2898,11 +3219,55 @@ class RecoverSkill:
 
 
 class ClearPanelSkill:
+    """关遮挡面板。overlay 若是 04:00 签到弹窗，优先点内缩红叉 popup_daily_close。
+
+    旧装配（只有 run_fn）行为不变：仍然走 A.close_action_for(panel) → close_panel。
+    真机装配会传 coords + grab_fn，抓一帧确认签到红叉真的在屏幕上才点，不盲点。
+    """
+
     name = "clear_panel"
 
-    def __init__(self, tap_fn=None, run_fn=None):
+    def __init__(self, tap_fn=None, run_fn=None, coords=None, grab_fn=None,
+                 daily_popup_fn=None):
         self.tap_fn = tap_fn
         self.run_fn = run_fn
+        self.coords = coords
+        # grab_fn 只在真机装配传入（hud_locator._screencap）。小脑自己不调 adb。
+        self.grab_fn = grab_fn
+        # 显式检测钩子优先（离线单测注入）。没有就用 grab_fn 抓帧交给 clock 判红叉。
+        self.daily_popup_fn = daily_popup_fn
+
+    def _daily_popup_present(self):
+        fn = self.daily_popup_fn
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return False
+        if self.grab_fn is None:
+            return False
+        try:
+            img = self.grab_fn()
+        except Exception:
+            return False
+        if img is None:
+            return False
+        try:
+            import clock
+            return bool(clock.has_daily_popup_close_x(img))
+        except Exception:
+            return False
+
+    def _daily_popup_xy(self, panel):
+        """签到弹窗的已标定红叉。只有 overlay 且屏幕真检测到红叉才返回坐标。"""
+        if panel != "overlay":
+            return None
+        ok, xy = _verified_xy(self.coords, "popup_daily_close")
+        if not ok or xy is None:
+            return None
+        if not self._daily_popup_present():
+            return None
+        return xy
 
     def execute(self, snap=None, panel=None, **kwargs):
         t0 = time.time()
@@ -2915,6 +3280,18 @@ class ClearPanelSkill:
                 "面板 %s 没有安全关闭动作，停手" % panel,
                 False, t0=t0,
             )
+        xy = self._daily_popup_xy(panel)
+        if xy is not None and self.tap_fn is not None:
+            try:
+                self.tap_fn(xy[0], xy[1])
+            except TypeError:
+                xy = None
+            if xy is not None:
+                return _res(
+                    True, "OK",
+                    "关闭 %s → popup_daily_close" % panel,
+                    False, next_panel=None, t0=t0,
+                )
         if self.run_fn:
             try:
                 self.run_fn(act)
@@ -2929,15 +3306,23 @@ class ClearPanelSkill:
 
 
 _CRAFT_CN = {"axe": "斧子", "torch": "火把", "shovel": "铲子",
-             "spear": "长矛", "armorwood": "木甲"}
+             "spear": "长矛", "armorwood": "木甲",
+             "pickaxe": "鹤嘴锄", "researchlab": "科学机器"}
 CRAFT_RECIPES = {
     "axe": {"twigs": 1, "flint": 1},
     "torch": {"cutgrass": 2, "twigs": 2},
     "shovel": {"twigs": 2, "flint": 2},
+    # 鹤嘴锄：树枝×2 + 燧石×2（2026-12-10 实机详情）。
+    "pickaxe": {"twigs": 2, "flint": 2},
     # 长矛：树枝×2 + 草绳(草×3) + 燧石×1；木甲：原木×8 + 草×6。
     "spear": {"twigs": 2, "cutgrass": 3, "flint": 1},
     "armorwood": {"log": 8, "cutgrass": 6},
+    # 科学机器：金块×1 + 原木×4 + 石头×4（2026-12-10 实机详情）。
+    # 家园实机会自动从仓库扣料，判定时要把 warehouse 存量算进来。
+    "researchlab": {"goldnugget": 1, "log": 4, "rocks": 4},
 }
+# 历史任务单称这张表为 _CRAFT_COSTS。唯一事实来源仍是 CRAFT_RECIPES，别名只为旧引用。
+_CRAFT_COSTS = CRAFT_RECIPES
 _GATHER_NEAR = {
     "twigs": ("sapling", "twigs", "twiggy"),
     # 燧石只认 flint。rock/rock1/rock2 是挖矿，除非动作码 9（拾取）才算。
@@ -2998,15 +3383,21 @@ class CraftNamedSkill:
         if not recipe:
             return None
         home = snap.get("scene_kind") == "home"
+        # 家园实机造木甲/科学机器会自动从仓库扣料（2026-12-09/10 实机验证），
+        # 仓库里的同名材料要算进可用量。其它配方仍然只看背包。
+        warehouse_mats = ()
+        if self.prefab == "armorwood":
+            warehouse_mats = ("log",)
+        elif self.prefab == "researchlab":
+            warehouse_mats = ("log", "rocks", "goldnugget")
         for mat, need in recipe.items():
             have = _count(snap, mat)
-            if home and mat == "log":
+            if home and mat in warehouse_mats:
                 if isinstance(snap.get("warehouse"), dict):
-                    # 家园造木甲直接拉仓库原木（2026-12-09 实机验证），仓库存量要算进来。
-                    have += _warehouse_count(snap, "log") or 0
-                elif self.prefab == "armorwood":
+                    have += _warehouse_count(snap, mat) or 0
+                else:
                     # 刚回城还没点开仓库：warehouse 是懒加载的 None，存量未知，
-                    # 不能当成 0 根把木甲提前拦死。交给制作面板直接拉仓库，
+                    # 不能当成 0 把配方提前拦死。交给制作面板直接拉仓库，
                     # 按钮真灰了会自然失败并收起面板，比裸奔出门安全。
                     continue
             try:
@@ -3134,6 +3525,212 @@ class CraftNamedSkill:
             _tap(self.tap_fn, xy)
             result.next_panel = None
         return result
+
+
+# 科学机器的建造材料。CRAFT_RECIPES 是唯一事实来源；这里只给表外 prefab 兜底。
+BUILD_RECIPE_FALLBACK = {"goldnugget": 1, "log": 4, "rocks": 4}
+
+
+class PlaceBuildingSkill:
+    """家园造建筑并放置。默认科学机器 researchlab（金块1+原木4+石头4）。
+
+    幂等：附近已有科学机器/炼金引擎就直接成功，不重复花材料。
+    只在 scene_kind=home 执行（显式 allow_sandbox=True 才放行沙盒）。
+    放置键必须 verified。首次落点被占（如传送门）时挪 3.5 格重试一次，
+    仍不生成就点 btn_place_cancel 退出放置态，绝不连续空点确认键。
+    """
+
+    name = "place_building"
+
+    def __init__(self, craft_skill=None, move_skill=None, tap_fn=None,
+                 read_full_fn=None, coords=None, prefab="researchlab",
+                 cn="科学机器", allow_sandbox=False, place_settle_s=1.5,
+                 shift=(3.5, 3.5)):
+        self.craft_skill = craft_skill
+        self.move_skill = move_skill
+        self.tap_fn = tap_fn
+        self.read_full_fn = read_full_fn
+        self.coords = coords
+        self.prefab = prefab or "researchlab"
+        self.cn = cn or _CRAFT_CN.get(self.prefab, self.prefab)
+        self.allow_sandbox = bool(allow_sandbox)
+        try:
+            self.place_settle_s = max(0.0, float(place_settle_s or 0.0))
+        except (TypeError, ValueError):
+            self.place_settle_s = 1.5
+        try:
+            self.shift = (float(shift[0]), float(shift[1]))
+        except (TypeError, ValueError, IndexError):
+            self.shift = (3.5, 3.5)
+
+    def execute(self, snap=None, **kwargs):
+        t0 = time.time()
+        if not isinstance(snap, dict):
+            snap = self._full() or {}
+        prefab = kwargs.get("prefab") or self.prefab
+        cn = kwargs.get("cn") or self.cn
+        allow_sandbox = bool(kwargs.get("allow_sandbox", self.allow_sandbox))
+        import domain_kb as D
+        # 幂等：已经有一台科学机器就不再造第二台，也不碰材料。
+        if any(D.is_science_machine(u) for u in snap.get("nearby") or []):
+            return _res(
+                True, "OK", "科学机器已存在", False,
+                delta={"already_built": 1}, t0=t0,
+            )
+        scene = snap.get("scene_kind")
+        if scene != "home" and not allow_sandbox:
+            return _res(
+                False, "WRONG_SCENE",
+                "科学机器只在家园造（当前 scene_kind=%s）" % scene,
+                True, t0=t0,
+            )
+        confirm_ok, confirm_xy = _verified_xy(self.coords, "btn_place_confirm")
+        cancel_ok, cancel_xy = _verified_xy(self.coords, "btn_place_cancel")
+        if not confirm_ok or not cancel_ok:
+            missing = []
+            if not confirm_ok:
+                missing.append("btn_place_confirm")
+            if not cancel_ok:
+                missing.append("btn_place_cancel")
+            return _res(
+                False, "UNVERIFIED_COORDS",
+                "放置键未验证，拒绝盲点: " + ",".join(missing),
+                False, t0=t0,
+            )
+        short = self._short_material(snap, prefab)
+        if short:
+            mat, have, need = short
+            return _res(
+                False, "NO_TOOL",
+                "缺少原料 %s(%s/%s)，无法造 %s" % (mat, have, need, cn),
+                True, t0=t0,
+            )
+        path = _craft_path(prefab, scene if scene else "home")
+        if not path:
+            return _res(
+                False, "NO_TOOL",
+                "%s 没有已验证的分类制作路径" % prefab,
+                True, t0=t0,
+            )
+        craft = self.craft_skill
+        if craft is None or not hasattr(craft, "execute"):
+            return _res(
+                False, "NO_TOOL", "没有接入 CraftSkill，无法造 %s" % cn,
+                True, t0=t0,
+            )
+        tab, cat, slot = path
+        try:
+            got = craft.execute(
+                prefab, cn, strategy="category",
+                tab_key=tab, cat_key=cat, slot_key=slot, is_building=True,
+            )
+        except TypeError:
+            got = craft.execute(prefab, cn)
+        next_panel = (
+            got.get("next_panel") if isinstance(got, dict)
+            else getattr(got, "next_panel", None)
+        )
+        if not _ok_of(got) or next_panel != "placing":
+            reason = (
+                got.get("reason") if isinstance(got, dict)
+                else getattr(got, "reason", None)
+            )
+            code = (
+                got.get("code") if isinstance(got, dict)
+                else getattr(got, "code", None)
+            )
+            return _res(
+                False, code or "NO_TOOL",
+                reason or "制造 %s 未进入放置态" % cn,
+                True, next_panel=next_panel, t0=t0,
+            )
+
+        _tap(self.tap_fn, confirm_xy)
+        after = self._read_after_confirm()
+        if self._has_building(after):
+            return _res(
+                True, "OK", "科学机器已放置", False,
+                delta={prefab: 1}, t0=t0,
+            )
+        if self.move_skill is not None:
+            base = (after or {}).get("position") or snap.get("position")
+            dest = self._shift_dest(base)
+            if dest is not None:
+                _walk(self.move_skill, base, dest, arrive=0.6)
+                _tap(self.tap_fn, confirm_xy)
+                after = self._read_after_confirm()
+                if self._has_building(after):
+                    return _res(
+                        True, "OK", "科学机器已放置（挪位后）", False,
+                        delta={prefab: 1}, t0=t0,
+                    )
+        if after is None:
+            # 读不到落地快照就既不能报成功、也不能盲点取消（可能已经建好）。
+            return _res(
+                False, "UNVERIFIED",
+                "放置后读不到快照，无法核验科学机器；未点取消",
+                True, t0=t0,
+            )
+        # 落点被传送门/建筑占住，确认键不会建出东西。点取消退出 placing 态，
+        # 别把玩家留在放置模式里空点。
+        _tap(self.tap_fn, cancel_xy)
+        return _res(
+            False, "BLOCKED",
+            "科学机器未生成（落点可能被传送门挡住），已取消放置",
+            True, delta={prefab: 0}, t0=t0,
+        )
+
+    def _short_material(self, snap, prefab):
+        """材料不够就不开面板。家园把仓库存量也算进来（实机自动扣仓库）。"""
+        recipe = CRAFT_RECIPES.get(prefab) or BUILD_RECIPE_FALLBACK
+        home = snap.get("scene_kind") == "home"
+        for mat, need in recipe.items():
+            have = _count(snap, mat)
+            if home:
+                if isinstance(snap.get("warehouse"), dict):
+                    have += _warehouse_count(snap, mat) or 0
+                else:
+                    # 仓库懒加载成 None：存量未知，交给真机面板判料，不能提前拦死。
+                    continue
+            try:
+                need_n = int(need)
+            except (TypeError, ValueError):
+                need_n = need
+            if have < need_n:
+                return mat, have, need_n
+        return None
+
+    def _read_after_confirm(self):
+        """放置后重读。真机等 1.5s 让建筑落地；离线单测不睡。"""
+        if (self.place_settle_s and self.tap_fn is not None
+                and not os.environ.get("DS_COORDS_NO_PROBE")):
+            time.sleep(self.place_settle_s)
+        return self._full()
+
+    @staticmethod
+    def _has_building(full):
+        import domain_kb as D
+        if not isinstance(full, dict):
+            return False
+        for unit in full.get("nearby") or []:
+            if D.is_science_machine(unit):
+                return True
+        return False
+
+    def _shift_dest(self, base):
+        """往旁边挪 3.5 格。读不到当前位置就返回 None，不乱编坐标。"""
+        xz = _as_xz(base)
+        if xz is None:
+            return None
+        return [xz[0] + self.shift[0], 0.0, xz[1] + self.shift[1]]
+
+    def _full(self):
+        if not self.read_full_fn:
+            return None
+        try:
+            return self.read_full_fn()
+        except Exception:
+            return None
 
 
 class EnterSandboxSkill:
@@ -3686,6 +4283,16 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
         coords=coords, explorer=explorer, walls=walls,
         read_inv_fn=read_inv_fn, read_nearby_fn=read_nearby_fn,
     )
+    mine = MineRockSkill(
+        move_skill=move_skill, equip_skill=equip, tap_fn=tap_fn,
+        read_fast_fn=read_fast_fn, read_full_fn=read_full_fn, coords=coords,
+        max_swings=kwargs.get("mine_max_swings", 14),
+        # 碎矿动画约 0.5s 才吐掉落物；离线无 tap_fn 不睡，免得单测变慢。
+        settle_s=kwargs.get("mine_settle_s", 0.9 if tap_fn is not None else 0.0),
+        swing_interval=kwargs.get(
+            "mine_swing_interval", 0.75 if tap_fn is not None else 0.0,
+        ),
+    )
     night = NightHoldSkill(
         tap_fn=tap_fn, read_fast_fn=read_fast_fn, read_full_fn=read_full_fn,
         move_skill=move_skill, craft_skill=craft_skill, craft_fn=craft_fn,
@@ -3700,10 +4307,20 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
         move_skill=move_skill, coords=coords,
         settle_s=kwargs.get("escape_settle_s", 0.0),
     )
-    clear = ClearPanelSkill(tap_fn=tap_fn, run_fn=run_fn)
+    clear = ClearPanelSkill(
+        tap_fn=tap_fn, run_fn=run_fn, coords=coords, grab_fn=grab_fn,
+        daily_popup_fn=kwargs.get("has_daily_popup_fn"),
+    )
     deposit = ReturnHomeDepositSkill(recover, house)
+    place = PlaceBuildingSkill(
+        craft_skill=craft_skill, move_skill=move_skill, tap_fn=tap_fn,
+        read_full_fn=read_full_fn, coords=coords,
+        place_settle_s=kwargs.get("place_settle_s", 1.5),
+    )
     reg.register("equip", equip)
     reg.register("woodcut", wood)
+    reg.register("mine_rock", mine)
+    reg.register("place_building", place)
     reg.register("night_hold", night)
     reg.register("warehouse_deposit", house)
     reg.register("return_home_deposit", deposit)
@@ -3729,6 +4346,10 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
     ))
     reg.register("craft_armorwood", CraftNamedSkill(
         "craft_armorwood", "armorwood", craft_skill, craft_fn, coords=coords,
+        tap_fn=tap_fn, read_full_fn=read_full_fn,
+    ))
+    reg.register("craft_pickaxe", CraftNamedSkill(
+        "craft_pickaxe", "pickaxe", craft_skill, craft_fn, coords=coords,
         tap_fn=tap_fn, read_full_fn=read_full_fn,
     ))
     reg.register("enter_sandbox", EnterSandboxSkill(

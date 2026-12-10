@@ -455,6 +455,23 @@ def has_red_close_x(img, xf=0.9187, yf=0.0509, half=28, thresh=0.12):
     return bool(float(red.sum()) / float(tot) >= limit)
 
 
+# 04:00 每日签到弹窗《探险启程》的红叉内缩在 (1875,132)，不是 panel_close(2207,57)。
+# 2026-12-10 实机点验关闭；同一像素检测，窗口/阈值与 panel_close 一致。
+DAILY_POPUP_CLOSE_XF = 0.78125
+DAILY_POPUP_CLOSE_YF = 0.122222
+
+
+def has_daily_popup_close_x(img):
+    """04:00 每日签到弹窗《探险启程》右上红叉在不在。
+
+    这颗叉比普通面板红叉内缩约 330px，panel_close 那一下点不到它。
+    只在真的看到红叉时才允许点 popup_daily_close，不靠固定坐标盲点。
+    """
+    return has_red_close_x(
+        img, xf=DAILY_POPUP_CLOSE_XF, yf=DAILY_POPUP_CLOSE_YF, half=28, thresh=0.12,
+    )
+
+
 # 背包面板的关闭叉不是红的：右上角是米白叉，配一条深棕顶栏。真机 2400x1080
 # 实测：背包开着时白叉区米白占比 0.1210、顶栏深棕占比 1.0000；世界画面
 # （含右上小地图）白叉区 0.0000、顶栏深棕只到 0.17~0.34。所以两项必须同时成立。
@@ -504,9 +521,28 @@ def has_bag_close_x(img):
     return True
 
 
+def close_x_coord_key(img):
+    """这一帧该点哪颗关闭键：panel_close / popup_daily_close / None。
+
+    顺序固定：普通面板红叉 → 每日签到弹窗红叉 → 背包米白叉。screen 上只有一颗
+    真正的 X 时返回它；都没有返回 None，调用方不许盲点。
+    """
+    if has_red_close_x(img):
+        return "panel_close"
+    if has_daily_popup_close_x(img):
+        return "popup_daily_close"
+    if has_bag_close_x(img):
+        return "panel_close"
+    return None
+
+
 def has_close_x(img):
-    """任意面板的关闭叉：红叉（制作/装备等）或背包的深棕顶栏 + 米白叉。"""
-    return bool(has_red_close_x(img) or has_bag_close_x(img))
+    """任意面板的关闭叉：红叉（制作/装备等）、04:00 签到弹窗红叉或背包的深棕顶栏 + 米白叉。"""
+    return bool(
+        has_red_close_x(img)
+        or has_daily_popup_close_x(img)
+        or has_bag_close_x(img)
+    )
 
 
 def _sector_color(a, cx, cy, radius, deg):

@@ -4753,5 +4753,65 @@ class BatchHarvestSkillTests(unittest.TestCase):
         self.assertEqual(ex.forests, [])
 
 
+class Phase5CoordsTests(unittest.TestCase):
+    """2026-12-10 实机标定的 Phase 5 坐标。craft_slot_6 永远保持 verified=false。"""
+
+    @staticmethod
+    def _table():
+        with open(os.path.join(ROOT, "config", "coords.json"), encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_place_and_science_keys_verified(self):
+        table = self._table()
+        expect = {
+            "btn_place_confirm": (1280, 900),
+            "btn_place_cancel": (1137, 901),
+            "popup_daily_close": (1875, 132),
+            "craft_cat_science": (2070, 396),
+            "craft_slot_researchlab": (1660, 108),
+            "craft_slot_pickaxe": (1660, 215),
+        }
+        for key, (x, y) in expect.items():
+            ent = table.get(key)
+            self.assertIsInstance(ent, dict, key)
+            self.assertIs(ent.get("verified"), True, key)
+            self.assertEqual(
+                (int(round(float(ent["xf"]) * 2400)),
+                 int(round(float(ent["yf"]) * 1080))),
+                (x, y), key,
+            )
+
+    def test_craft_slot_6_stays_forbidden(self):
+        import actions as A
+        table = self._table()
+        self.assertIs(table["craft_slot_6"]["verified"], False)
+        self.assertIn("craft_slot_6", A.FORBIDDEN_COORDS)
+
+    def test_recipes_and_registry_wiring(self):
+        import skill_pack as SP
+        self.assertEqual(SP.CRAFT_RECIPES["pickaxe"], {"twigs": 2, "flint": 2})
+        self.assertEqual(
+            SP.CRAFT_RECIPES["researchlab"],
+            {"goldnugget": 1, "log": 4, "rocks": 4},
+        )
+        self.assertEqual(
+            SP._craft_path("pickaxe", "home"),
+            ("craft_tab_fire", "craft_cat_tools", "craft_slot_pickaxe"),
+        )
+        self.assertEqual(
+            SP._craft_path("researchlab", "home"),
+            ("craft_tab_science", "craft_cat_science", "craft_slot_researchlab"),
+        )
+        self.assertEqual(
+            SP._craft_path("pickaxe", "sandbox"),
+            ("craft_tab_fire_sandbox", "craft_cat_tools", "craft_slot_pickaxe"),
+        )
+        self.assertIsNone(SP._craft_path("researchlab", "sandbox"))
+        reg = SP.build_registry()
+        self.assertIsNotNone(reg.get("mine_rock"))
+        self.assertIsNotNone(reg.get("place_building"))
+        self.assertIsNotNone(reg.get("craft_pickaxe"))
+
+
 if __name__ == "__main__":
     unittest.main()
