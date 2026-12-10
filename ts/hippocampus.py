@@ -198,11 +198,19 @@ class Hippocampus(object):
         self.save()
         return dict(self.goal)
 
-    def update_warehouse_state(self, used, capacity, free_slots, log_partial=None):
+    def update_warehouse_state(self, used, capacity, free_slots, log_partial=None,
+                               allow_decrease=True):
         """把最新仓库格数快照写进 goal 并落盘。读到 None 的项保持旧值。
 
         满仓判定只看这里：`free_slots <= 0 且没有残组原木`。
+        allow_decrease=False 时忽略 used 倒退（家园/沙盒仓库面板没打开前的
+        懒加载半份读数，实机会把水合过的 30/60 倒退成 19/60），保持原 goal 不落盘。
         """
+        new_used = _opt_int(used)
+        old_used = _opt_int(self.goal.get("warehouse_used"))
+        if (not allow_decrease and old_used is not None and new_used is not None
+                and new_used < old_used):
+            return dict(self.goal)
         for key, val in (("warehouse_used", used),
                          ("warehouse_capacity", capacity),
                          ("warehouse_free_slots", free_slots)):

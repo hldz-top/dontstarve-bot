@@ -3619,6 +3619,9 @@ class PlaceBuildingSkill:
                 True, t0=t0,
             )
         tab, cat, slot = path
+        # 放置态会生成预览幽灵实体：落点被挡时 nearby 也能读到 researchlab，
+        # 但材料没扣。先记下配方原料基线，确认时必须看到至少一种原料减少。
+        before_totals = self._material_totals(snap, prefab)
         try:
             got = craft.execute(
                 prefab, cn, strategy="category",
@@ -3647,7 +3650,7 @@ class PlaceBuildingSkill:
 
         _tap(self.tap_fn, confirm_xy)
         after = self._read_after_confirm()
-        if self._has_building(after):
+        if self._is_confirmed_placed(after, before_totals, prefab):
             return _res(
                 True, "OK", "科学机器已放置", False,
                 delta={prefab: 1}, t0=t0,
@@ -3659,7 +3662,7 @@ class PlaceBuildingSkill:
                 _walk(self.move_skill, base, dest, arrive=0.6)
                 _tap(self.tap_fn, confirm_xy)
                 after = self._read_after_confirm()
-                if self._has_building(after):
+                if self._is_confirmed_placed(after, before_totals, prefab):
                     return _res(
                         True, "OK", "科学机器已放置（挪位后）", False,
                         delta={prefab: 1}, t0=t0,
@@ -3706,6 +3709,47 @@ class PlaceBuildingSkill:
                 and not os.environ.get("DS_COORDS_NO_PROBE")):
             time.sleep(self.place_settle_s)
         return self._full()
+
+    def _material_totals(self, snap, prefab):
+        """配方各原料的「背包 / 背包+仓库」基线。仓库不是 dict 时总量记 None。"""
+        recipe = CRAFT_RECIPES.get(prefab) or BUILD_RECIPE_FALLBACK
+        house = snap.get("warehouse") if isinstance(snap, dict) else None
+        out = {}
+        for mat in recipe:
+            bag = _count(snap, mat)
+            total = None
+            if isinstance(house, dict):
+                in_house = _warehouse_count(snap, mat)
+                if in_house is not None:
+                    total = bag + in_house
+            out[mat] = {"bag": bag, "total": total}
+        return out
+
+    def _is_confirmed_placed(self, after, before_totals, prefab):
+        """真落地核验：只看 nearby 会把放置状态的预览幽灵当成已建成。
+
+        放置确认键落点被挡/没成交时，预览实体仍在 nearby 里，但配方材料
+        一分没扣（实机 Cycle 12 的假阳性）。所以有真实背包字典时要求至少
+        一种配方原料减少才算落地，否则按未成交处理走挪位重试/取消闭环。
+        旧轻量单测 mock 不带 inventory 键，沿用 _has_building 保持兼容。
+        """
+        if not self._has_building(after):
+            return False
+        inv = after.get("inventory") if isinstance(after, dict) else None
+        if not isinstance(inv, dict) or not before_totals:
+            return True
+        after_totals = self._material_totals(after, prefab)
+        for mat, before in before_totals.items():
+            now = after_totals.get(mat)
+            if not isinstance(before, dict) or not isinstance(now, dict):
+                continue
+            if now.get("bag", 0) < before.get("bag", 0):
+                return True
+            # 家园自动扣仓库：背包不减、仓库减了也算真落地。
+            was, is_now = before.get("total"), now.get("total")
+            if was is not None and is_now is not None and is_now < was:
+                return True
+        return False
 
     @staticmethod
     def _has_building(full):

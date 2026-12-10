@@ -5997,6 +5997,74 @@ class PlaceBuildingSkillTests(unittest.TestCase):
         self.assertEqual(taps, [])
         self.assertIn("材料不足", got.reason)
 
+    def test_ghost_preview_without_material_deduction_retries_then_cancels(self):
+        """实机 Cycle 12 假阳性：nearby 有预览幽灵、材料没扣，绝不报成功。"""
+        snap = _home_site(
+            inventory={"rocks": 4, "goldnugget": 1, "log": 4},
+            warehouse={"goldnugget": 2, "log": 8, "rocks": 5},
+        )
+        ghost = {
+            "scene_kind": "home", "position": [1.0, 0.0, 1.0],
+            "nearby": [{"prefab": "researchlab", "x": 1.0, "z": 1.0}],
+            "inventory": {"rocks": 4, "goldnugget": 1, "log": 4},
+        }
+        taps = []
+        got = SP.PlaceBuildingSkill(
+            craft_skill=_BuildCraft(), move_skill=_BuildMove(),
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: dict(ghost),
+            coords=_BUILD_COORDS, place_settle_s=0,
+        ).execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "BLOCKED")
+        # 首次确认 → 挪位重试一次 → 仍没扣料，点取消退出放置态。
+        self.assertEqual(taps, [(1280, 900), (1280, 900), (1137, 901)])
+
+    def test_ghost_preview_with_bag_deduction_is_success(self):
+        """真落地：金块从背包扣掉 1，nearby 也出现科学机器。"""
+        snap = _home_site(
+            inventory={"rocks": 8, "goldnugget": 2, "log": 8},
+            warehouse={"goldnugget": 2, "log": 8, "rocks": 5},
+        )
+        after = {
+            "scene_kind": "home", "position": [1.0, 0.0, 1.0],
+            "nearby": [{"prefab": "researchlab", "x": 1.0, "z": 1.0}],
+            "inventory": {"rocks": 8, "goldnugget": 1, "log": 8},
+        }
+        taps = []
+        got = SP.PlaceBuildingSkill(
+            craft_skill=_BuildCraft(), move_skill=_BuildMove(),
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: dict(after),
+            coords=_BUILD_COORDS, place_settle_s=0,
+        ).execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta, {"researchlab": 1})
+        self.assertEqual(taps, [(1280, 900)])
+
+    def test_ghost_preview_with_warehouse_deduction_is_success(self):
+        """家园自动扣仓库：背包不动，仓库金块 1 → 0 也算真落地。"""
+        snap = _home_site(
+            inventory={"rocks": 4, "goldnugget": 0, "log": 4},
+            warehouse={"goldnugget": 1, "log": 8, "rocks": 8},
+        )
+        after = {
+            "scene_kind": "home", "position": [1.0, 0.0, 1.0],
+            "nearby": [{"prefab": "researchlab", "x": 1.0, "z": 1.0}],
+            "inventory": {"rocks": 4, "goldnugget": 0, "log": 4},
+            "warehouse": {"goldnugget": 0, "log": 8, "rocks": 8},
+        }
+        taps = []
+        got = SP.PlaceBuildingSkill(
+            craft_skill=_BuildCraft(), move_skill=_BuildMove(),
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: dict(after),
+            coords=_BUILD_COORDS, place_settle_s=0,
+        ).execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta, {"researchlab": 1})
+        self.assertEqual(taps, [(1280, 900)])
+
     def test_craft_named_researchlab_counts_warehouse(self):
         class _Craft(object):
             def __init__(self):
@@ -9113,6 +9181,163 @@ class Phase5TechFillWarehouseTests(unittest.TestCase):
         self.assertIn("has_daily_popup_close_x", src)
         # 脊髓构造保持旧签名，旧装配单测只认这一行
         self.assertIn("ReflexShield(can_eat=False, coords=coords)", src)
+
+
+class WarehouseHydrationGuardTests(unittest.TestCase):
+    """仓库格数只认水合后的权威读数：沙盒/未开面板的懒加载半份不许倒退覆盖。"""
+
+    @staticmethod
+    def _hip():
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("fill_warehouse", 640, batch_logs=140, mode="fill_warehouse")
+        return hip
+
+    @staticmethod
+    def _runner(hip):
+        return run_brain.NervousRunner(
+            None, None, hip, None, None,
+            hud_state_path=False, hud_events_path=False, escalation_path=False,
+        )
+
+    def test_hippocampus_can_refuse_a_decreasing_snapshot(self):
+        hip = self._hip()
+        hip.update_warehouse_state(30, 60, 30, log_partial=False)
+        kept = hip.update_warehouse_state(19, 60, 41, allow_decrease=False)
+        self.assertEqual(kept.get("warehouse_used"), 30)
+        self.assertEqual(kept.get("warehouse_free_slots"), 30)
+        # 默认 True 保持旧行为，既有调用零破坏
+        hip.update_warehouse_state(19, 60, 41)
+        self.assertEqual(hip.goal["warehouse_used"], 19)
+
+    def test_sandbox_reading_never_overwrites_hydrated_slots(self):
+        hip = self._hip()
+        hip.update_warehouse_state(30, 60, 30, log_partial=False)
+        self._runner(hip)._sync_goal_truth({
+            "scene_kind": "sandbox", "warehouse_used": 19,
+            "warehouse_capacity": 60, "warehouse_free_slots": 41,
+            "warehouse_log_partial": False,
+        })
+        self.assertEqual(hip.goal["warehouse_used"], 30)
+        self.assertEqual(hip.goal["warehouse_free_slots"], 30)
+        self.assertTrue(hip.goal.get("warehouse_capacity") == 60)
+
+    def test_home_partial_reading_does_not_regress_hydrated_slots(self):
+        hip = self._hip()
+        hip.update_warehouse_state(30, 60, 30, log_partial=False)
+        self._runner(hip)._sync_goal_truth({
+            "scene_kind": "home", "warehouse_used": 20,
+            "warehouse_capacity": 60, "warehouse_free_slots": 40,
+            "warehouse_log_partial": False,
+        })
+        self.assertEqual(hip.goal["warehouse_used"], 30)
+        self.assertEqual(hip.goal["warehouse_free_slots"], 30)
+
+    def test_home_full_reading_updates_and_completes_goal(self):
+        hip = self._hip()
+        hip.update_warehouse_state(30, 60, 30, log_partial=False)
+        self.assertFalse(hip.goal_done())
+        self._runner(hip)._sync_goal_truth({
+            "scene_kind": "home", "warehouse_used": 60,
+            "warehouse_capacity": 60, "warehouse_free_slots": 0,
+            "warehouse_log_partial": False,
+        })
+        self.assertEqual(hip.goal["warehouse_used"], 60)
+        self.assertEqual(hip.goal["warehouse_free_slots"], 0)
+        self.assertTrue(hip.goal_done())
+
+    def test_home_pitstop_after_deposit_syncs_authoritative_slots(self):
+        """开过仓库面板（水合）后，真实读数减少也要权威落盘。"""
+        world = _World(_home(
+            inventory={"log": 5}, warehouse_used=40,
+            warehouse_capacity=60, warehouse_free_slots=20,
+        ))
+        hip = self._hip()
+        hip.update_warehouse_state(40, 60, 20, log_partial=False)
+
+        def deposit(snap=None, **kwargs):
+            world.snap.update({
+                "warehouse_used": 30, "warehouse_capacity": 60,
+                "warehouse_free_slots": 30, "warehouse_log_partial": False,
+            })
+            return _res(reason="入库圆木 5", delta={"deposited": 5})
+
+        cb, _hip2 = _cb(world, {
+            "warehouse_deposit": _FnSkill(deposit, "warehouse_deposit"),
+        }, hip=hip)
+        got = cb.home_pitstop(deposit_logs=True, clear_junk=False, rest=False)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(hip.goal["warehouse_used"], 30)
+        self.assertEqual(hip.goal["warehouse_free_slots"], 30)
+
+    def test_home_pitstop_without_opening_panel_keeps_hydrated_slots(self):
+        """没开仓库面板（没原木可存）时，懒加载半份读数不许倒退覆盖。"""
+        world = _World(_home(
+            inventory={"log": 0}, warehouse_used=20,
+            warehouse_capacity=60, warehouse_free_slots=40,
+        ))
+        hip = self._hip()
+        hip.update_warehouse_state(30, 60, 30, log_partial=False)
+        called = []
+
+        def deposit(snap=None, **kwargs):
+            called.append(dict(kwargs))
+            return _res(reason="入库圆木 0", delta={"deposited": 0})
+
+        cb, _hip2 = _cb(world, {
+            "warehouse_deposit": _FnSkill(deposit, "warehouse_deposit"),
+        }, hip=hip)
+        got = cb.home_pitstop(deposit_logs=True, clear_junk=False, rest=False)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(called, [])
+        self.assertEqual(hip.goal["warehouse_used"], 30)
+        self.assertEqual(hip.goal["warehouse_free_slots"], 30)
+
+    def test_home_pitstop_returns_authoritative_free_slots_for_junk_guard(self):
+        """退化读数被拒后，返回给 home_pitstop 的必须是权威 free=4。
+
+        否则 home_pitstop 会拿未开仓读到的 free=40 当仓库还有空位，
+        把最后 6 格的防杂物保护绕过去。
+        """
+        world = _World(_home(
+            inventory={"log": 0}, warehouse_used=20,
+            warehouse_capacity=60, warehouse_free_slots=40,
+            bag_free_slots=4,
+        ))
+        hip = self._hip()
+        hip.update_warehouse_state(56, 60, 4, log_partial=False)
+        bag = _FnSkill(None, "free_bag_slots")
+        cb, _hip2 = _cb(world, {"free_bag_slots": bag}, hip=hip)
+        # 退化快照被海马体拒绝，但返回值不能是退化的 40
+        self.assertEqual(cb._sync_warehouse_slots(dict(world.snap)), 4)
+        self.assertEqual(hip.goal["warehouse_used"], 56)
+        self.assertEqual(hip.goal["warehouse_free_slots"], 4)
+        got = cb.home_pitstop(deposit_logs=False, clear_junk=True, rest=False)
+        self.assertTrue(got.ok, got)
+        # 仓库只剩 4 格：杂物必须让路，不许调 free_bag_slots
+        self.assertEqual(bag.calls, [])
+        self.assertEqual(hip.goal["warehouse_free_slots"], 4)
+
+    def test_home_pitstop_unverified_deposit_keeps_hydrated_slots(self):
+        """存仓坐标未验证：根本没开面板，读数仍是半份，不许倒退。"""
+        world = _World(_home(
+            inventory={"log": 5}, warehouse_used=20,
+            warehouse_capacity=60, warehouse_free_slots=40,
+        ))
+        hip = self._hip()
+        hip.update_warehouse_state(30, 60, 30, log_partial=False)
+
+        cb, _hip2 = _cb(world, {
+            "warehouse_deposit": _FnSkill(
+                lambda snap=None, **k: _res(
+                    ok=False, code="UNVERIFIED_COORDS", reason="仓库键未验证",
+                ),
+                "warehouse_deposit",
+            ),
+        }, hip=hip)
+        got = cb.home_pitstop(deposit_logs=True, clear_junk=False, rest=False)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(hip.goal["warehouse_used"], 30)
+        self.assertEqual(hip.goal["warehouse_free_slots"], 30)
 
 
 if __name__ == "__main__":

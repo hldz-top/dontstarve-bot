@@ -588,28 +588,38 @@ class NervousRunner(object):
         """把感知到的硬事实写回海马体：科学机器已建 / 仓库格数快照。
 
         满仓目标的 goal_done 全靠这两个；读不到就保持旧值，绝不落 0 冒充仓满。
+        仓库格数只认家园场景：沙盒/unknown 的 HomeResource 只是半份懒加载读数，
+        盲目写回会把水合过的 30/60 倒退成 19/60，破坏 free<=6 防杂物保护。
         """
         hip = self.hippocampus
         if hip is None or not isinstance(obs, dict):
             return
-        if obs.get("scene_kind") == "home" and obs.get("has_science_machine"):
+        scene = obs.get("scene_kind")
+        if scene == "home" and obs.get("has_science_machine"):
             mark = getattr(hip, "mark_science_built", None)
             if callable(mark) and not getattr(hip, "science_machine_built", False):
                 try:
                     mark(True)
                 except Exception:
                     pass
+        if scene != "home":
+            return
         free = obs.get("warehouse_free_slots")
         if free is None:
             return
         update = getattr(hip, "update_warehouse_state", None)
         if not callable(update):
             return
+        args = (obs.get("warehouse_used"), obs.get("warehouse_capacity"), free)
+        kwargs = {"log_partial": obs.get("warehouse_log_partial")}
         try:
-            update(
-                obs.get("warehouse_used"), obs.get("warehouse_capacity"), free,
-                log_partial=obs.get("warehouse_log_partial"),
-            )
+            # 被动观察不做水合：家园没开仓库面板前的读数常是半份，只许不降。
+            update(*args, allow_decrease=False, **kwargs)
+        except TypeError:
+            try:
+                update(*args, **kwargs)
+            except Exception:
+                pass
         except Exception:
             pass
 

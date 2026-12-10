@@ -33,6 +33,9 @@ _AXES = ("axe", "goldenaxe")
 _PICKAXES = ("pickaxe", "goldenpickaxe")
 # 鹤嘴锄配方：树枝×2 + 燧石×2（skill_pack.CRAFT_RECIPES 同一份事实）。
 _PICKAXE_MATS = {"twigs": 2, "flint": 2}
+# 这些失败码说明存仓技能根本没开家园仓库面板，跟完的读数还是懒加载半份。
+# 只有没命中这些码的调用才算「水合过」，才允许权威写回（含减少）。
+_NO_PANEL_CODES = ("UNVERIFIED_COORDS", "NO_TOOL", "NO_TARGET", "WRONG_SCENE")
 # 视野没矿时最多走几段前沿去找矿区，别把一整轮都耗在找矿上。
 _MINE_ROAM_SEGMENTS = 4
 _MINE_FREE_FLOOR = 2
@@ -1433,15 +1436,19 @@ class Cerebellum(object):
         # 家园主背包懒加载：先开合一次把 slot 1..9 唤醒，否则存仓会把半份快照当全部。
         obs = self._wake_home_bag(obs)
         deposited = 0
+        # 本轮是否真的开过家园仓库面板。开过之后的格数是水合值，增减都权威；
+        # 没开过就只能读到懒加载半份，绝不许把海马体的真实值倒退覆写。
+        hydrated = False
         if deposit_logs and waterline.carried_count(obs, "log") > 0:
             house = _skill(self.registry, "warehouse_deposit")
             got = _call(house, "execute", snap=obs)
             deposited = self._deposit_actual(got)
+            hydrated = self._panel_hydrated(got)
             if self.hippocampus is not None:
                 self.hippocampus.record_deposit(deposited)
             obs = self._observe(force=True) or obs
         # 满仓收尾：仓库格数同步回海马体，快塞满时不再存杂物，别抢最后几个木头格。
-        warehouse_free = self._sync_warehouse_slots(obs)
+        warehouse_free = self._sync_warehouse_slots(obs, allow_decrease=hydrated)
         if clear_junk:
             free = _free_slots(obs)
             if free is None or free < 6:
@@ -1455,9 +1462,15 @@ class Cerebellum(object):
                     bag = _skill(self.registry, "free_bag_slots")
                     # 只把清杂物交给技能。技能自己跳过 RESERVE_PROTECTED，这里不另开存仓清单。
                     # 科技没造好前把镐留在身上：格子再紧也别把吃饭家伙存进仓库。
-                    _call(bag, "execute", snap=obs, exclude=self._junk_exclude())
+                    junk_got = _call(
+                        bag, "execute", snap=obs, exclude=self._junk_exclude(),
+                    )
                     obs = self._observe(force=True) or obs
-                    self._sync_warehouse_slots(obs)
+                    # 清杂物走的就是存仓：真的开了面板才算水合过。
+                    self._sync_warehouse_slots(
+                        obs,
+                        allow_decrease=hydrated or self._panel_hydrated(junk_got),
+                    )
         rested = 0
         if rest and self._home_can_rest(obs) and _below_floor(obs):
             try:
@@ -1504,8 +1517,26 @@ class Cerebellum(object):
             "fill_warehouse", "tech_and_fill_warehouse",
         )
 
-    def _sync_warehouse_slots(self, obs):
-        """把这一轮的仓库格数快照写回海马体。读不到就保持旧值，不落 0。"""
+    @staticmethod
+    def _panel_hydrated(got):
+        """这次技能调用是否真的开过家园仓库面板。
+
+        拿不到结果、坐标未验证、或在开面板前就退了（没有可存目标），都不算
+        水合，之后的读数仍可能只有半份，不许倒退覆盖已水合的格数。
+        """
+        if got is None:
+            return False
+        return _code(got) not in _NO_PANEL_CODES
+
+    def _sync_warehouse_slots(self, obs, allow_decrease=False):
+        """把这一轮的仓库格数快照写回海马体。读不到就保持旧值，不落 0。
+
+        allow_decrease=False（默认）时只接受不降的读数：家园/沙盒仓库面板
+        没打开前，HomeResource 常只给半份（19/60），会把 30/60 倒退覆写掉。
+        真开过面板水合后的那一轮由调用方传 True，增减都权威落盘。
+        返回值是写回后海马体里的权威空格数（退化读数被拒时不是本轮读到的值），
+        调用方拿它判 free<=6 防杂物线。
+        """
         hip = self.hippocampus
         if hip is None or not hasattr(hip, "update_warehouse_state"):
             return None
@@ -1514,14 +1545,35 @@ class Cerebellum(object):
         free = obs.get("warehouse_free_slots")
         if free is None:
             return None
+        args = (obs.get("warehouse_used"), obs.get("warehouse_capacity"), free)
+        kwargs = {"log_partial": obs.get("warehouse_log_partial")}
+        written = None
         try:
-            hip.update_warehouse_state(
-                obs.get("warehouse_used"), obs.get("warehouse_capacity"),
-                free, log_partial=obs.get("warehouse_log_partial"),
+            written = hip.update_warehouse_state(
+                *args, allow_decrease=allow_decrease, **kwargs
             )
+        except TypeError:
+            # 旧 mock 的海马体不认 allow_decrease，退回原签名。
+            try:
+                written = hip.update_warehouse_state(*args, **kwargs)
+            except Exception:
+                return None
         except Exception:
             return None
-        return free
+        # 本次退化读数可能被海马体拒了：带回去的必须是权威 free，
+        # 否则 home_pitstop 会拿退化的 40 绕过 free<=6 防杂物保护。
+        return self._authoritative_free(written, hip, free)
+
+    @staticmethod
+    def _authoritative_free(written, hip, fallback):
+        """写回之后以海马体里的仓库空格为准，取不到才回退本轮读数。"""
+        for src in (written, getattr(hip, "goal", None)):
+            if not isinstance(src, dict):
+                continue
+            got = _num(src.get("warehouse_free_slots"))
+            if got is not None:
+                return got
+        return fallback
 
     def _junk_exclude(self):
         """清包时要留在身上的 prefab。只有「科技先行」目标且机器没造好才护镐。"""
