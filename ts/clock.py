@@ -420,31 +420,41 @@ def pointer_angle(img, center=DIAL_CENTER, radius=DIAL_RADIUS):
     return float(end1)
 
 
-def has_red_close_x(img, xf=0.9187, yf=0.0509, half=28, thresh=0.12):
-    """右上角红叉还在不在。面板开着约 0.35，世界画面是 0。没有红叉不许点关闭。"""
+def _close_x_patch(img, xf, yf, half=28):
+    """按归一化中心抠出关闭叉检测窗，并做尺寸/缩放/越界保护。空块返回 None。"""
     a = _rgb(img)
     if a is None:
-        return False
+        return None
     h, w = a.shape[:2]
     if h < 8 or w < 8:
-        return False
+        return None
     try:
         scale = float(h) / 1080.0
         rad = max(1, int(round(float(half) * scale)))
         cx = int(w * float(xf))
         cy = int(h * float(yf))
-        limit = float(thresh)
     except (TypeError, ValueError):
-        return False
+        return None
     if scale <= 0:
-        return False
+        return None
     x0 = max(0, cx - rad)
     y0 = max(0, cy - rad)
     x1 = min(w, cx + rad + 1)
     y1 = min(h, cy + rad + 1)
     if x1 <= x0 or y1 <= y0:
+        return None
+    return a[y0:y1, x0:x1]
+
+
+def has_red_close_x(img, xf=0.9187, yf=0.0509, half=28, thresh=0.12):
+    """右上角红叉还在不在。面板开着约 0.35，世界画面是 0。没有红叉不许点关闭。"""
+    try:
+        limit = float(thresh)
+    except (TypeError, ValueError):
         return False
-    patch = a[y0:y1, x0:x1]
+    patch = _close_x_patch(img, xf, yf, half)
+    if patch is None:
+        return False
     r = patch[..., 0]
     g = patch[..., 1]
     b = patch[..., 2]
@@ -456,20 +466,44 @@ def has_red_close_x(img, xf=0.9187, yf=0.0509, half=28, thresh=0.12):
 
 
 # 04:00 每日签到弹窗《探险启程》的红叉内缩在 (1875,132)，不是 panel_close(2207,57)。
-# 2026-12-10 实机点验关闭；同一像素检测，窗口/阈值与 panel_close 一致。
+# 2026-12-10 实机点验关闭；窗口与 panel_close 一致。
 DAILY_POPUP_CLOSE_XF = 0.78125
 DAILY_POPUP_CLOSE_YF = 0.122222
+# Run #13 Cycle 45–50：秋天桦树的红橙树冠恰好压在 (1875,132) 上，用 panel_close
+# 那套宽松红阈值 (r>=150, r-g/r-b>=55) 会假阳性，R2 连点 5 轮空气触发 STALLED 止损。
+# 秋桦典型是 (165~185, 95~115, 45~65)，所以这里只认鲜红：g/b 双 ≤90 且色差 ≥85。
+# 该色域与真机《探险启程》红叉（鲜红实心叉）匹配，同时 100% 拒绝红橙树冠。
+DAILY_POPUP_X_R_MIN = 165
+DAILY_POPUP_X_GB_MAX = 90
+DAILY_POPUP_X_DIFF_MIN = 85
+DAILY_POPUP_X_THRESH = 0.14
 
 
 def has_daily_popup_close_x(img):
     """04:00 每日签到弹窗《探险启程》右上红叉在不在。
 
     这颗叉比普通面板红叉内缩约 330px，panel_close 那一下点不到它。
-    只在真的看到红叉时才允许点 popup_daily_close，不靠固定坐标盲点。
+    只在真的看到鲜红叉时才允许点 popup_daily_close，不靠固定坐标盲点。
+    裁剪/缩放保护与 has_red_close_x 共用，但不复用它的宽松红阈值。
     """
-    return has_red_close_x(
-        img, xf=DAILY_POPUP_CLOSE_XF, yf=DAILY_POPUP_CLOSE_YF, half=28, thresh=0.12,
+    patch = _close_x_patch(img, DAILY_POPUP_CLOSE_XF, DAILY_POPUP_CLOSE_YF, 28)
+    if patch is None:
+        return False
+    r = patch[..., 0]
+    g = patch[..., 1]
+    b = patch[..., 2]
+    # _rgb 已经 astype(int)，减法不会 uint8 下溢。
+    bright_red = (
+        (r >= DAILY_POPUP_X_R_MIN)
+        & (g <= DAILY_POPUP_X_GB_MAX)
+        & (b <= DAILY_POPUP_X_GB_MAX)
+        & ((r - g) >= DAILY_POPUP_X_DIFF_MIN)
+        & ((r - b) >= DAILY_POPUP_X_DIFF_MIN)
     )
+    tot = int(bright_red.size)
+    if tot <= 0:
+        return False
+    return bool(float(bright_red.sum()) / float(tot) >= DAILY_POPUP_X_THRESH)
 
 
 # 背包面板的关闭叉不是红的：右上角是米白叉，配一条深棕顶栏。真机 2400x1080

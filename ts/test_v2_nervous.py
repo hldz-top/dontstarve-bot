@@ -5606,6 +5606,17 @@ def _paint_red_x(arr, xf, yf, half=28, t=5, color=(220, 30, 30)):
     return arr
 
 
+def _paint_blob(arr, xf, yf, color, half=40):
+    """在归一化坐标处涂一整块实色，模拟树冠/地形盖住检测窗。"""
+    h, w = arr.shape[:2]
+    cx, cy = int(w * float(xf)), int(h * float(yf))
+    half = max(1, int(half))
+    y0, y1 = max(0, cy - half), min(h, cy + half + 1)
+    x0, x1 = max(0, cx - half), min(w, cx + half + 1)
+    arr[y0:y1, x0:x1] = color
+    return arr
+
+
 class DailyPopupCloseXTests(unittest.TestCase):
     """04:00 每日签到弹窗《探险启程》的红叉内缩在 (1875,132)，不是 panel_close。"""
 
@@ -5617,6 +5628,22 @@ class DailyPopupCloseXTests(unittest.TestCase):
         self.assertFalse(clock.has_bag_close_x(arr))
         self.assertEqual(clock.close_x_coord_key(arr), "popup_daily_close")
         self.assertTrue(clock.has_close_x(arr))
+
+    def test_autumn_birch_crown_is_not_daily_popup(self):
+        """Run #13 Cycle 45–50：秋桦红橙树冠压在 (1875,132) 上，不许当成签到红叉。
+
+        树冠典型 RGB (165~185, 95~115, 45~65) 能过 panel_close 的宽松红阈值，
+        但过不了签到叉的鲜红判定；否则 R2 会连点 5 轮空气直到 STALLED 止损。
+        """
+        for color in ((175, 98, 52), (182, 102, 58)):
+            arr = _world_frame("grass")
+            _paint_blob(arr, 0.78125, 0.122222, color, half=40)
+            self.assertFalse(clock.has_daily_popup_close_x(arr), color)
+            self.assertIsNone(clock.close_x_coord_key(arr), color)
+            self.assertFalse(clock.has_close_x(arr), color)
+            # 同一片橙褐树冠上盖一颗鲜红叉，仍然必须认出来：收紧不能收过头。
+            fresh = _paint_red_x(arr, 0.78125, 0.122222, color=(200, 45, 45))
+            self.assertTrue(clock.has_daily_popup_close_x(fresh), color)
 
     def test_plain_world_has_no_close_key(self):
         for kind in ("black", "grass", "minimap"):
