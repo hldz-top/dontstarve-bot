@@ -430,8 +430,17 @@ def is_gold_rock(unit):
 
 
 def is_science_machine(unit):
-    """科学机器/炼金引擎。引擎前缀 ds_ 和后缀 _build 先剥掉再比。"""
+    """科学机器/炼金引擎。引擎前缀 ds_ 和后缀 _build 先剥掉再比。
+
+    放置预览幽灵不是建成的建筑：实机截获的 researchlab 预览是
+    {'id': 110000002, 'cls': 'UnitVirtualHome', 'actions': []}，而真落地后是
+    {'id': 546, 'cls': 'UnitHome', 'actions': [54]}。cls 含 virtual 一律先排掉，
+    否则感知层会把放置态预览当成 has_science_machine=True。
+    """
     if not isinstance(unit, dict):
+        return False
+    cls = str(unit.get("cls") or "").lower()
+    if "virtual" in cls:
         return False
     stem = engine_prefab(unit.get("prefab") or unit.get("name"))
     return bool(stem) and stem in SCIENCE_MACHINE_PREFABS

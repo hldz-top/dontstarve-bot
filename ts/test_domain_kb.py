@@ -278,6 +278,20 @@ class MiningAndScience(unittest.TestCase):
         self.assertFalse(D.is_science_machine({"prefab": "rock2"}))
         self.assertFalse(D.is_science_machine({"prefab": "researchlab_blueprint"}))
         self.assertFalse(D.is_science_machine(None))
+        # 放置预览幽灵不是建成的建筑：实机截获的 researchlab 预览 cls=UnitVirtualHome，
+        # 真落地后才是 cls=UnitHome。预览幽灵绝不能算 has_science_machine。
+        self.assertFalse(D.is_science_machine({
+            "id": 110000002, "cls": "UnitVirtualHome",
+            "prefab": "researchlab", "actions": [],
+        }))
+        self.assertFalse(D.is_science_machine({
+            "cls": "unitvirtualhome", "prefab": "researchlab2",
+        }))
+        self.assertTrue(D.is_science_machine({
+            "id": 546, "cls": "UnitHome", "prefab": "researchlab", "actions": [54],
+        }))
+        # 不带 cls 字段的旧单测 dict 照常放行。
+        self.assertTrue(D.is_science_machine({"prefab": "researchlab"}))
 
 
 if __name__ == "__main__":

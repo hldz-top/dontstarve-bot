@@ -5841,6 +5841,13 @@ _BUILD_COORDS = {
     "craft_slot_researchlab": {"x": 1660, "y": 108, "verified": True},
 }
 
+# 家园建筑放置态的浮动 ✓/X 在建筑脚下，比沙盒营火那一对高出 114px。
+_HOME_PLACE_COORDS = dict(_BUILD_COORDS)
+_HOME_PLACE_COORDS.update({
+    "btn_home_place_confirm": {"x": 1244, "y": 786, "verified": True},
+    "btn_home_place_cancel": {"x": 1101, "y": 793, "verified": True},
+})
+
 
 def _home_site(**over):
     snap = {
@@ -5928,6 +5935,94 @@ class PlaceBuildingSkillTests(unittest.TestCase):
         ).execute(snap)
         self.assertFalse(got.ok)
         self.assertEqual(got.code, "UNVERIFIED_COORDS")
+        self.assertEqual(taps, [])
+        self.assertEqual(craft.calls, [])
+
+    def test_home_scene_prefers_home_place_keys(self):
+        """家园放置态优先点建筑脚下的浮动 ✓，不是沙盒营火那对 (1280,900)。"""
+        snap = _home_site(
+            inventory={"rocks": 4, "goldnugget": 1, "log": 4},
+            warehouse={"goldnugget": 2, "log": 8, "rocks": 5},
+        )
+        after = {
+            "scene_kind": "home", "position": [1.0, 0.0, 1.0],
+            "nearby": [{"id": 546, "cls": "UnitHome", "prefab": "researchlab",
+                        "actions": [54], "x": 1.0, "z": 1.0}],
+            "inventory": {"rocks": 0, "goldnugget": 0, "log": 0},
+        }
+        taps = []
+        got = SP.PlaceBuildingSkill(
+            craft_skill=_BuildCraft(), move_skill=_BuildMove(),
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: dict(after),
+            coords=_HOME_PLACE_COORDS, place_settle_s=0,
+        ).execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta, {"researchlab": 1})
+        self.assertEqual(taps, [(1244, 786)])
+
+    def test_home_scene_cancel_uses_home_cancel_key(self):
+        """家园放置失败点浮动红叉 (1101,793)，且预览幽灵不算已建成。"""
+        snap = _home_site(
+            inventory={"rocks": 4, "goldnugget": 1, "log": 4},
+            warehouse={"goldnugget": 2, "log": 8, "rocks": 5},
+        )
+        ghost = {
+            "scene_kind": "home", "position": [1.0, 0.0, 1.0],
+            "nearby": [{"id": 110000002, "cls": "UnitVirtualHome",
+                        "prefab": "researchlab", "actions": [],
+                        "x": 1.0, "z": 1.0}],
+            "inventory": {"rocks": 4, "goldnugget": 1, "log": 4},
+        }
+        taps = []
+        got = SP.PlaceBuildingSkill(
+            craft_skill=_BuildCraft(), move_skill=_BuildMove(),
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: dict(ghost),
+            coords=_HOME_PLACE_COORDS, place_settle_s=0,
+        ).execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "BLOCKED")
+        self.assertEqual(taps, [(1244, 786), (1244, 786), (1101, 793)])
+
+    def test_home_place_keys_absent_falls_back_to_legacy(self):
+        """旧 mock 只配 btn_place_*：家园仍能回退，不因缺新键拒绝。"""
+        snap = _home_site(
+            inventory={"rocks": 4, "goldnugget": 1, "log": 4},
+            warehouse={"goldnugget": 2, "log": 8, "rocks": 5},
+        )
+        after = {
+            "scene_kind": "home", "position": [1.0, 0.0, 1.0],
+            "nearby": [{"prefab": "researchlab", "x": 1.0, "z": 1.0}],
+            "inventory": {"rocks": 0, "goldnugget": 0, "log": 0},
+        }
+        taps = []
+        got = SP.PlaceBuildingSkill(
+            craft_skill=_BuildCraft(), move_skill=_BuildMove(),
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: dict(after),
+            coords=dict(_BUILD_COORDS), place_settle_s=0,
+        ).execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(taps, [(1280, 900)])
+
+    def test_home_place_keys_unverified_do_not_fall_back(self):
+        """家园键显式存在但未验证：拒绝 UNVERIFIED_COORDS，绝不回退盲点旧键。"""
+        taps = []
+        craft = _BuildCraft()
+        coords = dict(_BUILD_COORDS)
+        coords.update({
+            "btn_home_place_confirm": {"x": 1244, "y": 786, "verified": False},
+            "btn_home_place_cancel": {"x": 1101, "y": 793, "verified": False},
+        })
+        got = SP.PlaceBuildingSkill(
+            craft_skill=craft, tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: _home_site(), coords=coords, place_settle_s=0,
+        ).execute(_home_site())
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "UNVERIFIED_COORDS")
+        self.assertIn("btn_home_place_confirm", got.reason)
+        self.assertIn("btn_home_place_cancel", got.reason)
         self.assertEqual(taps, [])
         self.assertEqual(craft.calls, [])
 
@@ -7597,6 +7692,19 @@ class FightCoordsTests(unittest.TestCase):
         self.assertEqual(coords.get("craft_cat_armor"), (2070, 756))
         self.assertEqual(coords.get("craft_tab_gear_sandbox"), (2235, 353))
         self.assertEqual(SP.ATTACK_BTN, (2107, 693))
+
+
+class HomePlaceCoordsTests(unittest.TestCase):
+    """家园建筑放置态浮动 ✓/X 已实机验证；craft_slot_6 仍永久禁用。"""
+
+    def test_home_place_keys_verified_and_map_to_pixels(self):
+        import actions
+        coords = actions.Coords()
+        self.assertTrue(coords.verified("btn_home_place_confirm"))
+        self.assertTrue(coords.verified("btn_home_place_cancel"))
+        self.assertEqual(coords.get("btn_home_place_confirm"), (1244, 786))
+        self.assertEqual(coords.get("btn_home_place_cancel"), (1101, 793))
+        self.assertFalse(coords.verified("craft_slot_6"))
 
 
 class LiveStackWiringTests(unittest.TestCase):

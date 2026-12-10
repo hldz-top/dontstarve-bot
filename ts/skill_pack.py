@@ -402,6 +402,20 @@ def _verified_xy(coords, key):
     return False, None
 
 
+def _coord_registered(coords, key):
+    """坐标表里是否注册了这个键（不看 verified）。缺键才允许回退旧键。"""
+    if coords is None:
+        return False
+    if hasattr(coords, "has"):
+        try:
+            return bool(coords.has(key))
+        except Exception:
+            return False
+    if isinstance(coords, dict):
+        return key in coords
+    return False
+
+
 def _is_axe(obj):
     return _prefab(obj) in AXE_NAMES
 
@@ -3584,14 +3598,24 @@ class PlaceBuildingSkill:
                 "科学机器只在家园造（当前 scene_kind=%s）" % scene,
                 True, t0=t0,
             )
-        confirm_ok, confirm_xy = _verified_xy(self.coords, "btn_place_confirm")
-        cancel_ok, cancel_xy = _verified_xy(self.coords, "btn_place_cancel")
+        # 家园放置态的浮动 ✓/X 在建筑脚下（比沙盒营火那对高出 114px），
+        # 只有坐标表注册了 btn_home_place_* 才用家园键；老 mock 只配了
+        # btn_place_* 时回退兼容。家园键显式存在但未验证则拒绝，不盲点回退。
+        confirm_key, cancel_key = "btn_place_confirm", "btn_place_cancel"
+        if scene == "home" and (
+            _coord_registered(self.coords, "btn_home_place_confirm")
+            or _coord_registered(self.coords, "btn_home_place_cancel")
+        ):
+            confirm_key = "btn_home_place_confirm"
+            cancel_key = "btn_home_place_cancel"
+        confirm_ok, confirm_xy = _verified_xy(self.coords, confirm_key)
+        cancel_ok, cancel_xy = _verified_xy(self.coords, cancel_key)
         if not confirm_ok or not cancel_ok:
             missing = []
             if not confirm_ok:
-                missing.append("btn_place_confirm")
+                missing.append(confirm_key)
             if not cancel_ok:
-                missing.append("btn_place_cancel")
+                missing.append(cancel_key)
             return _res(
                 False, "UNVERIFIED_COORDS",
                 "放置键未验证，拒绝盲点: " + ",".join(missing),
