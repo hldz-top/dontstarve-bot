@@ -15,7 +15,7 @@ _FAST_DROP = (
 )
 _SUMMARY_KEYS = (
     "trees", "stumps", "cutgrass", "twigs", "flint", "log", "food",
-    "hostiles", "nests",
+    "hostiles", "nests", "rocks", "gold_rocks",
 )
 _GATHER_KEYS = ("cutgrass", "twigs", "flint", "log")
 # 轻量视野读回退时从全量快照里挑出来的子集。不含背包/装备/时钟。
@@ -29,9 +29,15 @@ _TOOLS = ("axe", "goldenaxe", "torch", "shovel", "goldenshovel", "pickaxe",
 _DUR_KEYS = ("dur", "durability", "left", "useLeft", "uses")
 _BAG_KEYS = (
     "cutgrass", "twigs", "flint", "log", "torch",
-    "axe", "goldenaxe", "shovel", "goldenshovel",
+    "axe", "goldenaxe", "shovel", "goldenshovel", "pickaxe",
     "spear", "armorwood", "armorgrass",
+    "rocks", "goldnugget", "gold_nugget",
     "green_cap_cooked", "taffy", "meatballs", "carrot", "berries",
+)
+# 仓库容量四项。没展开仓库面板时都是 None，不能当 0 / 仓满。
+_WAREHOUSE_KEYS = (
+    "warehouse_used", "warehouse_capacity",
+    "warehouse_free_slots", "warehouse_log_partial",
 )
 _CLOCK_PHASES = ("day", "dusk", "imminent_night", "night")
 
@@ -101,6 +107,11 @@ class Sensory:
         else:
             snap.setdefault("clock", None)
         self._note_overlay_panel(snap, dial_covered)
+        # 仓库容量快照：没读到就保持 None，别让家园懒加载的 None 冒充「仓是空的」。
+        for key in _WAREHOUSE_KEYS:
+            if key not in snap:
+                snap[key] = None
+        snap["has_science_machine"] = has_science_machine(snap)
         snap["waterlines"] = waterline.evaluate_waterlines(snap)
         snap["sweep_prefabs"] = sorted(waterline.sweep_targets(snap))
         snap["low_prefabs"] = waterline.low_targets(snap)
@@ -128,6 +139,7 @@ class Sensory:
             body_armor = body or None
         else:
             body_armor = None
+        rock_n, gold_n = rock_counts(obs)
         brief = {
             "scene": obs.get("scene_kind"),
             "in_world": obs.get("in_world"),
@@ -147,6 +159,13 @@ class Sensory:
             "tool_dur": tool_durability(obs),
             "free_slots": obs.get("bag_free_slots"),
             "warehouse_log": warehouse_log(obs),
+            "warehouse_used": obs.get("warehouse_used"),
+            "warehouse_capacity": obs.get("warehouse_capacity"),
+            "warehouse_free_slots": obs.get("warehouse_free_slots"),
+            "warehouse_log_partial": obs.get("warehouse_log_partial"),
+            "has_science_machine": obs.get("has_science_machine"),
+            "rocks": rock_n,
+            "gold_rocks": gold_n,
             "waterline": waterline.format_brief(obs.get("waterlines") or {}),
             "sweep": list(obs.get("sweep_prefabs") or []),
             "low": list(obs.get("low_prefabs") or []),
@@ -393,6 +412,52 @@ def warehouse_log(obs):
         return 0
 
 
+def safe_rock_units(obs):
+    """视野里能安全挖的矿石清单。和小脑 MineRockSkill 同一个口径（金矿优先）。"""
+    if not isinstance(obs, dict):
+        return []
+    try:
+        import skill_pack as SP
+        return list(SP.safe_mineable_rocks(obs))
+    except Exception:
+        return []
+
+
+def _is_gold_rock(unit):
+    try:
+        import domain_kb as D
+        return bool(D.is_gold_rock(unit))
+    except Exception:
+        return False
+
+
+def gold_rock_units(obs):
+    """其中金矿石（rock2）的那部分。没金矿皮层就该先挖石头凑材料。"""
+    if not isinstance(obs, dict):
+        return []
+    return [unit for unit in safe_rock_units(obs) if _is_gold_rock(unit)]
+
+
+def rock_counts(obs):
+    """(安全可挖矿石数, 其中金矿数)。一次扫完，简报里不用算两遍。"""
+    rows = safe_rock_units(obs)
+    return len(rows), sum(1 for unit in rows if _is_gold_rock(unit))
+
+
+def has_science_machine(obs):
+    """家园视野里有没有科学机器 / 炼金引擎。造过一台就不再造第二台。"""
+    if not isinstance(obs, dict):
+        return False
+    try:
+        import domain_kb as D
+    except Exception:
+        return False
+    for unit in obs.get("nearby") or []:
+        if isinstance(unit, dict) and D.is_science_machine(unit):
+            return True
+    return False
+
+
 def _put_max_dur(out, pref, val):
     try:
         num = float(val)
@@ -483,6 +548,11 @@ def nearby_summary(snap):
             if kind == "trees" and safe_tree_keys is not None and key not in safe_tree_keys:
                 continue
             _bump(buckets[kind], _dist(unit))
+    # 矿石单独按小脑口径统计：禁区里的矿不算「能挖」，金矿再单列一份。
+    for unit in safe_rock_units(snap):
+        _bump(buckets["rocks"], _dist(unit))
+        if _is_gold_rock(unit):
+            _bump(buckets["gold_rocks"], _dist(unit))
     return buckets
 
 

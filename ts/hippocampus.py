@@ -26,8 +26,41 @@ _STAT_KEYS = (
 )
 
 
+_GOAL_MODES = ("logs", "fill_warehouse", "tech_and_fill_warehouse")
+# 造科学机器 researchlab 的家园配方：金块1 + 原木4 + 石头4。多攒一点抗损耗。
+_DEFAULT_GOLD = 4
+_DEFAULT_ROCKS = 6
+
+
 def _empty_goal():
-    return {"name": "", "target_logs": 0, "batch_logs": 0, "deposited_logs": 0}
+    return {
+        "name": "", "target_logs": 0, "batch_logs": 0, "deposited_logs": 0,
+        "mode": "logs", "require_science": False,
+        "warehouse_used": None, "warehouse_capacity": None,
+        "warehouse_free_slots": None, "warehouse_log_partial": None,
+        "target_gold": _DEFAULT_GOLD, "target_rocks": _DEFAULT_ROCKS,
+    }
+
+
+def _goal_mode(name, mode=None):
+    """显式 mode 优先；不然按目标名推。未知名字仍走旧的 logs 口径。"""
+    text = str(mode or "").strip()
+    if text in _GOAL_MODES:
+        return text
+    given = str(name or "")
+    if given in _GOAL_MODES:
+        return given
+    return "logs"
+
+
+def _opt_int(value):
+    """仓库格数：读不到就是 None，不能把 None 折成 0 当「仓满了」。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _empty_stats():
@@ -109,6 +142,8 @@ class Hippocampus(object):
             self.path = os.fspath(path)
             self._memory_only = False
         self.goal = _empty_goal()
+        # 家园建过科学机器就永久记住：换目标、跨回城都不重造第二台。
+        self.science_machine_built = False
         self.visited_cells = []
         self.blocked_cells = []
         self.forests = []
@@ -118,28 +153,73 @@ class Hippocampus(object):
         if load and not self._memory_only and self.path and os.path.isfile(self.path):
             self._load()
 
-    def set_goal(self, name, target_logs, batch_logs=None):
-        """同名保留已入库与统计；换目标名才清这两项。空间记忆不动。"""
+    def set_goal(self, name, target_logs, batch_logs=None, mode=None,
+                 require_science=None, target_gold=None, target_rocks=None):
+        """同名保留已入库与统计；换目标名才清这两项。空间记忆不动。
+
+        mode 默认按目标名推（tech_and_fill_warehouse / fill_warehouse / logs）。
+        仓库格数是可读可不可读的实机快照：同名沿用旧值，换目标才清零。
+        """
         name = str(name or "")
         target = _as_int(target_logs, 0)
         same = bool(name) and name == str(self.goal.get("name") or "")
         if same:
             deposited = _as_int(self.goal.get("deposited_logs"), 0)
             batch = _as_int(self.goal.get("batch_logs"), target)
+            used = _opt_int(self.goal.get("warehouse_used"))
+            capacity = _opt_int(self.goal.get("warehouse_capacity"))
+            free = _opt_int(self.goal.get("warehouse_free_slots"))
+            partial = self.goal.get("warehouse_log_partial")
         else:
             deposited = 0
             self.stats = _empty_stats()
             batch = target
+            used = capacity = free = None
+            partial = None
         if batch_logs is not None:
             batch = _as_int(batch_logs, batch)
+        mode = _goal_mode(name, mode)
+        if require_science is None:
+            require_science = mode == "tech_and_fill_warehouse"
         self.goal = {
             "name": name,
             "target_logs": target,
             "batch_logs": batch,
             "deposited_logs": deposited,
+            "mode": mode,
+            "require_science": bool(require_science),
+            "warehouse_used": used,
+            "warehouse_capacity": capacity,
+            "warehouse_free_slots": free,
+            "warehouse_log_partial": partial,
+            "target_gold": _as_int(target_gold, _DEFAULT_GOLD),
+            "target_rocks": _as_int(target_rocks, _DEFAULT_ROCKS),
         }
         self.save()
         return dict(self.goal)
+
+    def update_warehouse_state(self, used, capacity, free_slots, log_partial=None):
+        """把最新仓库格数快照写进 goal 并落盘。读到 None 的项保持旧值。
+
+        满仓判定只看这里：`free_slots <= 0 且没有残组原木`。
+        """
+        for key, val in (("warehouse_used", used),
+                         ("warehouse_capacity", capacity),
+                         ("warehouse_free_slots", free_slots)):
+            num = _opt_int(val)
+            if num is not None:
+                self.goal[key] = num
+        if log_partial is not None:
+            self.goal["warehouse_log_partial"] = bool(log_partial)
+        self.save()
+        return dict(self.goal)
+
+    def mark_science_built(self, built=True):
+        """家园科学机器落成。一旦 True 就不再回退，避免重造第二台。"""
+        if built or not self.science_machine_built:
+            self.science_machine_built = bool(built)
+        self.save()
+        return self.science_machine_built
 
     def sync_from_explorer(self, explorer):
         """把 MapExplorer 的已探/封锁/林区锚点并进来。
@@ -321,6 +401,21 @@ class Hippocampus(object):
         return dict(self.waterline_audit)
 
     def goal_done(self):
+        """满仓模式看仓库格数；旧 logs 模式仍是 deposited_logs >= target_logs。"""
+        mode = str(self.goal.get("mode") or "logs")
+        if mode == "tech_and_fill_warehouse" and not self.science_machine_built:
+            # 科技没提上来，仓再满也不算完成。
+            return False
+        if mode in ("fill_warehouse", "tech_and_fill_warehouse"):
+            free = _opt_int(self.goal.get("warehouse_free_slots"))
+            if (free is not None and free <= 0
+                    and not self.goal.get("warehouse_log_partial")):
+                return True
+            # 仓库读不到（或还有残组原木没补满）时退回按入库原木数兜底。
+            return self._logs_done()
+        return self._logs_done()
+
+    def _logs_done(self):
         target = _as_int(self.goal.get("target_logs"), 0)
         deposited = _as_int(self.goal.get("deposited_logs"), 0)
         return target > 0 and deposited >= target
@@ -341,11 +436,18 @@ class Hippocampus(object):
         swept = dict((self.stats.get("swept") or {}))
         crafted = dict((self.stats.get("crafted") or {}))
         brief = {
+            "science_machine_built": bool(self.science_machine_built),
             "goal": {
                 "name": self.goal.get("name") or "",
+                "mode": self.goal.get("mode") or "logs",
+                "require_science": bool(self.goal.get("require_science")),
                 "target_logs": _as_int(self.goal.get("target_logs"), 0),
                 "batch_logs": _as_int(self.goal.get("batch_logs"), 0),
                 "deposited_logs": _as_int(self.goal.get("deposited_logs"), 0),
+                "warehouse_used": _opt_int(self.goal.get("warehouse_used")),
+                "warehouse_capacity": _opt_int(self.goal.get("warehouse_capacity")),
+                "warehouse_free_slots": _opt_int(self.goal.get("warehouse_free_slots")),
+                "warehouse_log_partial": self.goal.get("warehouse_log_partial"),
                 "done": self.goal_done(),
             },
             "forest_count": len(living),
@@ -389,6 +491,7 @@ class Hippocampus(object):
     def to_dict(self):
         return {
             "goal": dict(self.goal),
+            "science_machine_built": bool(self.science_machine_built),
             "visited_cells": [list(pair) for pair in self.visited_cells],
             "blocked_cells": [list(pair) for pair in self.blocked_cells],
             "forests": [dict(row) for row in self.forests if isinstance(row, dict)],
@@ -416,7 +519,19 @@ class Hippocampus(object):
         fresh["target_logs"] = _as_int(goal.get("target_logs"), 0)
         fresh["batch_logs"] = _as_int(goal.get("batch_logs"), 0)
         fresh["deposited_logs"] = _as_int(goal.get("deposited_logs"), 0)
+        fresh["mode"] = _goal_mode(fresh["name"], goal.get("mode"))
+        fresh["require_science"] = bool(goal.get("require_science"))
+        if fresh["mode"] == "tech_and_fill_warehouse":
+            fresh["require_science"] = True
+        for key in ("warehouse_used", "warehouse_capacity", "warehouse_free_slots"):
+            fresh[key] = _opt_int(goal.get(key))
+        fresh["warehouse_log_partial"] = goal.get("warehouse_log_partial")
+        if fresh["warehouse_log_partial"] is not None:
+            fresh["warehouse_log_partial"] = bool(fresh["warehouse_log_partial"])
+        fresh["target_gold"] = _as_int(goal.get("target_gold"), _DEFAULT_GOLD)
+        fresh["target_rocks"] = _as_int(goal.get("target_rocks"), _DEFAULT_ROCKS)
         self.goal = fresh
+        self.science_machine_built = bool(raw.get("science_machine_built"))
         self.visited_cells = _merge_cells([], raw.get("visited_cells"))
         self.blocked_cells = _merge_cells([], raw.get("blocked_cells"))
         forests = []

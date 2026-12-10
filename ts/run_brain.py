@@ -22,7 +22,7 @@ DEFAULT_ESCALATION_V2 = os.path.join(_ROOT, "config", "escalation_v2.json")
 
 _FAIL_STOPS = {"BLOCKED", "NO_TARGET", "NO_TOOL", "WATERLINE_LOW", "WRONG_SCENE"}
 _BAG_KEYS = ("log", "axe", "goldenaxe", "torch", "shovel", "cutgrass", "twigs", "flint",
-             "spear", "armorwood")
+             "pickaxe", "rocks", "goldnugget", "spear", "armorwood")
 # 小脑每次快读都回调，HUD 最多 1.5 秒落一次盘。
 _LIVE_SYNC_S = 1.5
 # 沙盒一帧掉这么多血就记进海马体，交给皮层判断要不要休整。
@@ -35,11 +35,26 @@ UNKNOWN_SCENE_RETRIES = 4
 _GOALS = {
     "wood_2_stacks": (40, 40),
     "wood_20_stacks": (400, 140),
+    # 满仓目标：先挖金矿/石头 → 家园造科学机器提科技 → 砍木头把剩余空位塞满。
+    "fill_warehouse": (640, 140),
+    "tech_and_fill_warehouse": (640, 140),
+}
+# 目标名 → (海马体 goal mode, require_science)。表外旧目标仍是 logs 口径，行为不变。
+_GOAL_MODE_META = {
+    "fill_warehouse": ("fill_warehouse", False),
+    "tech_and_fill_warehouse": ("tech_and_fill_warehouse", True),
 }
 
 
+def resolve_goal_meta(name):
+    """给 run_brain 装配用的 (mode, require_science)。旧目标返回 ("logs", False)。"""
+    name = str(name or "wood_2_stacks")
+    mode, require = _GOAL_MODE_META.get(name, ("logs", False))
+    return mode, bool(require)
+
+
 def resolve_goal(name, target_logs=None, batch_logs=None):
-    """wood_2_stacks=40，wood_20_stacks=400。显式参数覆盖预设。"""
+    """wood_2_stacks=40，wood_20_stacks=400，满仓目标 640。显式参数覆盖预设。"""
     name = str(name or "wood_2_stacks")
     if name in _GOALS:
         target, batch = _GOALS[name]
@@ -420,6 +435,7 @@ class NervousRunner(object):
                 # 回城/进沙盒的加载黑屏只给出 scene="unknown"：先等它落定，
                 # 别把瞬态当成「场景不明」丢给皮层触发 CORTEX_ESCALATE。
                 obs = self._settle_unknown_scene(obs)
+                self._sync_goal_truth(obs)
                 self._note_cycle_hp(obs)
                 # 沙盒 hp<=0 是幽灵界面，任何宏都没有意义。先停手再谈目标。
                 if self._dead_guard(obs):
@@ -567,6 +583,35 @@ class NervousRunner(object):
         except Exception:
             return {}
         return snap if isinstance(snap, dict) else {}
+
+    def _sync_goal_truth(self, obs):
+        """把感知到的硬事实写回海马体：科学机器已建 / 仓库格数快照。
+
+        满仓目标的 goal_done 全靠这两个；读不到就保持旧值，绝不落 0 冒充仓满。
+        """
+        hip = self.hippocampus
+        if hip is None or not isinstance(obs, dict):
+            return
+        if obs.get("scene_kind") == "home" and obs.get("has_science_machine"):
+            mark = getattr(hip, "mark_science_built", None)
+            if callable(mark) and not getattr(hip, "science_machine_built", False):
+                try:
+                    mark(True)
+                except Exception:
+                    pass
+        free = obs.get("warehouse_free_slots")
+        if free is None:
+            return
+        update = getattr(hip, "update_warehouse_state", None)
+        if not callable(update):
+            return
+        try:
+            update(
+                obs.get("warehouse_used"), obs.get("warehouse_capacity"), free,
+                log_partial=obs.get("warehouse_log_partial"),
+            )
+        except Exception:
+            pass
 
     @staticmethod
     def _scene_of(obs):
@@ -1281,7 +1326,9 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
         hip.recent_events = []
         hip.stats = hip_mod._empty_stats()
         hip.waterline_audit = hip_mod._empty_audit()
-    hip.set_goal(name, target, batch_logs=batch)
+    mode, require_science = resolve_goal_meta(name)
+    hip.set_goal(name, target, batch_logs=batch,
+                 mode=mode, require_science=require_science)
 
     log = actions.LogTail(state.EVENT_PATTERNS)
     _acts, run = actions.build_actions(coords, log)
@@ -1352,12 +1399,18 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
         # slot=0 长矛的按钮在 (2004, 261)，静态 bag_menu_equip 会点空。
         grab_fn=hud_locator._screencap,
         has_close_x_fn=lambda: clock.has_close_x(hud_locator._screencap()),
+        # 04:00 每日签到弹窗《探险启程》：清面板和 R2 都要认这个红叉。
+        has_daily_popup_fn=lambda: clock.has_daily_popup_close_x(hud_locator._screencap()),
         # 自卫清怪的入夜熔断要能在砍怪间隙极速复查轮盘（只读像素，不进皮层）。
         clock_fn=sens.check_clock_only,
     )
     # 真机没标定开背包吃食物。家园 ≤5 级回城约 5 秒免费回满，关掉进食避免空点卡死。
     # 传 coords：btn_attack 未验证时脊髓绝不放行自卫反杀。
     shield = reflex_shield.ReflexShield(can_eat=False, coords=coords)
+    # 遮挡面板只有 overlay 一档；给脊髓挂一个独立的 04:00 签到弹窗探测器，
+    # 免得感知层没给 panel 时签到弹窗一直盖着屏幕空转。
+    shield.daily_popup_fn = lambda: clock.has_daily_popup_close_x(
+        hud_locator._screencap())
     cb = muscle_memory.Cerebellum(
         sens, shield, hip, reg,
         move_skill=move, tap_fn=tap_fn, coords=coords,
@@ -1386,7 +1439,9 @@ def _dry_run(args):
     world = _DryWorld()
     sens = _DrySens(world)
     hip = hip_mod.Hippocampus(path=False)
-    hip.set_goal(name, target, batch_logs=batch)
+    mode, require_science = resolve_goal_meta(name)
+    hip.set_goal(name, target, batch_logs=batch,
+                 mode=mode, require_science=require_science)
     reg = _DryReg(world)
     shield = reflex_shield.ReflexShield()
     cb = muscle_memory.Cerebellum(
@@ -1433,6 +1488,7 @@ class _DryWorld(object):
             "inventory": {
                 "cutgrass": 0, "twigs": 0, "flint": 0,
                 "axe": 0, "torch": 0, "shovel": 0, "log": 0,
+                "pickaxe": 1,
             },
             "bag_free_slots": 10,
             "equipped": None,
@@ -1525,6 +1581,14 @@ class _DryReg(object):
             world.snap["choppable_trees"] = [
                 {"id": 9, "prefab": "evergreen", "actions": [5], "dist": 3.0, "x": 4, "z": 0},
             ]
+            # 矿区：金矿石 rock2。tech_and_fill_warehouse 的前半段就要挖它。
+            world.snap["nearby"].append(
+                {"id": 4, "prefab": "rock2", "actions": [10],
+                 "dist": 5.0, "x": 5, "z": 5},
+            )
+            # 干跑世界里随身带 8 根原木：够造科学机器的 4 根，好看清两段通路。
+            inv = world.snap.setdefault("inventory", {})
+            inv["log"] = max(int(inv.get("log") or 0), 8)
             return {"ok": True, "code": "OK", "reason": "进沙盒", "delta": {}}
 
         def home(snap=None, **kwargs):
@@ -1545,12 +1609,27 @@ class _DryReg(object):
                 return {"ok": True, "code": "OK", "reason": "造%s" % item, "delta": {item: 1}}
             return fn
 
+        def mine(snap=None, **kwargs):
+            # 干跑只演示通路：每趟稳定吐 2 金块 + 3 石头，不模拟碎矿动画。
+            src = snap if isinstance(snap, dict) else world.snap
+            inv = src.setdefault("inventory", {})
+            inv["goldnugget"] = int(inv.get("goldnugget") or 0) + 2
+            inv["rocks"] = int(inv.get("rocks") or 0) + 3
+            return {"ok": True, "code": "OK", "reason": "挖矿", "delta": {}}
+
+        def build(snap=None, **kwargs):
+            return {"ok": True, "code": "OK", "reason": "科学机器已放置",
+                    "delta": {"researchlab": 1}}
+
         self._skills = {
             "enter_sandbox": _DrySkill(enter),
             "escape_home": _DrySkill(home),
             "craft_axe": _DrySkill(craft("axe", {"twigs": 1, "flint": 1})),
             "craft_torch": _DrySkill(craft("torch", {"cutgrass": 2, "twigs": 2})),
             "craft_shovel": _DrySkill(craft("shovel", {"twigs": 2, "flint": 2})),
+            "craft_pickaxe": _DrySkill(craft("pickaxe", {"twigs": 2, "flint": 2})),
+            "mine_rock": _DrySkill(mine),
+            "place_building": _DrySkill(build),
             "night_hold": _DrySkill(None),
             "clear_panel": _DrySkill(None),
             "eat_recovery": _DrySkill(None),

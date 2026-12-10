@@ -21,13 +21,21 @@ MACRO_NAMES = (
     "craft_gear",
     "home_pitstop",
     "travel",
+    "mine_boulders",
+    "build_science",
 )
 _STOPS = {
     "DONE", "REFLEX", "PLAYER_DEAD", "BAG_FULL", "BATCH_REACHED", "WATERLINE_LOW",
     "NO_TARGET", "NO_TOOL", "BLOCKED", "WRONG_SCENE",
 }
-_CRAFTABLE = ("axe", "torch", "shovel", "spear", "armorwood")
+_CRAFTABLE = ("axe", "torch", "shovel", "spear", "armorwood", "pickaxe")
 _AXES = ("axe", "goldenaxe")
+_PICKAXES = ("pickaxe", "goldenpickaxe")
+# 鹤嘴锄配方：树枝×2 + 燧石×2（skill_pack.CRAFT_RECIPES 同一份事实）。
+_PICKAXE_MATS = {"twigs": 2, "flint": 2}
+# 视野没矿时最多走几段前沿去找矿区，别把一整轮都耗在找矿上。
+_MINE_ROAM_SEGMENTS = 4
+_MINE_FREE_FLOOR = 2
 _BASICS = ("cutgrass", "twigs", "flint")
 # 出门线，与 rule_engine / campaign 的 (hp, sanity, hunger) 一致。
 _REST_FLOOR = (("hp", 130), ("sanity", 120), ("hunger", 130))
@@ -249,6 +257,44 @@ def _has_shovel(obs):
     eq = obs.get("equipped")
     pref = eq.get("prefab") if isinstance(eq, dict) else eq
     return pref in ("shovel", "goldenshovel")
+
+
+def _owns(obs, names):
+    """随身（背包 / 手上 / 装备栏）有没有其中一件。"""
+    names = tuple(names or ())
+    if not isinstance(obs, dict) or not names:
+        return False
+    for name in names:
+        if waterline.carried_count(obs, name) > 0:
+            return True
+    eq = obs.get("equipped")
+    pref = eq.get("prefab") if isinstance(eq, dict) else eq
+    if pref in names:
+        return True
+    for it in obs.get("equipped_items") or []:
+        pf = it.get("prefab") if isinstance(it, dict) else it
+        if pf in names:
+            return True
+    return False
+
+
+def _house_count(obs, prefab):
+    house = obs.get("warehouse") if isinstance(obs, dict) else None
+    if not isinstance(house, dict):
+        return 0
+    try:
+        return max(0, int(house.get(prefab) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _mine_totals(obs):
+    """随身 + 仓库的金块 / 石头。家园仓里的也算：造科学机器会自动扣仓库。"""
+    gold = waterline.carried_count(obs, "goldnugget")
+    gold += waterline.carried_count(obs, "gold_nugget")
+    gold += _house_count(obs, "goldnugget") + _house_count(obs, "gold_nugget")
+    rocks = waterline.carried_count(obs, "rocks") + _house_count(obs, "rocks")
+    return {"goldnugget": gold, "rocks": rocks}
 
 
 def _acute_drop(obs, act=None):
@@ -1181,6 +1227,205 @@ class Cerebellum(object):
                 self._wear_body_armor(obs)
         return self._finish("craft_gear", True, "DONE", "制造完成", delta={"crafted": made})
 
+    def mine_boulders(self, target_gold=4, target_rocks=6, max_rocks=6,
+                      prefer_gold=True):
+        """沙盒采金矿/石矿。缺镐先顺手造，视野没矿就前沿探路找矿区。
+
+        优先级与 MineRockSkill 一致：金矿 rock2 先挖。累计口径是「随身 + 仓库」，
+        因为家园造科学机器会直接扣仓里的金块和石头。
+        """
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != "sandbox":
+            return self._finish(
+                "mine_boulders", False, "WRONG_SCENE", "采矿只在沙盒",
+            )
+        try:
+            want_gold = max(1, int(target_gold))
+        except (TypeError, ValueError):
+            want_gold = 4
+        try:
+            want_rocks = max(1, int(target_rocks))
+        except (TypeError, ValueError):
+            want_rocks = 6
+        try:
+            limit = max(1, int(max_rocks))
+        except (TypeError, ValueError):
+            limit = 6
+        prefer_gold = bool(prefer_gold)
+        skill = _skill(self.registry, "mine_rock")
+        if skill is None:
+            return self._finish(
+                "mine_boulders", False, "NO_TOOL", "没有注册 mine_rock 技能",
+            )
+        mined = 0
+        walked = 0
+        misses = 0
+        totals = _mine_totals(obs)
+        if not _owns(obs, _PICKAXES):
+            # 缺镐：草枝燧够就先造一把，省一趟回城。
+            have_twigs = waterline.carried_count(obs, "twigs")
+            have_flint = waterline.carried_count(obs, "flint")
+            if have_twigs < _PICKAXE_MATS["twigs"] or have_flint < _PICKAXE_MATS["flint"]:
+                return self._finish(
+                    "mine_boulders", False, "NO_TOOL",
+                    "没有鹤嘴锄，树枝(%s)/燧石(%s)也不够造" % (have_twigs, have_flint),
+                    delta={"goldnugget": totals["goldnugget"],
+                           "rocks": totals["rocks"]},
+                )
+            reflex = self._check_reflex(obs, clock_only=True)
+            if reflex is not None:
+                return self._finish(
+                    "mine_boulders", False, _reflex_stop(reflex),
+                    _reflex_text(reflex), reflex=reflex,
+                )
+            if not self._craft_one("pickaxe", obs):
+                return self._finish(
+                    "mine_boulders", False, "NO_TOOL", "造鹤嘴锄失败",
+                )
+            obs = self._observe(force=True) or obs
+            if not _owns(obs, _PICKAXES):
+                return self._finish(
+                    "mine_boulders", False, "NO_TOOL", "造完鹤嘴锄仍读不到镐",
+                )
+        while mined < limit:
+            totals = _mine_totals(obs)
+            if (totals["goldnugget"] >= want_gold
+                    and totals["rocks"] >= want_rocks):
+                break
+            free = _free_slots(obs)
+            if free is not None and free <= _MINE_FREE_FLOOR:
+                return self._finish(
+                    "mine_boulders", True, "BAG_FULL",
+                    "背包空格 %s≤%s" % (int(free), _MINE_FREE_FLOOR),
+                    delta={"goldnugget": totals["goldnugget"],
+                           "rocks": totals["rocks"], "mined": mined,
+                           "walked": walked},
+                )
+            rocks = skill_pack.safe_mineable_rocks(obs, prefer_gold=prefer_gold)
+            if not rocks:
+                # 视野没有安全矿石：前沿探路找矿区，找到就立刻开挖。
+                found = False
+                for _seg in range(_MINE_ROAM_SEGMENTS):
+                    reflex = self._check_reflex(obs, clock_only=True)
+                    if reflex is not None:
+                        return self._finish(
+                            "mine_boulders", False, _reflex_stop(reflex),
+                            _reflex_text(reflex), reflex=reflex,
+                            delta={"mined": mined, "walked": walked},
+                        )
+                    if not self._step_frontier(obs, max_attempts=1, max_steps=6):
+                        abort = self._pop_walk_abort()
+                        if abort is not None:
+                            return self._finish_walk_abort(
+                                "mine_boulders", abort,
+                                delta={"mined": mined, "walked": walked},
+                            )
+                        break
+                    walked += 1
+                    obs = self._observe(force=True) or obs
+                    trees = obs.get("choppable_trees") or []
+                    if self.hippocampus is not None and trees:
+                        # 找矿路上顺手记下林区锚点，回程砍树不用重新找林。
+                        self.hippocampus.record_forest(
+                            obs.get("position"), len(trees), now=self._now(),
+                        )
+                    if skill_pack.safe_mineable_rocks(obs, prefer_gold=prefer_gold):
+                        found = True
+                        break
+                if not found:
+                    rocks = skill_pack.safe_mineable_rocks(
+                        obs, prefer_gold=prefer_gold)
+                    if not rocks:
+                        totals = _mine_totals(obs)
+                        return self._finish(
+                            "mine_boulders", False, "NO_TARGET",
+                            "附近没有可安全开采的矿石，探图也没找到",
+                            delta={"goldnugget": totals["goldnugget"],
+                                   "rocks": totals["rocks"], "mined": mined,
+                                   "walked": walked},
+                        )
+            reflex = self._check_reflex(obs, clock_only=True)
+            if reflex is not None:
+                return self._finish(
+                    "mine_boulders", False, _reflex_stop(reflex),
+                    _reflex_text(reflex), reflex=reflex,
+                    delta={"mined": mined, "walked": walked},
+                )
+            got = _call(
+                skill, "execute", snap=obs, prefer_gold=prefer_gold,
+                abort_fn=self._mine_abort_fn(obs),
+            )
+            if not _ok(got):
+                stop = _map_stop(_code(got))
+                totals = _mine_totals(obs)
+                if stop == "NO_TARGET" and misses < 2:
+                    # 目标矿被抢/消失：重读视野再找。连丢两次就交回上层，不空转。
+                    misses += 1
+                    obs = self._observe(force=True) or obs
+                    continue
+                return self._finish(
+                    "mine_boulders", False, stop,
+                    _reason(got) or "挖矿失败",
+                    reflex=getattr(got, "reflex", None),
+                    delta={"goldnugget": totals["goldnugget"],
+                           "rocks": totals["rocks"], "mined": mined,
+                           "walked": walked},
+                )
+            mined += 1
+            misses = 0
+            obs = self._observe(force=True) or obs
+        totals = _mine_totals(obs)
+        return self._finish(
+            "mine_boulders", True, "DONE",
+            "采矿 %d 趟：金块%d 石头%d" % (mined, totals["goldnugget"], totals["rocks"]),
+            delta={"goldnugget": totals["goldnugget"], "rocks": totals["rocks"],
+                   "mined": mined, "walked": walked},
+        )
+
+    def _mine_abort_fn(self, obs):
+        """挥镐间隙的极速复查。命中 R0/R1 就让挖矿当场停，反射已经执行过。"""
+        base = dict(obs) if isinstance(obs, dict) else {}
+
+        def _check():
+            snap = dict(base)
+            fresh = self._read_fast()
+            if isinstance(fresh, dict):
+                for key, val in fresh.items():
+                    if val is not None:
+                        snap[key] = val
+            return self._check_reflex(snap, clock_only=True)
+
+        return _check
+
+    def build_science(self, building="researchlab"):
+        """家园造科学机器并落地。幂等：已有机器就直接成功。"""
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != "home":
+            return self._finish(
+                "build_science", False, "WRONG_SCENE", "科学机器只在家园造",
+            )
+        # 家园主背包懒加载：先开合一次，别拿半份快照判材料。
+        obs = self._wake_home_bag(obs)
+        prefab = str(building or "researchlab")
+        skill = _skill(self.registry, "place_building")
+        if skill is None:
+            return self._finish(
+                "build_science", False, "NO_TOOL", "没有注册 place_building 技能",
+            )
+        got = _call(skill, "execute", snap=obs, prefab=prefab)
+        if not _ok(got):
+            return self._finish(
+                "build_science", False, _map_stop(_code(got)),
+                _reason(got) or "科学机器没造出来", delta=_delta(got),
+            )
+        if self.hippocampus is not None and hasattr(self.hippocampus, "mark_science_built"):
+            self.hippocampus.mark_science_built(True)
+        delta = _delta(got)
+        return self._finish(
+            "build_science", True, "DONE",
+            _reason(got) or ("%s 已落地" % prefab), delta=delta,
+        )
+
     def home_pitstop(self, deposit_logs=True, clear_junk=True, rest=True, max_rest_polls=25):
         obs = self._observe(force=True)
         if obs.get("scene_kind") != "home":
@@ -1195,13 +1440,24 @@ class Cerebellum(object):
             if self.hippocampus is not None:
                 self.hippocampus.record_deposit(deposited)
             obs = self._observe(force=True) or obs
+        # 满仓收尾：仓库格数同步回海马体，快塞满时不再存杂物，别抢最后几个木头格。
+        warehouse_free = self._sync_warehouse_slots(obs)
         if clear_junk:
             free = _free_slots(obs)
             if free is None or free < 6:
-                bag = _skill(self.registry, "free_bag_slots")
-                # 只把清杂物交给技能。技能自己跳过 RESERVE_PROTECTED，这里不另开存仓清单。
-                _call(bag, "execute", snap=obs)
-                obs = self._observe(force=True) or obs
+                # 背包也塞死了（≤2 格）就必须清：不清就再也装不进原木，
+                # 回城—出门会空转。宁可牺牲 1~2 个仓库格也不让整局卡死。
+                if self._warehouse_nearly_full(obs, warehouse_free) and not (
+                        free is not None and free <= 2):
+                    # 仓库只剩 ≤6 格：只存原木，杂物宁可留在背包里。
+                    pass
+                else:
+                    bag = _skill(self.registry, "free_bag_slots")
+                    # 只把清杂物交给技能。技能自己跳过 RESERVE_PROTECTED，这里不另开存仓清单。
+                    # 科技没造好前把镐留在身上：格子再紧也别把吃饭家伙存进仓库。
+                    _call(bag, "execute", snap=obs, exclude=self._junk_exclude())
+                    obs = self._observe(force=True) or obs
+                    self._sync_warehouse_slots(obs)
         rested = 0
         if rest and self._home_can_rest(obs) and _below_floor(obs):
             try:
@@ -1237,6 +1493,63 @@ class Cerebellum(object):
             "home_pitstop", True, "DONE", "家园整备完成",
             delta={"deposited": deposited, "rested": rested},
         )
+
+    def _goal_needs_warehouse(self):
+        """当前目标是不是「把仓库塞满」。旧 logs 目标完全不走新分支。"""
+        hip = self.hippocampus
+        goal = getattr(hip, "goal", None) if hip is not None else None
+        if not isinstance(goal, dict):
+            return False
+        return str(goal.get("mode") or "logs") in (
+            "fill_warehouse", "tech_and_fill_warehouse",
+        )
+
+    def _sync_warehouse_slots(self, obs):
+        """把这一轮的仓库格数快照写回海马体。读不到就保持旧值，不落 0。"""
+        hip = self.hippocampus
+        if hip is None or not hasattr(hip, "update_warehouse_state"):
+            return None
+        if not isinstance(obs, dict):
+            return None
+        free = obs.get("warehouse_free_slots")
+        if free is None:
+            return None
+        try:
+            hip.update_warehouse_state(
+                obs.get("warehouse_used"), obs.get("warehouse_capacity"),
+                free, log_partial=obs.get("warehouse_log_partial"),
+            )
+        except Exception:
+            return None
+        return free
+
+    def _junk_exclude(self):
+        """清包时要留在身上的 prefab。只有「科技先行」目标且机器没造好才护镐。"""
+        hip = self.hippocampus
+        goal = getattr(hip, "goal", None) if hip is not None else None
+        if not isinstance(goal, dict):
+            return []
+        if not goal.get("require_science"):
+            return []
+        if getattr(hip, "science_machine_built", False):
+            return []
+        return ["pickaxe", "goldenpickaxe"]
+
+    def _warehouse_nearly_full(self, obs, free_slots=None):
+        """仓库只剩 ≤6 格（或已满）且当前是满仓目标：清杂物必须让路给原木。
+
+        只动 fill_warehouse / tech_and_fill_warehouse 两个新目标，旧 logs 目标
+        100% 保持原有清包行为。调用方要自己处理「背包也满了」的死局。
+        """
+        if not self._goal_needs_warehouse():
+            return False
+        goal = getattr(self.hippocampus, "goal", {}) or {}
+        free = _num(free_slots)
+        if free is None:
+            free = _num(goal.get("warehouse_free_slots"))
+        if free is None:
+            free = _num(obs.get("warehouse_free_slots")) if isinstance(obs, dict) else None
+        return free is not None and free <= 6
 
     def travel(self, dest="sandbox"):
         obs = self._observe(force=False)

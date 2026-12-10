@@ -140,6 +140,10 @@ class Perception:
             "body_armor": _body_armor(st),
             "hotbar_items": st.get("hotbar_items"),
             "warehouse": st.get("warehouse"),
+            "warehouse_used": st.get("warehouse_used"),
+            "warehouse_capacity": st.get("warehouse_capacity"),
+            "warehouse_free_slots": st.get("warehouse_free_slots"),
+            "warehouse_log_partial": st.get("warehouse_log_partial"),
             "bag_unlock_size": st.get("bag_unlock_size"),
             "bag_free_slots": self._free_slots(inv, items, st.get("bag_unlock_size")),
             "hp": st.get("health", st.get("hp")),
@@ -191,6 +195,10 @@ class Perception:
             "body_armor": None,
             "hotbar_items": None,
             "warehouse": None,
+            "warehouse_used": None,
+            "warehouse_capacity": None,
+            "warehouse_free_slots": None,
+            "warehouse_log_partial": None,
             "bag_unlock_size": None,
             "bag_free_slots": None,
             "hp": None,
@@ -270,6 +278,10 @@ class Perception:
             "body_armor": None,
             "hotbar_items": None,
             "warehouse": None,
+            "warehouse_used": None,
+            "warehouse_capacity": None,
+            "warehouse_free_slots": None,
+            "warehouse_log_partial": None,
             "bag_unlock_size": None,
             "scene_kind": "unknown",
             "zone_id": None,
@@ -280,7 +292,9 @@ class Perception:
     def _pass_bag(self, snap, st, fallback=None):
         """内存真给了才透传。没给就保持 None，不编一份空仓库或空装备。"""
         fallback = fallback if isinstance(fallback, dict) else {}
-        for key in ("equipped_items", "warehouse", "bag_unlock_size", "hotbar_items"):
+        for key in ("equipped_items", "warehouse", "bag_unlock_size", "hotbar_items",
+                    "warehouse_used", "warehouse_capacity",
+                    "warehouse_free_slots", "warehouse_log_partial"):
             if isinstance(st, dict) and key in st:
                 snap[key] = st.get(key)
             elif key in fallback:

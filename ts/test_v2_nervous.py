@@ -8433,5 +8433,687 @@ class CortexFightGearPlanTests(unittest.TestCase):
         self.assertIn("spear", sens_brief["bag"])
 
 
+# ---------------------------------------------------------------------------
+# Phase 5 Part B：科技先行（挖金矿 → 建科学机器）+ 把仓库塞满
+# ---------------------------------------------------------------------------
+
+
+def _warehouse_rows(count, prefab="twigs", num=20, bag_key=10, start=1000):
+    rows = []
+    for i in range(count):
+        rows.append({
+            "obj": start + i, "bag_key": bag_key, "bag_type": bag_key,
+            "prefab": prefab, "num": num, "slot": i, "left": 0, "name": prefab,
+        })
+    return rows
+
+
+class _ObsPerc(object):
+    """最简单的全量感知桩：observe 只包一份给定快照。"""
+
+    def __init__(self, snap, fast=None):
+        self.snap = snap
+        self.fast = fast or {"scene_kind": snap.get("scene_kind")}
+
+    def read_full(self, force=False, ttl=8.0):
+        return dict(self.snap)
+
+    def read_fast(self):
+        return dict(self.fast)
+
+
+class _FillWorld(object):
+    """主循环级联调桩：每次 observe 按脚本吐一个仓库快照，塞满就返回 0。"""
+
+    def __init__(self, frees=(5, 0)):
+        self.frees = list(frees)
+        self.seen = 0
+
+    def observe(self, force=False, ttl=8.0, check_clock=True):
+        free = self.frees[min(self.seen, len(self.frees) - 1)]
+        self.seen += 1
+        return {
+            "scene_kind": "home", "in_world": True,
+            "hp": 150, "hunger": 160, "sanity": 150,
+            "position": [0.0, 0.0, 0.0], "time_phase": None, "clock": None,
+            "panel": None, "hostiles": [], "nearby": [
+                {"prefab": "researchlab", "dist": 2.0, "x": 2.0, "z": 2.0},
+            ],
+            "choppable_trees": [],
+            "inventory": {"axe": 1, "torch": 1, "shovel": 1, "log": 0},
+            "inventory_items": [],
+            "bag_free_slots": 10, "equipped": None, "home_level": 4,
+            "warehouse": {"log": 40},
+            "warehouse_used": 60 - free, "warehouse_capacity": 60,
+            "warehouse_free_slots": free, "warehouse_log_partial": False,
+            "has_science_machine": True,
+        }
+
+    def read_fast(self):
+        return {"scene_kind": "home"}
+
+
+class _FillSens(object):
+    def __init__(self, world):
+        self.world = world
+        self.perception = world
+
+    def observe(self, force=False, ttl=8.0, check_clock=True):
+        return self.world.observe(force=force)
+
+    def check_clock_only(self):
+        return None
+
+
+class _FillCerebellum(object):
+    def __init__(self):
+        self.calls = []
+
+    def run_macro(self, tool, args=None):
+        self.calls.append((tool, dict(args or {})))
+        return muscle_memory.MacroResult(True, "DONE", str(tool), delta={})
+
+
+class Phase5TechFillWarehouseTests(unittest.TestCase):
+    """仓库容量感知、满仓目标、两个新宏、两阶段降级、满仓清包保护。"""
+
+    # ---- 1. 感知层：仓库容量 ------------------------------------------------
+    def test_split_bag_items_counts_29_of_60(self):
+        import gamestate_fast as GS
+        got = GS.split_bag_items(_warehouse_rows(29), saw_warehouse=True,
+                                 house_unlock_size=60)
+        self.assertEqual(got["warehouse_used"], 29)
+        self.assertEqual(got["warehouse_capacity"], 60)
+        self.assertEqual(got["warehouse_free_slots"], 31)
+        self.assertFalse(got["warehouse_log_partial"])
+        # 旧字段形态不许动：warehouse 仍是 prefab -> 总数
+        self.assertEqual(got["warehouse"].get("twigs"), 29 * 20)
+
+    def test_split_bag_items_full_60_and_default_capacity(self):
+        import gamestate_fast as GS
+        got = GS.split_bag_items(_warehouse_rows(60), saw_warehouse=True)
+        self.assertEqual(got["warehouse_used"], 60)
+        # 读不到仓库自身 UnlockSize 时按实机家园 2 级道具仓 60 格算
+        self.assertEqual(got["warehouse_capacity"], 60)
+        self.assertEqual(got["warehouse_free_slots"], 0)
+
+    def test_split_bag_items_house_unlock_and_log_partial(self):
+        import gamestate_fast as GS
+        rows = _warehouse_rows(8, prefab="log", num=20)
+        rows.append({"obj": 2000, "bag_key": 10, "bag_type": 10, "prefab": "log",
+                     "num": 13, "slot": 8})
+        got = GS.split_bag_items(rows, saw_warehouse=True, house_unlock_size=80)
+        self.assertEqual(got["warehouse_capacity"], 80)
+        self.assertEqual(got["warehouse_used"], 9)
+        self.assertEqual(got["warehouse_free_slots"], 71)
+        self.assertTrue(got["warehouse_log_partial"])
+        full_log = GS.split_bag_items(
+            _warehouse_rows(2, prefab="log", num=20), saw_warehouse=True)
+        self.assertFalse(full_log["warehouse_log_partial"])
+        # 小于 20 的 UnlockSize 不可信，回退 60
+        weak = GS.split_bag_items(rows, saw_warehouse=True, house_unlock_size=10)
+        self.assertEqual(weak["warehouse_capacity"], 60)
+
+    def test_split_bag_items_unread_warehouse_is_none(self):
+        import gamestate_fast as GS
+        got = GS.split_bag_items(_warehouse_rows(5), saw_warehouse=False)
+        self.assertIsNone(got["warehouse"])
+        for key in ("warehouse_used", "warehouse_capacity",
+                    "warehouse_free_slots", "warehouse_log_partial"):
+            self.assertIsNone(got[key], key)
+
+    def test_split_bag_items_prefers_home_resource_and_skips_empty_slots(self):
+        import gamestate_fast as GS
+        rows = _warehouse_rows(3, prefab="rocks", bag_key=10)
+        rows += _warehouse_rows(2, prefab="berries", bag_key=11, start=5000)
+        rows.append({"obj": 7000, "bag_key": 10, "bag_type": 10,
+                     "prefab": None, "num": 0, "slot": 99})
+        got = GS.split_bag_items(rows, saw_warehouse=True)
+        # HomeResource 有数据就按它算，不把 HomeFood 的格子重复加一遍
+        self.assertEqual(got["warehouse_used"], 3)
+        self.assertEqual(got["warehouse_free_slots"], 57)
+
+    def test_perception_passes_warehouse_slots_through(self):
+        import perception as PERC
+        st = {
+            "scene_kind": "home", "in_world": True,
+            "health": 140, "hunger": 160, "sanity": 140,
+            "position": [0.0, 0.0, 0.0],
+            "inventory": {"log": 12}, "inventory_items": [],
+            "warehouse": {"log": 20},
+            "warehouse_used": 29, "warehouse_capacity": 60,
+            "warehouse_free_slots": 31, "warehouse_log_partial": False,
+            "nearby": [], "time_phase": None,
+        }
+        perc = PERC.Perception(gs_mod=_GsStub(st))
+        inv = perc.read_inventory()
+        self.assertEqual(inv.get("warehouse_used"), 29)
+        self.assertEqual(inv.get("warehouse_capacity"), 60)
+        self.assertEqual(inv.get("warehouse_free_slots"), 31)
+        full = perc.read_full(force=True)
+        self.assertEqual(full.get("warehouse_free_slots"), 31)
+        self.assertIs(full.get("warehouse_log_partial"), False)
+
+    def test_sensory_observe_and_brief_carry_slots_science_and_rocks(self):
+        home = _home(
+            nearby=[{"id": 1, "prefab": "researchlab", "dist": 2.0,
+                     "x": 2.0, "z": 0.0}],
+            warehouse_used=60, warehouse_capacity=60,
+            warehouse_free_slots=0, warehouse_log_partial=False,
+        )
+        obs = sensory.Sensory(_ObsPerc(home)).observe()
+        self.assertTrue(obs.get("has_science_machine"))
+        self.assertEqual(obs.get("warehouse_free_slots"), 0)
+        brief = sensory.Sensory(None).brief_for_cortex(obs)
+        self.assertTrue(brief.get("has_science_machine"))
+        self.assertEqual(brief.get("warehouse_used"), 60)
+        self.assertEqual(brief.get("warehouse_capacity"), 60)
+        self.assertEqual(brief.get("warehouse_free_slots"), 0)
+        self.assertTrue(sensory.has_science_machine(home))
+        self.assertFalse(sensory.has_science_machine(_sandbox()))
+
+        rocks = _sandbox(nearby=[
+            _rock(1, "rock2", 5, 0, dist=5.0),
+            _rock(2, "rock1", 6, 0, dist=6.0),
+        ])
+        brief = sensory.Sensory(None).brief_for_cortex(rocks)
+        self.assertEqual(brief.get("rocks"), 2)
+        self.assertEqual(brief.get("gold_rocks"), 1)
+        summary = sensory.nearby_summary(rocks)
+        self.assertEqual(summary["rocks"]["count"], 2)
+        self.assertEqual(summary["gold_rocks"]["count"], 1)
+        # 禁区里的矿不算「能挖」，和 trees 同口径
+        blocked = _sandbox(
+            nearby=[_rock(3, "rock2", 0, 4, dist=4.0)],
+            hostile_nests=[{"id": 9, "prefab": "spiderden", "cls": "UnitCampItem",
+                            "dist": 2.0, "x": 0.0, "z": 0.0}],
+        )
+        self.assertEqual(sensory.Sensory(None).brief_for_cortex(blocked).get("rocks"), 0)
+
+    # ---- 2. 海马体：满仓目标 ------------------------------------------------
+    def test_goal_done_tech_needs_science_before_full_warehouse(self):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("tech_and_fill_warehouse", 640, batch_logs=140)
+        self.assertEqual(hip.goal["mode"], "tech_and_fill_warehouse")
+        self.assertTrue(hip.goal["require_science"])
+        hip.update_warehouse_state(60, 60, 0, log_partial=False)
+        # 仓满了但科学机器没建：不算完成
+        self.assertFalse(hip.goal_done())
+        hip.mark_science_built(True)
+        self.assertTrue(hip.goal_done())
+        hip.update_warehouse_state(59, 60, 1, log_partial=False)
+        self.assertFalse(hip.goal_done())
+
+    def test_goal_done_fill_warehouse_and_log_partial(self):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("fill_warehouse", 640, batch_logs=140)
+        self.assertEqual(hip.goal["mode"], "fill_warehouse")
+        self.assertFalse(hip.goal["require_science"])
+        hip.update_warehouse_state(60, 60, 0, log_partial=True)
+        # 还有 13/20 的残组原木：最后几根能补满，别提前收工
+        self.assertFalse(hip.goal_done())
+        hip.update_warehouse_state(60, 60, 0, log_partial=False)
+        self.assertTrue(hip.goal_done())
+
+    def test_goal_done_logs_mode_is_unchanged(self):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood", 40, batch_logs=40)
+        self.assertEqual(hip.goal["mode"], "logs")
+        hip.update_warehouse_state(60, 60, 0)
+        self.assertFalse(hip.goal_done())      # 旧目标只认本轮入库原木
+        hip.record_deposit(40)
+        self.assertTrue(hip.goal_done())
+
+    def test_goal_and_science_persist_across_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "memory_v2.json")
+            hip = hippocampus.Hippocampus(path=path, load=False)
+            hip.set_goal("tech_and_fill_warehouse", 640, batch_logs=140)
+            hip.mark_science_built(True)
+            hip.update_warehouse_state(29, 60, 31, log_partial=True)
+            again = hippocampus.Hippocampus(path=path)
+            self.assertTrue(again.science_machine_built)
+            self.assertEqual(again.goal["mode"], "tech_and_fill_warehouse")
+            self.assertTrue(again.goal["require_science"])
+            self.assertEqual(again.goal["warehouse_used"], 29)
+            self.assertEqual(again.goal["warehouse_capacity"], 60)
+            self.assertEqual(again.goal["warehouse_free_slots"], 31)
+            self.assertTrue(again.goal["warehouse_log_partial"])
+            # 同名 set_goal 不从仓库快照清零
+            again.set_goal("tech_and_fill_warehouse", 640, batch_logs=140)
+            self.assertEqual(again.goal["warehouse_free_slots"], 31)
+
+    def test_brief_carries_science_and_warehouse_snapshot(self):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("tech_and_fill_warehouse", 640, batch_logs=140)
+        hip.update_warehouse_state(29, 60, 31)
+        brief = hip.brief_for_cortex()
+        self.assertFalse(brief["science_machine_built"])
+        goal = brief["goal"]
+        self.assertEqual(goal["mode"], "tech_and_fill_warehouse")
+        self.assertTrue(goal["require_science"])
+        self.assertEqual(goal["warehouse_used"], 29)
+        self.assertEqual(goal["warehouse_capacity"], 60)
+        self.assertEqual(goal["warehouse_free_slots"], 31)
+
+    # ---- 3. 小脑：mine_boulders / build_science ----------------------------
+    def _mine_fn(self, world, calls, per=(2, 3)):
+        def execute(snap=None, **kwargs):
+            calls.append(dict(kwargs))
+            snap = snap if isinstance(snap, dict) else world.snap
+            inv = snap.setdefault("inventory", {})
+            inv["goldnugget"] = int(inv.get("goldnugget") or 0) + per[0]
+            inv["rocks"] = int(inv.get("rocks") or 0) + per[1]
+            return _res(delta={"goldnugget": per[0], "rocks": per[1]})
+        return _FnSkill(execute, "mine_rock")
+
+    def _craft_fn(self, world, item="pickaxe", cost=None):
+        cost = {"twigs": 2, "flint": 2} if cost is None else cost
+
+        def execute(snap=None, **kwargs):
+            snap = snap if isinstance(snap, dict) else world.snap
+            inv = snap.setdefault("inventory", {})
+            for pref, need in cost.items():
+                inv[pref] = int(inv.get(pref) or 0) - need
+            inv[item] = int(inv.get(item) or 0) + 1
+            return _res(delta={item: 1})
+        return _FnSkill(execute, "craft_" + item)
+
+    def test_mine_boulders_crafts_pickaxe_then_mines_gold(self):
+        world = _World(_sandbox(
+            inventory={"twigs": 6, "flint": 6, "log": 0},
+            equipped=None, nearby=[_rock(2, "rock2", 5, 0, dist=5.0)],
+        ))
+        calls = []
+        cb, hip = _cb(world, {
+            "mine_rock": self._mine_fn(world, calls),
+            "craft_pickaxe": self._craft_fn(world),
+        })
+        got = cb.mine_boulders()
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.stop_reason, "DONE")
+        inv = world.snap["inventory"]
+        self.assertGreaterEqual(inv.get("goldnugget", 0), 4)
+        self.assertGreaterEqual(inv.get("rocks", 0), 6)
+        self.assertEqual(inv.get("pickaxe"), 1)
+        self.assertEqual(inv.get("twigs"), 4)
+        self.assertEqual(inv.get("flint"), 4)
+        # 每一镐都挂 abort_fn：R0/R1 不能漏
+        self.assertTrue(calls)
+        self.assertTrue(all(call.get("abort_fn") for call in calls))
+        self.assertTrue(all(call.get("prefer_gold") for call in calls))
+
+    def test_mine_boulders_without_pickaxe_or_materials_is_no_tool(self):
+        world = _World(_sandbox(
+            inventory={"twigs": 1, "flint": 0, "log": 0}, equipped=None,
+            nearby=[_rock(2, "rock2", 5, 0, dist=5.0)],
+        ))
+        calls = []
+        cb, _hip = _cb(world, {"mine_rock": self._mine_fn(world, calls)})
+        got = cb.mine_boulders()
+        self.assertFalse(got.ok)
+        self.assertEqual(got.stop_reason, "NO_TOOL")
+        self.assertIn("鹤嘴锄", got.summary)
+        self.assertEqual(calls, [])
+
+    def test_mine_boulders_wrong_scene_is_refused(self):
+        world = _World(_home(inventory={"pickaxe": 1}))
+        calls = []
+        cb, _hip = _cb(world, {"mine_rock": self._mine_fn(world, calls)})
+        got = cb.mine_boulders()
+        self.assertFalse(got.ok)
+        self.assertEqual(got.stop_reason, "WRONG_SCENE")
+        self.assertEqual(calls, [])
+
+    def test_build_science_places_researchlab_and_marks_memory(self):
+        world = _World(_home(warehouse={"goldnugget": 2, "log": 8, "rocks": 5}))
+        built = []
+
+        def build(snap=None, **kwargs):
+            built.append(dict(kwargs))
+            world.snap["nearby"] = [
+                {"prefab": "researchlab", "dist": 3.0, "x": 3.0, "z": 3.0},
+            ]
+            return _res(delta={"researchlab": 1})
+
+        cb, hip = _cb(world, {"place_building": _FnSkill(build, "place_building")})
+        hip.set_goal("tech_and_fill_warehouse", 640, batch_logs=140)
+        self.assertFalse(hip.science_machine_built)
+        got = cb.build_science()
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.stop_reason, "DONE")
+        self.assertTrue(hip.science_machine_built)
+        self.assertEqual(built[0].get("prefab"), "researchlab")
+        # 已在家园建好：满仓条件满足就该 GOAL_DONE
+        hip.update_warehouse_state(60, 60, 0, log_partial=False)
+        self.assertTrue(hip.goal_done())
+
+    def test_build_science_wrong_scene_and_failure_keep_memory_clean(self):
+        world = _World(_sandbox(inventory={"pickaxe": 1}))
+        cb, hip = _cb(world, {
+            "place_building": _FnSkill(lambda snap=None, **k: _res(), "place_building"),
+        })
+        hip.set_goal("tech_and_fill_warehouse", 640, batch_logs=140)
+        got = cb.build_science()
+        self.assertFalse(got.ok)
+        self.assertEqual(got.stop_reason, "WRONG_SCENE")
+        self.assertFalse(hip.science_machine_built)
+
+        world.snap["scene_kind"] = "home"
+        bad = _FnSkill(lambda snap=None, **k: SB.SkillResult(
+            ok=False, code="NO_TOOL", reason="缺少原料 goldnugget(0/1)"), "place_building")
+        cb2, hip2 = _cb(world, {"place_building": bad})
+        hip2.set_goal("tech_and_fill_warehouse", 640, batch_logs=140)
+        got2 = cb2.build_science()
+        self.assertFalse(got2.ok)
+        self.assertEqual(got2.stop_reason, "NO_TOOL")
+        self.assertFalse(hip2.science_machine_built)
+
+    # ---- 4. 皮层：两阶段降级 ------------------------------------------------
+    def test_fallback_tech_stage1_mine_then_home_build(self):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("tech_and_fill_warehouse", 640, batch_logs=140)
+        sandbox = _sandbox(
+            inventory={"pickaxe": 1, "twigs": 10, "flint": 10, "axe": 1, "torch": 1},
+            equipped={"prefab": "pickaxe"},
+            nearby=[_rock(2, "rock2", 5, 0, dist=5.0)],
+        )
+        plan = cortex.fallback_plan(sandbox, hip)
+        self.assertEqual([s["tool"] for s in plan["plan"]], ["mine_boulders"])
+        self.assertEqual(plan["plan"][0]["args"].get("target_gold"), 4)
+        self.assertEqual(plan["plan"][0]["args"].get("target_rocks"), 6)
+
+        ready = _sandbox(
+            inventory={"pickaxe": 1, "goldnugget": 4, "rocks": 6, "log": 8,
+                       "twigs": 10, "flint": 10, "axe": 1, "torch": 1},
+            equipped={"prefab": "pickaxe"},
+        )
+        plan = cortex.fallback_plan(ready, hip)
+        self.assertEqual([s["tool"] for s in plan["plan"]],
+                         ["travel", "build_science"])
+        self.assertEqual(plan["plan"][1]["args"], {"building": "researchlab"})
+        self.assertEqual(plan["plan"][0]["args"], {"dest": "home"})
+
+        home = _home(inventory={}, equipped=None, bag_free_slots=10,
+                     warehouse={"goldnugget": 2, "log": 8, "rocks": 5})
+        plan = cortex.fallback_plan(home, hip)
+        self.assertEqual([s["tool"] for s in plan["plan"]], ["build_science"])
+
+        # 金石够了但差造机器那 4 根原木：先在沙盒砍树，不空手回城
+        no_logs = _sandbox(
+            inventory={"pickaxe": 1, "goldnugget": 4, "rocks": 6, "shovel": 1,
+                       "cutgrass": 20, "twigs": 20, "flint": 20,
+                       "axe": 1, "torch": 1, "log": 0},
+            equipped={"prefab": "pickaxe"},
+            nearby=[_tree(1, 4, 0)], choppable_trees=[_tree(1, 4, 0)],
+        )
+        plan = cortex.fallback_plan(no_logs, hip)
+        self.assertEqual([s["tool"] for s in plan["plan"]], ["harvest_forest"])
+
+    def test_fallback_tech_home_crafts_pickaxe_before_sandbox(self):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("tech_and_fill_warehouse", 640, batch_logs=140)
+        home = _home(inventory={"twigs": 6, "flint": 6, "axe": 1, "torch": 1},
+                     equipped=None, bag_free_slots=10, warehouse={})
+        plan = cortex.fallback_plan(home, hip)
+        self.assertEqual([s["tool"] for s in plan["plan"]],
+                         ["craft_gear", "travel"])
+        self.assertEqual(plan["plan"][0]["args"]["items"], ["pickaxe"])
+
+    def test_fallback_switches_back_to_wood_after_science_built(self):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("tech_and_fill_warehouse", 640, batch_logs=140)
+        stage2 = _sandbox(
+            inventory={"pickaxe": 1, "shovel": 1, "cutgrass": 20,
+                       "twigs": 20, "flint": 20, "axe": 1, "torch": 1, "log": 8,
+                       "goldnugget": 4, "rocks": 6},
+            nearby=[_tree(1, 4, 0)], choppable_trees=[_tree(1, 4, 0)],
+        )
+        # 科学机器没造好：即使仓库已经 0 空位也不算完成，先把金块石头送回城
+        hip.update_warehouse_state(60, 60, 0, log_partial=False)
+        plan = cortex.fallback_plan(stage2, hip)
+        self.assertEqual(plan["status"], "continue")
+        self.assertEqual([s["tool"] for s in plan["plan"]],
+                         ["travel", "build_science"])
+
+        # 机器落成后自然切回砍树入库
+        hip.update_warehouse_state(29, 60, 31, log_partial=False)
+        hip.mark_science_built(True)
+        plan = cortex.fallback_plan(stage2, hip)
+        self.assertEqual([s["tool"] for s in plan["plan"]], ["harvest_forest"])
+        # 仓库 0 空位 + 没有残组原木：GOAL_DONE
+        hip.update_warehouse_state(60, 60, 0, log_partial=False)
+        done = cortex.fallback_plan(stage2, hip)
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["plan"], [])
+
+    def test_fill_warehouse_goal_goes_straight_to_wood(self):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("fill_warehouse", 640, batch_logs=140)
+        sandbox = _sandbox(
+            inventory={"pickaxe": 1, "shovel": 1, "cutgrass": 20,
+                       "twigs": 20, "flint": 20, "axe": 1, "torch": 1, "log": 0},
+            nearby=[_tree(1, 4, 0)], choppable_trees=[_tree(1, 4, 0)],
+        )
+        plan = cortex.fallback_plan(sandbox, hip)
+        self.assertEqual([s["tool"] for s in plan["plan"]], ["harvest_forest"])
+
+    def test_cortex_new_macros_and_prompt(self):
+        self.assertIn("mine_boulders", cortex.MACRO_NAMES)
+        self.assertIn("build_science", cortex.MACRO_NAMES)
+        text = cortex.SYSTEM_PROMPT
+        for needle in ("mine_boulders", "build_science", "require_science",
+                       "science_machine_built", "warehouse_free_slots"):
+            self.assertIn(needle, text)
+        packed = cortex._pack("t", "continue", [
+            {"tool": "mine_boulders", "args": {}},
+            {"tool": "build_science", "args": {"building": "researchlab"}},
+        ])
+        self.assertEqual([s["tool"] for s in packed["plan"]],
+                         ["mine_boulders", "build_science"])
+
+    # ---- 5. 家园整备：满仓收尾保护 ----------------------------------------
+    def test_home_pitstop_skips_junk_when_warehouse_almost_full(self):
+        world = _World(_home(
+            inventory={"log": 20, "pickaxe": 1, "rocks": 6},
+            bag_free_slots=4, warehouse={"log": 40},
+            warehouse_used=58, warehouse_capacity=60,
+            warehouse_free_slots=2, warehouse_log_partial=False,
+        ))
+        calls = {"deposit": 0, "junk": 0, "sync": []}
+
+        def deposit(snap=None, **kwargs):
+            calls["deposit"] += 1
+            return _res(delta={"deposited": 20})
+
+        def junk(snap=None, **kwargs):
+            calls["junk"] += 1
+            return _res()
+
+        cb, hip = _cb(world, {
+            "warehouse_deposit": _FnSkill(deposit, "warehouse_deposit"),
+            "free_bag_slots": _FnSkill(junk, "free_bag_slots"),
+        })
+        hip.set_goal("fill_warehouse", 640, batch_logs=140)
+        got = cb.home_pitstop()
+        self.assertTrue(got.ok, got)
+        self.assertEqual(calls["deposit"], 1)
+        self.assertEqual(calls["junk"], 0)      # 只剩 2 格：杂物不许抢木头槽
+        self.assertEqual(hip.goal["warehouse_free_slots"], 2)
+        self.assertEqual(hip.goal["warehouse_used"], 58)
+
+    def test_home_pitstop_clears_junk_when_bag_also_stuck(self):
+        """仓库快满 + 背包也塞死：不清包就再也装不进原木，必须放行清包。"""
+        world = _World(_home(
+            inventory={"log": 0, "pickaxe": 1}, bag_free_slots=2,
+            warehouse={"log": 40}, warehouse_used=58,
+            warehouse_capacity=60, warehouse_free_slots=2,
+            warehouse_log_partial=False,
+        ))
+        calls = {"junk": 0}
+
+        def junk(snap=None, **kwargs):
+            calls["junk"] += 1
+            return _res()
+
+        cb, hip = _cb(world, {"free_bag_slots": _FnSkill(junk, "free_bag_slots")})
+        hip.set_goal("fill_warehouse", 640, batch_logs=140)
+        got = cb.home_pitstop()
+        self.assertTrue(got.ok, got)
+        self.assertEqual(calls["junk"], 1)
+
+        # 背包还有 5 格可用时仍然只存原木，不让杂物抢最后木头槽
+        world.snap["bag_free_slots"] = 5
+        calls["junk"] = 0
+        cb.home_pitstop()
+        self.assertEqual(calls["junk"], 0)
+
+    def test_home_pitstop_keeps_pickaxe_until_science_built(self):
+        world = _World(_home(
+            inventory={"log": 20, "pickaxe": 1},
+            bag_free_slots=2, warehouse={"log": 40},
+            warehouse_used=29, warehouse_capacity=60,
+            warehouse_free_slots=31, warehouse_log_partial=False,
+        ))
+        seen = []
+
+        def junk(snap=None, **kwargs):
+            seen.append(dict(kwargs))
+            return _res()
+
+        cb, hip = _cb(world, {
+            "warehouse_deposit": _FnSkill(
+                lambda snap=None, **k: _res(delta={"deposited": 20}),
+                "warehouse_deposit"),
+            "free_bag_slots": _FnSkill(junk, "free_bag_slots"),
+        })
+        hip.set_goal("tech_and_fill_warehouse", 640, batch_logs=140)
+        cb.home_pitstop()
+        self.assertEqual(len(seen), 1)
+        self.assertIn("pickaxe", seen[0].get("exclude") or [])
+        # 科学机器造好后照常清包，不再护镐
+        hip.mark_science_built(True)
+        cb.home_pitstop()
+        self.assertEqual(len(seen), 2)
+        self.assertFalse(seen[1].get("exclude"))
+
+    def test_home_pitstop_old_logs_goal_still_clears_junk(self):
+        world = _World(_home(
+            inventory={"log": 20}, bag_free_slots=2, warehouse={"log": 40},
+            warehouse_used=58, warehouse_capacity=60,
+            warehouse_free_slots=2, warehouse_log_partial=False,
+        ))
+        calls = {"junk": 0}
+
+        def junk(snap=None, **kwargs):
+            calls["junk"] += 1
+            return _res()
+
+        cb, hip = _cb(world, {
+            "warehouse_deposit": _FnSkill(
+                lambda snap=None, **k: _res(delta={"deposited": 20}),
+                "warehouse_deposit"),
+            "free_bag_slots": _FnSkill(junk, "free_bag_slots"),
+        })
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        cb.home_pitstop()
+        self.assertEqual(calls["junk"], 1)      # 旧目标行为 100% 不变
+
+    def test_free_bag_skill_honours_exclude(self):
+        deposited = []
+
+        class _Dep(object):
+            def execute(self, snap=None, **kwargs):
+                deposited.append(kwargs.get("targets"))
+                return _res()
+
+        snap = {
+            "inventory": {"pickaxe": 1, "rocks": 4, "log": 0},
+            "inventory_items": [], "bag_free_slots": 1,
+        }
+        free = SP.FreeBagSkill(_Dep())
+        free.execute(snap=snap)
+        self.assertIn("pickaxe", deposited[-1])
+        deposited.clear()
+        free.execute(snap=snap, exclude=["pickaxe", "goldenpickaxe"])
+        self.assertNotIn("pickaxe", deposited[-1])
+        self.assertIn("rocks", deposited[-1])
+
+    # ---- 6. 主循环装配 ------------------------------------------------------
+    def test_resolve_goal_new_modes_keep_tuple_signature(self):
+        self.assertEqual(
+            run_brain.resolve_goal("tech_and_fill_warehouse"),
+            ("tech_and_fill_warehouse", 640, 140),
+        )
+        self.assertEqual(run_brain.resolve_goal("fill_warehouse"),
+                         ("fill_warehouse", 640, 140))
+        self.assertEqual(run_brain.resolve_goal("fill_warehouse", 200, 50),
+                         ("fill_warehouse", 200, 50))
+        self.assertEqual(run_brain.resolve_goal_meta("tech_and_fill_warehouse"),
+                         ("tech_and_fill_warehouse", True))
+        self.assertEqual(run_brain.resolve_goal_meta("fill_warehouse"),
+                         ("fill_warehouse", False))
+        self.assertEqual(run_brain.resolve_goal_meta("wood_2_stacks"),
+                         ("logs", False))
+        for pref in ("pickaxe", "rocks", "goldnugget"):
+            self.assertIn(pref, run_brain._BAG_KEYS)
+        # HUD 别把新目标显示成英文原名
+        import hud_model
+        view = hud_model.build_view_model(
+            {"goal": {"name": "tech_and_fill_warehouse", "target_logs": 640,
+                      "deposited_logs": 0}}, [], now=1000.0,
+        )
+        self.assertEqual(view["goal"]["title_cn"], "满仓战役（科技先行）")
+
+    def test_runner_syncs_science_and_warehouse_from_observation(self):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("tech_and_fill_warehouse", 640, batch_logs=140)
+        runner = run_brain.NervousRunner(
+            None, None, hip, None, None,
+            hud_state_path=False, hud_events_path=False, escalation_path=False,
+        )
+        home = _home(
+            nearby=[{"prefab": "researchlab", "dist": 2.0, "x": 1.0, "z": 1.0}],
+            has_science_machine=True,
+            warehouse_used=60, warehouse_capacity=60,
+            warehouse_free_slots=0, warehouse_log_partial=False,
+        )
+        runner._sync_goal_truth(home)
+        self.assertTrue(hip.science_machine_built)
+        self.assertEqual(hip.goal["warehouse_free_slots"], 0)
+        self.assertTrue(hip.goal_done())
+        # 没读到仓库格数时不许把 None 写成 0
+        runner._sync_goal_truth({"scene_kind": "sandbox"})
+        self.assertEqual(hip.goal["warehouse_free_slots"], 0)
+
+    def test_runner_reaches_goal_done_when_warehouse_fills(self):
+        """主循环级闭环：感知到科学机器 + 仓库 0 空位 → 自动 GOAL_DONE。"""
+        world = _FillWorld(frees=(5, 0))
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("tech_and_fill_warehouse", 640, batch_logs=140,
+                     mode="tech_and_fill_warehouse", require_science=True)
+        cb = _FillCerebellum()
+        runner = run_brain.NervousRunner(
+            _FillSens(world), reflex_shield.ReflexShield(), hip, cb,
+            cortex.Cortex(offline=True),
+            hud_state_path=False, hud_events_path=False, escalation_path=False,
+            max_cycles=6,
+        )
+        summary = runner.run()
+        self.assertEqual(summary.get("reason"), "GOAL_DONE")
+        self.assertTrue(summary.get("done"))
+        self.assertTrue(hip.science_machine_built)
+        self.assertEqual(hip.goal["warehouse_free_slots"], 0)
+        self.assertTrue(hip.goal_done())
+
+    def test_live_stack_wires_daily_popup_hook(self):
+        src = inspect.getsource(run_brain.build_live_stack)
+        self.assertIn("has_daily_popup_fn", src)
+        self.assertIn("daily_popup_fn", src)
+        self.assertIn("has_daily_popup_close_x", src)
+        # 脊髓构造保持旧签名，旧装配单测只认这一行
+        self.assertIn("ReflexShield(can_eat=False, coords=coords)", src)
+
+
 if __name__ == "__main__":
     unittest.main()

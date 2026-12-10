@@ -4216,9 +4216,11 @@ class FreeBagSkill:
     def __init__(self, deposit_skill):
         self.deposit = deposit_skill
 
-    def execute(self, snap=None, **kwargs):
+    def execute(self, snap=None, exclude=None, **kwargs):
+        """exclude 里的 prefab 这轮不清：科技没造好前，镐不能当杂物存走。"""
         snap = snap or {}
-        if _count(snap, "log") > 0:
+        skip = {str(p) for p in (exclude or ()) if p}
+        if _count(snap, "log") > 0 and "log" not in skip:
             return self.deposit.execute(snap=snap, targets=["log"], **kwargs)
         free = snap.get("bag_free_slots")
         try:
@@ -4229,11 +4231,14 @@ class FreeBagSkill:
             return _res(True, "OK", "背包空格够用", False)
         junk = []
         for pref, num in _inv(snap).items():
-            if num > 0 and _is_junk(pref):
+            if num > 0 and _is_junk(pref) and pref not in skip:
                 junk.append(pref)
         for it in snap.get("inventory_items") or []:
-            if isinstance(it, dict) and _is_junk(it.get("prefab")) and it.get("prefab") not in junk:
-                junk.append(it.get("prefab"))
+            if not isinstance(it, dict):
+                continue
+            pref = it.get("prefab")
+            if _is_junk(pref) and pref not in skip and pref not in junk:
+                junk.append(pref)
         # 半残火把和冗余草甲也占格：上限内的保留，多出来的跟杂物一起存掉。
         surplus_keep = _bag_surplus_keep(snap)
         if not junk and not surplus_keep:

@@ -58,6 +58,8 @@ _EVENT_BADGE = {
 _GOAL_TITLES = {
     "wood_2_stacks": "两堆原木战役",
     "wood_20_stacks": "20 组原木战役",
+    "fill_warehouse": "满仓战役",
+    "tech_and_fill_warehouse": "满仓战役（科技先行）",
 }
 
 _SCENE_LABEL = {"sandbox": "沙盒", "home": "家园", "unknown": "未知"}

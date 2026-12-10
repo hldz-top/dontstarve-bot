@@ -28,6 +28,8 @@ MACRO_NAMES = (
     "craft_gear",
     "home_pitstop",
     "travel",
+    "mine_boulders",
+    "build_science",
 )
 _STATUSES = ("continue", "done", "escalate")
 _AXES = ("axe", "goldenaxe")
@@ -51,7 +53,7 @@ SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思�
 4. 砍树时如果带着铲子，小脑会自动挖树根，多拿 1 原木。燧石和树枝有闲余就顺手造铲子。已有至少 1 把高耐久斧（tool_dur.axe≥50）且需砍树时，即使燧石暂时仅 1~2 颗也优先直接 harvest_forest 砍树（小脑砍树途中会自动顺手捡燧石），绝不为凑第 3 颗燧石放弃眼前树林；只有 0 斧或最佳斧耐久<30 且原料不够续造斧时，才专程 explore_and_replenish 找燧石。
 目标完成度只看 goal.deposited_logs / goal.target_logs（本轮新入仓原木数）。warehouse_log 包含历史存量，不能把 warehouse_log 当成本轮已完成进度。
 5. 沙盒每 7 天刷一波猎犬（7 天周期）。平时尽量躲怪不打：树精/蜘蛛/角蛙/Boss 一律躲开不打。收到 recent_events 里的掉血或猎犬撤离事件，先回满休整或调整路线，不要无视危险复读同一个失败宏。家园材料够时，出门前顺手备齐 1 根长矛 + 1 件木甲：仅白天/黄昏、满血、穿木甲持长矛遭遇 1~2 只猎犬时，脊髓才交给战斗模块原地自卫反杀；黑夜、3 只以上或混入树精/蜘蛛/角蛙/Boss 仍然撤离，绝不为换矛熄火。木甲破损或耐久偏低时，回城顺手补造一件新木甲。在家园只要 body_armor 为空或耐久 <50 且干草 ≥6、仓库已有历史存木（goal.deposited_logs 已 ≥8，即使这次 warehouse_log 暂为 null / 仓库面板还没展开），出门前就必须先 craft_gear(["armorwood"]) 补穿木甲再 travel("sandbox")，严禁无甲出门。仓库刚回城尚未展开时 warehouse 可能是 null，不等于仓里没木头，不要因此跳补甲。
-6. 每次只输出一个 JSON 对象，不要 markdown，不要额外解释：{"thought":"简短中文思考","status":"continue"|"done"|"escalate","plan":[{"tool":"...","args":{...}}]}。plan 最多 3 步。tool 只能是下面 6 个。目标已经达成就 status="done" 且 plan=[]。局面无法安全继续就 status="escalate"。
+6. 每次只输出一个 JSON 对象，不要 markdown，不要额外解释：{"thought":"简短中文思考","status":"continue"|"done"|"escalate","plan":[{"tool":"...","args":{...}}]}。plan 最多 3 步。tool 只能是下面 8 个。目标已经达成就 status="done" 且 plan=[]。局面无法安全继续就 status="escalate"。
 
 宏签名（场景不对就先 travel，禁止直接派错场景的宏）：
 - travel: {"dest":"sandbox"|"home"}。在家园要执行沙盒宏，第 1 步必须是 travel({"dest":"sandbox"})。在沙盒要回仓，第 1 步必须是 travel({"dest":"home"})。
@@ -59,7 +61,13 @@ SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思�
 - explore_and_replenish: {"mode":"replenish"|"forest","focus":["cutgrass","twigs","flint"],"max_steps":8}。仅 scene="sandbox"。
 - harvest_forest: {"target_logs":40,"dig_stumps":true,"sweep":true,"max_trees":8}。仅 scene="sandbox"。
 - goto_landmark: {"xy":{"x":0,"z":0},"sweep":true}。仅 scene="sandbox"。
-- craft_gear: {"items":["axe"|"torch"|"shovel"|"spear"|"armorwood"]}。家园和沙盒都可以，背包原料够才造。"""
+- craft_gear: {"items":["axe"|"torch"|"shovel"|"spear"|"armorwood"|"pickaxe"]}。家园和沙盒都可以，背包原料够才造。
+- mine_boulders: {"target_gold":4,"target_rocks":6,"max_rocks":6,"prefer_gold":true}。仅 scene="sandbox"。缺鹤嘴锄会自动造；视野没矿会自己探路找矿区。
+- build_science: {"building":"researchlab"}。仅 scene="home"。
+
+科技先行（goal.require_science 为真且 memory.science_machine_built 为假）：
+第一优先级是攒齐造科学机器的材料（金块至少 1，建议 4；石头至少 4，建议 6）。在沙盒派 mine_boulders 挖金矿/石矿；凑齐后回城 build_science({"building":"researchlab"}) 落地科学机器，不要重复造第二台。
+科学机器落成后（或 goal.mode="fill_warehouse" 不需要科技时），专注砍树入库，直到 warehouse_free_slots 变成 0 把仓库塞满；仓库只剩几格时别再往仓里塞杂物。"""
 
 
 def _api_key():
@@ -293,6 +301,54 @@ def _pack(thought, status, plan):
     }
 
 
+def _goal_mode(hippocampus):
+    goal = _goal(hippocampus)
+    return str(goal.get("mode") or "logs")
+
+
+def _require_science(hippocampus):
+    """科技先行：显式 require_science，或 mode=tech_and_fill_warehouse。"""
+    goal = _goal(hippocampus)
+    if goal.get("require_science"):
+        return True
+    return _goal_mode(hippocampus) == "tech_and_fill_warehouse"
+
+
+def _science_built(hippocampus):
+    return bool(getattr(hippocampus, "science_machine_built", False))
+
+
+def _goal_target(hippocampus, key, default):
+    goal = _goal(hippocampus)
+    try:
+        val = goal.get(key)
+        return int(default if val is None else val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _house_count(obs, prefab):
+    """家园仓库存量。没读到仓库就是 0（只用于判料，不当本轮进度）。"""
+    house = obs.get("warehouse") if isinstance(obs, dict) else None
+    if not isinstance(house, dict):
+        return 0
+    val = _num(house.get(prefab), 0)
+    return max(0, int(val or 0))
+
+
+def _total_count(obs, prefab):
+    """随身 + 仓库。家园实机造建筑会自动从仓库扣料。"""
+    return _carried(obs, prefab) + _house_count(obs, prefab)
+
+
+def _has_pickaxe(obs):
+    return _has_any(obs, ("pickaxe", "goldenpickaxe"))
+
+
+def _pickaxe_mats(obs):
+    return _carried(obs, "twigs") >= 2 and _carried(obs, "flint") >= 2
+
+
 def _need_logs(hippocampus):
     goal = _goal(hippocampus)
     target = _as_int(goal.get("target_logs"), 0)
@@ -421,6 +477,69 @@ def _fallback(obs, hippocampus, last_result):
     return _pack("场景不明，先停手等人看", "escalate", [])
 
 
+def _tech_ready(obs):
+    """科学机器的材料够不够：金块>=1、石头>=4、原木>=4（背包 + 仓库）。"""
+    return (_total_count(obs, "goldnugget") >= 1
+            and _total_count(obs, "rocks") >= 4
+            and _total_count(obs, "log") >= 4)
+
+
+def _home_tech_plan(obs, hippocampus):
+    """科技先行的家园阶段：材料齐了就落地科学机器，缺镐先补镐再进沙盒。"""
+    if not _require_science(hippocampus) or _science_built(hippocampus):
+        return None
+    if _tech_ready(obs):
+        return _pack("材料齐了，家园落地科学机器", "continue", [
+            _step("build_science", {"building": "researchlab"}),
+        ])
+    if not _has_pickaxe(obs) and _pickaxe_mats(obs):
+        return _pack("缺鹤嘴锄，家园先造镐再进沙盒挖矿", "continue", [
+            _step("craft_gear", {"items": ["pickaxe"]}),
+            _step("travel", {"dest": "sandbox"}),
+        ])
+    return None
+
+
+def _field_plan(obs, hippocampus):
+    """科技先行的沙盒阶段：先挖金矿/石矿，凑够材料就回城造科学机器。
+
+    返回 None 表示这一轮不归科技管：交给原来的砍树入库主逻辑。
+    bag 满且材料还不齐时也不硬挖，落回 _should_bank 回城清包再出来。
+    """
+    if not _require_science(hippocampus) or _science_built(hippocampus):
+        return None
+    target_gold = _goal_target(hippocampus, "target_gold", 4)
+    target_rocks = _goal_target(hippocampus, "target_rocks", 6)
+    gold = _total_count(obs, "goldnugget")
+    rocks = _total_count(obs, "rocks")
+    free = _free_slots(obs)
+    bag_full = free is not None and free <= 2
+    mats_ok = gold >= 1 and rocks >= 4
+    if mats_ok and _total_count(obs, "log") < 4:
+        # 金石够了但差造机器那 4 根原木：先砍树凑够，别空手回城再被打回来。
+        return None
+    if mats_ok and (bag_full or (gold >= target_gold and rocks >= target_rocks)):
+        return _pack("金块石头够了，回城造科学机器", "continue", [
+            _step("travel", {"dest": "home"}),
+            _step("build_science", {"building": "researchlab"}),
+        ])
+    if bag_full:
+        return None
+    if not _has_pickaxe(obs):
+        if _pickaxe_mats(obs):
+            return _pack("没有鹤嘴锄，先造镐再挖矿", "continue", [
+                _step("craft_gear", {"items": ["pickaxe"]}),
+            ])
+        # 树枝/燧石不够造镐：交给下面原有的补货/砍树路径凑齐原料。
+        return None
+    return _pack("先挖金矿/石矿，攒科学机器材料", "continue", [
+        _step("mine_boulders", {
+            "target_gold": target_gold,
+            "target_rocks": target_rocks,
+        }),
+    ])
+
+
 def _home_plan(obs, hippocampus=None):
     log = _carried(obs, "log")
     free = _free_slots(obs)
@@ -433,6 +552,9 @@ def _home_plan(obs, hippocampus=None):
         else:
             why = "三维偏低，家园先回满"
         return _pack(why, "continue", [_step("home_pitstop")])
+    tech = _home_tech_plan(obs, hippocampus)
+    if tech is not None:
+        return tech
     if (not _has_any(obs, _AXES)
             and _carried(obs, "twigs") >= 1 and _carried(obs, "flint") >= 1):
         return _pack("家园有料，造斧后进沙盒", "continue", [
@@ -459,6 +581,9 @@ def _home_plan(obs, hippocampus=None):
 
 
 def _sandbox_plan(obs, hippocampus, last_result):
+    tech = _field_plan(obs, hippocampus)
+    if tech is not None:
+        return tech
     if _should_bank(obs, hippocampus):
         return _pack("这批原木够了，回仓入库", "continue", [
             _step("travel", {"dest": "home"}),
@@ -567,7 +692,8 @@ def _manual_brief(obs):
     obs = obs if isinstance(obs, dict) else {}
     bag = {}
     for pref in ("cutgrass", "twigs", "flint", "log", "axe", "goldenaxe",
-                 "torch", "shovel", "goldenshovel",
+                 "torch", "shovel", "goldenshovel", "pickaxe",
+                 "rocks", "goldnugget",
                  "spear", "armorwood", "armorgrass"):
         n = _carried(obs, pref)
         if n:
