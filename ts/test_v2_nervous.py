@@ -2003,12 +2003,115 @@ class CortexTests(unittest.TestCase):
         self.assertIn("历史存量", text)
         self.assertIn("不能把 warehouse_log 当成本轮已完成进度", text)
 
+    def test_prompt_documents_partial_warehouse_finish(self):
+        text = cortex.SYSTEM_PROMPT
+        # 满仓判定改成 free_slots/partial 双条件，target_logs 只是参考估数
+        self.assertIn("warehouse_log_partial", text)
+        self.assertIn("warehouse_free_slots == 0", text)
+        self.assertIn("参考估数", text)
+        self.assertIn('goal.mode="logs"', text)
+        # 残组收尾严禁升级退出，直接砍最后一趟回来补满
+        self.assertIn('严禁 status="escalate"', text)
+        self.assertIn("target_logs=20", text)
+        self.assertIn("home_pitstop(deposit_logs=true, clear_junk=false)", text)
 
     def _hip(self):
         hip = hippocampus.Hippocampus(path=False)
         hip.set_goal("wood_2_stacks", 40, batch_logs=40)
         hip.visited_cells = [[99, 88], [99, 88], [7, 7]]
         return hip
+
+    def _partial_hip(self, mode="tech_and_fill_warehouse"):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal(mode, 640, batch_logs=140)
+        if mode == "tech_and_fill_warehouse":
+            hip.mark_science_built(True)
+        hip.update_warehouse_state(60, 60, 0, log_partial=True)
+        hip.record_deposit(412)
+        return hip
+
+    def _partial_home(self, **over):
+        return _home(
+            inventory={"axe": 1, "torch": 1, "shovel": 1, "cutgrass": 20,
+                       "twigs": 20, "flint": 20, "log": 0},
+            equipped={"prefab": "axe", "dur": 40},
+            bag_free_slots=20,
+            warehouse={"log": 592},
+            warehouse_used=60, warehouse_capacity=60,
+            warehouse_free_slots=0, warehouse_log_partial=True,
+            **over
+        )
+
+    def _escalate_brain(self, seen=None):
+        def post(url, body, headers, timeout):
+            if seen is not None:
+                seen.append(body)
+            return 200, _llm_envelope("仓库已满无法到640", "escalate", [])
+        return cortex.Cortex(
+            api_key="test-key-not-real", post_fn=post, offline=False)
+
+    def test_partial_warehouse_escalate_downgraded_at_home(self):
+        # Run #14: 60/60 + 592 根残组，LLM 以为到不了 640 就想升级退出。
+        hip = self._partial_hip()
+        self.assertFalse(hip.goal_done())
+        seen = []
+        brain = self._escalate_brain(seen)
+        got = brain.think(self._partial_home(), hip, sensory=sensory.Sensory(None))
+        self.assertEqual(len(seen), 1)          # 模型确实被问过并答了 escalate
+        self.assertEqual(got["status"], "continue")
+        self.assertEqual(got["source"], "fallback")
+        self.assertIn("残组", got["thought"])
+        self.assertEqual(got["plan"][0],
+                         {"tool": "travel", "args": {"dest": "sandbox"}})
+        self.assertEqual(got["plan"][1]["tool"], "harvest_forest")
+        self.assertEqual(got["plan"][1]["args"]["target_logs"], 20)
+        self.assertNotIn("home_pitstop", [s["tool"] for s in got["plan"]])
+
+        # fill_warehouse 不需要科技，同样不许升级。
+        fill_hip = self._partial_hip(mode="fill_warehouse")
+        fill_got = self._escalate_brain().think(
+            self._partial_home(), fill_hip, sensory=sensory.Sensory(None))
+        self.assertEqual(fill_got["status"], "continue")
+        self.assertEqual(fill_got["plan"][0]["args"]["dest"], "sandbox")
+
+    def test_partial_warehouse_escalate_downgraded_in_sandbox(self):
+        hip = self._partial_hip()
+        obs = _sandbox(
+            inventory={"axe": 1, "torch": 1, "shovel": 1, "cutgrass": 20,
+                       "twigs": 20, "flint": 20, "log": 0},
+            choppable_trees=[_tree(1, 2, 2)],
+            bag_free_slots=8,
+        )
+        got = self._escalate_brain().think(obs, hip, sensory=sensory.Sensory(None))
+        self.assertEqual(got["status"], "continue")
+        self.assertEqual(got["plan"][0]["tool"], "harvest_forest")
+        self.assertEqual(got["plan"][0]["args"]["target_logs"], 20)
+
+        # 已经砍到原木：先回城 home_pitstop 补残组，别在沙盒空转。
+        carry = _sandbox(
+            inventory={"axe": 1, "torch": 1, "shovel": 1, "cutgrass": 20,
+                       "twigs": 20, "flint": 20, "log": 20},
+            choppable_trees=[_tree(1, 2, 2)],
+            bag_free_slots=8,
+        )
+        got2 = self._escalate_brain().think(
+            carry, self._partial_hip(), sensory=sensory.Sensory(None))
+        self.assertEqual(got2["status"], "continue")
+        self.assertEqual(got2["plan"][0],
+                         {"tool": "travel", "args": {"dest": "home"}})
+        self.assertEqual(got2["plan"][1]["tool"], "home_pitstop")
+
+    def test_logs_mode_escalate_is_untouched(self):
+        hip = self._hip()
+        brain = self._escalate_brain()
+        got = brain.think(self._partial_home(), hip, sensory=sensory.Sensory(None))
+        self.assertEqual(got["status"], "escalate")
+        self.assertEqual(got["source"], "opencode_go")
+        self.assertEqual(got["plan"], [])
+        self.assertEqual(got["thought"], "仓库已满无法到640")
+        self.assertEqual(brain.decide(
+            self._partial_home(), hip, sensory=sensory.Sensory(None))["status"],
+            "escalate")
 
     def test_parse_json_fence_filter_and_cap(self):
         calls = []

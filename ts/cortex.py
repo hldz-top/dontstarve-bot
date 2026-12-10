@@ -36,6 +36,9 @@ _AXES = ("axe", "goldenaxe")
 _SHOVELS = ("shovel", "goldenshovel")
 _VITALS = (("hp", 130), ("sanity", 120), ("hunger", 130))
 _HIGH_AXE_DUR = 20.0
+_FILL_MODES = ("fill_warehouse", "tech_and_fill_warehouse")
+# 满仓只差残组时，一趟沙盒最多带这么多原木回来补满（残组最多缺 19 根）。
+_ENDGAME_TRIP_LOGS = 20
 _DROP_KEYS = {
     "nearby", "visited_cells", "blocked_cells", "inventory_items",
     "equipped_items", "hotbar_items", "choppable_trees", "diggable_stumps",
@@ -51,7 +54,10 @@ SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思�
 2. 背包永久常备 1 组基础三件套（干草 cutgrass / 树枝 twigs / 燧石 flint，每组 40），绝不存仓。小脑在移动和砍树时会自动把低于 40 的基础料顺手补齐，满 40 就停采。跌破紧缺线（草<10 / 枝<10 / 燧<3）或 0 斧残局时，进沙盒后再派 explore_and_replenish，mode="replenish"。人还在家园时，不要直接派沙盒宏。
 3. 白天和黄昏都可以正常干活。黑夜降临的瞬间脊髓会自动举火把或现场续造。不要在黄昏提前停工，也不要为了躲夜逃回家（回家会暂停沙盒时间）。
 4. 砍树时如果带着铲子，小脑会自动挖树根，多拿 1 原木。燧石和树枝有闲余就顺手造铲子。已有至少 1 把高耐久斧（tool_dur.axe≥50）且需砍树时，即使燧石暂时仅 1~2 颗也优先直接 harvest_forest 砍树（小脑砍树途中会自动顺手捡燧石），绝不为凑第 3 颗燧石放弃眼前树林；只有 0 斧或最佳斧耐久<30 且原料不够续造斧时，才专程 explore_and_replenish 找燧石。
-目标完成度只看 goal.deposited_logs / goal.target_logs（本轮新入仓原木数）。warehouse_log 包含历史存量，不能把 warehouse_log 当成本轮已完成进度。
+目标完成度分两种口径：
+- goal.mode="logs"（旧日志目标）只看 goal.deposited_logs / goal.target_logs（本轮新入仓原木数）。warehouse_log 包含历史存量，不能把 warehouse_log 当成本轮已完成进度。
+- goal.mode 为 "fill_warehouse" 或 "tech_and_fill_warehouse" 时，满仓只看 goal.warehouse_free_slots == 0 且 goal.warehouse_log_partial == false；科技先行还必须 science_machine_built == true。goal.target_logs（比如 640）只是参考估数，不是通关线，deposited_logs 没到它不影响完成。
+- warehouse_free_slots == 0 但 warehouse_log_partial == true：仓库里还有一组不满 20 的残组原木可继续叠，这不是「仓满进不去」。此时严禁 status="escalate"，应直接去沙盒砍 1 趟原木（target_logs=20），回城 home_pitstop(deposit_logs=true, clear_junk=false) 补满残组即可通关。
 5. 沙盒每 7 天刷一波猎犬（7 天周期）。平时尽量躲怪不打：树精/蜘蛛/角蛙/Boss 一律躲开不打。收到 recent_events 里的掉血或猎犬撤离事件，先回满休整或调整路线，不要无视危险复读同一个失败宏。家园材料够时，出门前顺手备齐 1 根长矛 + 1 件木甲：仅白天/黄昏、满血、穿木甲持长矛遭遇 1~2 只猎犬时，脊髓才交给战斗模块原地自卫反杀；黑夜、3 只以上或混入树精/蜘蛛/角蛙/Boss 仍然撤离，绝不为换矛熄火。木甲破损或耐久偏低时，回城顺手补造一件新木甲。在家园只要 body_armor 为空或耐久 <50 且干草 ≥6、仓库已有历史存木（goal.deposited_logs 已 ≥8，即使这次 warehouse_log 暂为 null / 仓库面板还没展开），出门前就必须先 craft_gear(["armorwood"]) 补穿木甲再 travel("sandbox")，严禁无甲出门。仓库刚回城尚未展开时 warehouse 可能是 null，不等于仓里没木头，不要因此跳补甲。
 6. 每次只输出一个 JSON 对象，不要 markdown，不要额外解释：{"thought":"简短中文思考","status":"continue"|"done"|"escalate","plan":[{"tool":"...","args":{...}}]}。plan 最多 3 步。tool 只能是下面 8 个。目标已经达成就 status="done" 且 plan=[]。局面无法安全继续就 status="escalate"。
 
@@ -67,7 +73,7 @@ SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思�
 
 科技先行（goal.require_science 为真且 memory.science_machine_built 为假）：
 第一优先级是攒齐造科学机器的材料（金块至少 1，建议 4；石头至少 4，建议 6）。在沙盒派 mine_boulders 挖金矿/石矿；凑齐后回城 build_science({"building":"researchlab"}) 落地科学机器，不要重复造第二台。
-科学机器落成后（或 goal.mode="fill_warehouse" 不需要科技时），专注砍树入库，直到 warehouse_free_slots 变成 0 把仓库塞满；仓库只剩几格时别再往仓里塞杂物。"""
+科学机器落成后（或 goal.mode="fill_warehouse" 不需要科技时），专注砍树入库，直到 warehouse_free_slots 变成 0 且 warehouse_log_partial 变成 false 才算塞满；仓库只剩几格时别再往仓里塞杂物。"""
 
 
 def _api_key():
@@ -318,6 +324,57 @@ def _science_built(hippocampus):
     return bool(getattr(hippocampus, "science_machine_built", False))
 
 
+def _partial_endgame_goal(hippocampus):
+    """满仓但残组没补满：只差最后一趟原木的收尾阶段。
+
+    判据只看海马体的仓库快照：满仓模式 + 0 空格 + 还有不满 20 的残组原木。
+    科技先行必须先把科学机器造出来，否则不算收尾。
+    """
+    if _goal_mode(hippocampus) not in _FILL_MODES:
+        return False
+    goal = _goal(hippocampus)
+    if _as_int(goal.get("warehouse_free_slots"), -1) != 0:
+        return False
+    if goal.get("warehouse_log_partial") is not True:
+        return False
+    if _require_science(hippocampus) and not _science_built(hippocampus):
+        return False
+    return True
+
+
+def _partial_endgame(obs, hippocampus):
+    """残组收尾并且人还活着、场景可行动：这时候绝不能升级退出。"""
+    if not _partial_endgame_goal(hippocampus):
+        return False
+    if not isinstance(obs, dict):
+        return False
+    if _scene(obs) not in ("home", "sandbox"):
+        return False
+    hp = _num(obs.get("hp") if obs.get("hp") is not None else obs.get("health"))
+    return hp is None or hp > 0
+
+
+def _partial_endgame_guard(obs, hippocampus, got):
+    """代码级防呆：残组收尾阶段把 LLM 的 escalate 改回兜底继续砍。
+
+    模型的系统提示词可能没被遵守，这里不依赖它听话：只要仓库是 60/60 但
+    还有残组原木可叠，升级退出一定错。改走 fallback，下一轮自然补满残组。
+    """
+    if not isinstance(got, dict) or str(got.get("status") or "") != "escalate":
+        return got
+    if not _partial_endgame(obs, hippocampus):
+        return got
+    plan = fallback_plan(obs, hippocampus)
+    note = "满仓残组收尾禁止升级，改由兜底继续补满残组"
+    if str(plan.get("status") or "") == "escalate":
+        # 兜底也认不出场景时至少别卡在家园：带着标签进沙盒砍最后一趟。
+        plan = _pack(note, "continue", [_step("travel", {"dest": "sandbox"})])
+    else:
+        plan["thought"] = ("%s：%s" % (note, plan.get("thought") or ""))[:240]
+    plan["source"] = "fallback"
+    return plan
+
+
 def _goal_target(hippocampus, key, default):
     goal = _goal(hippocampus)
     try:
@@ -351,6 +408,9 @@ def _pickaxe_mats(obs):
 
 def _need_logs(hippocampus):
     goal = _goal(hippocampus)
+    if _partial_endgame_goal(hippocampus):
+        # 仓满残组收尾：只砍最后一趟，target_logs 的剩余量是参考估数不是缺口。
+        return _ENDGAME_TRIP_LOGS
     target = _as_int(goal.get("target_logs"), 0)
     deposited = _as_int(goal.get("deposited_logs"), 0)
     batch = _as_int(goal.get("batch_logs"), 0)
@@ -445,6 +505,9 @@ def _should_bank(obs, hippocampus):
     batch = _as_int(goal.get("batch_logs"), 0)
     target = _as_int(goal.get("target_logs"), 0)
     deposited = _as_int(goal.get("deposited_logs"), 0)
+    if _partial_endgame_goal(hippocampus) and carried > 0:
+        # 满仓残组收尾：身上有原木就先回去补残组，别在沙盒继续空砍。
+        return True
     if free is not None and free <= 2:
         return True
     if batch > 0 and carried >= batch:
@@ -543,11 +606,14 @@ def _field_plan(obs, hippocampus):
 def _home_plan(obs, hippocampus=None):
     log = _carried(obs, "log")
     free = _free_slots(obs)
-    if log > 0 or (free is not None and free < 6) or (_can_rest_home(obs) and _low_vitals(obs)):
+    partial_finish = _partial_endgame_goal(hippocampus)
+    bag_stuck = free is not None and free < 6
+    if log > 0 or (bag_stuck and not partial_finish) or (
+            _can_rest_home(obs) and _low_vitals(obs)):
         why = "家园整备"
         if log > 0:
             why = "身上还有原木，先入库"
-        elif free is not None and free < 6:
+        elif bag_stuck:
             why = "背包空格不足，先清再出门"
         else:
             why = "三维偏低，家园先回满"
@@ -566,6 +632,13 @@ def _home_plan(obs, hippocampus=None):
         return _pack("家园有料，造火把后进沙盒", "continue", [
             _step("craft_gear", {"items": ["torch"]}),
             _step("travel", {"dest": "sandbox"}),
+        ])
+    if partial_finish:
+        # 60/60 但残组没满：唯一缺口就是那组原木。别在家园整备/补甲空转，
+        # 直接进沙盒砍一趟（target_logs=20）再回来补满残组。
+        return _pack("满仓只差残组收尾，进沙盒砍最后一趟原木补满残组", "continue", [
+            _step("travel", {"dest": "sandbox"}),
+            _harvest_step(hippocampus),
         ])
     # 斧头和火把都齐了才谈防身：缺矛就补矛，缺甲就补甲。料不够不动，保持旧路径。
     if _has_any(obs, _AXES) and _has_any(obs, ("torch",)):
@@ -934,11 +1007,16 @@ class Cortex(object):
             except Exception:
                 parsed = None
             if parsed is not None:
-                parsed["source"] = "opencode_go"
+                parsed = _partial_endgame_guard(obs, hippocampus, parsed)
+                parsed.setdefault("source", "opencode_go")
                 return parsed
         got = fallback_plan(obs, hippocampus, last_result)
         got["source"] = "fallback"
         return got
+
+    def decide(self, obs, hippocampus, sensory=None, last_result=None):
+        """兼容别名：与 think 等价，方便调用方按「做决策」语义调用。"""
+        return self.think(obs, hippocampus, sensory=sensory, last_result=last_result)
 
     def _can_call(self):
         if self.offline:
