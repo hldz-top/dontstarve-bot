@@ -3094,10 +3094,13 @@ class RecoverSkill:
     name = "rest_home"
 
     def __init__(self, tap_fn=None, read_fast_fn=None, read_full_fn=None,
-                 move_skill=None, coords=None, wait_s=0.0, settle_s=0.0):
+                 move_skill=None, coords=None, wait_s=0.0, settle_s=0.0,
+                 read_nearby_fn=None):
         self.tap_fn = tap_fn
         self.read_fast_fn = read_fast_fn
         self.read_full_fn = read_full_fn
+        # 家园加载完快读可能长期停在 unknown：回城确认靠这一次单位读（~1.9s）。
+        self.read_nearby_fn = read_nearby_fn
         self.move_skill = move_skill
         self.coords = coords
         self.wait_s = wait_s
@@ -3163,12 +3166,13 @@ class RecoverSkill:
             home_xy = (1910, 42)
             ok_xy = (1426, 610)
         before = (snap or {}).get("position")
+        before_zone = (snap or {}).get("zone_id")
         _tap(self.tap_fn, home_xy)
         if self.settle_s > 0:
             time.sleep(self.settle_s)
         _tap(self.tap_fn, ok_xy)
         if self.settle_s > 0:
-            return self._wait_home(before, t0)
+            return self._wait_home(before, t0, before_zone=before_zone)
         after = None
         if self.read_fast_fn:
             try:
@@ -3180,32 +3184,38 @@ class RecoverSkill:
             return _res(False, "STUCK", "点了回家但坐标没变", True, t0=t0)
         return _res(True, "OK", "顶栏回家并确认", False, t0=t0)
 
-    def _wait_home(self, before, t0):
-        """真机加载要几十秒。离线 settle_s=0 不会进这里。"""
+    def _wait_home(self, before, t0, before_zone=None):
+        """真机加载要几十秒。离线 settle_s=0 不会进这里。
+
+        快读读不到 nearby：回家过加载帧或大瞬移后 _fast_scene 会把场景清成
+        "unknown" 并一直停在那里，等不到 "home"。所以要像 _wait_enter 那样，
+        在加载/瞬移/换 zone/unknown 时补一次单位读确认（顺带提交感知场景）。
+        """
         deadline = time.time() + 45.0
         last = {}
+        saw_loading = False
+        jumped = False
+        poll_i = 0
         while True:
             if self.read_fast_fn:
                 try:
                     last = self.read_fast_fn() or {}
                 except Exception:
                     last = {}
+            if not isinstance(last, dict):
+                last = {}
+            poll_i += 1
             # 回家读条途中死了：幽灵界面没有回家按钮，再等 45 秒纯属瞎耗。
             if _hp_of(last) is not None and _hp_of(last) <= 0:
                 return _res(False, "STUCK", "回家途中玩家已死亡，停手等人工处理", True, t0=t0)
-            pos = last.get("position")
-            moved = _xz_dist(_xyz_pos(before), _xyz_pos(pos))
-            scene_kind = last.get("scene_kind")
-            if scene_kind == "home":
-                arrived = last.get("in_world") is True
-            elif scene_kind is None:
-                # 旧离线 stub 不带 scene_kind：仍按位移确认，保持兼容。
-                arrived = last.get("in_world") is True and moved is not None and moved > 1.0
-            else:
-                # 沙盒里先跑 15 格再回城：位移超过 1 格不代表到家。这里提前判到达
-                # 就会在沙盒->家园加载黑屏那一帧正好去点背包。
-                arrived = False
-            if arrived:
+            if last.get("in_world") is not True:
+                saw_loading = True
+            dist = _xz_dist(_xyz_pos(before), _xyz_pos(last.get("position")))
+            if dist is not None and dist > 25.0:
+                jumped = True
+            if self._home_confirmed(
+                last, before, before_zone, saw_loading, poll_i, jumped,
+            ):
                 # 回城加载瞬间仓库列表可能还挂在主背包上。固定等 2.4 秒：
                 # 真机 escape_settle_s=0.6 时 min(2.5, 0.6*2) 只剩 1.2s，
                 # 家园淡入还没完成就点背包，主背包 slot 1..9 会懒加载漏读。
@@ -3223,6 +3233,51 @@ class RecoverSkill:
                 break
             time.sleep(2.0)
         return _res(False, "STUCK", "回家加载超时", True, t0=t0)
+
+    def _home_confirmed(self, last, before=None, before_zone=None,
+                        saw_loading=False, poll_i=0, jumped=False):
+        """in_world 且快读已是家园，或加载/瞬移/zone 变化/unknown 后单位读确认。
+
+        与 EnterSandboxSkill._sandbox_confirmed 对称：坐标差几格不算到家，
+        单位读仍写着 sandbox（沙盒里只是跑了 >25 格还没切图）也必须返回 False。
+        旧离线 stub 没有 scene_kind 字段，仍按位移 >1 格确认，保持兼容。
+        """
+        if not isinstance(last, dict) or last.get("in_world") is not True:
+            return False
+        scene = last.get("scene_kind")
+        if scene == "home":
+            return True
+        if scene is None:
+            moved = _xz_dist(_xyz_pos(before), _xyz_pos(last.get("position")))
+            return moved is not None and moved > 1.0
+        if not jumped:
+            dist = _xz_dist(_xyz_pos(before), _xyz_pos(last.get("position")))
+            jumped = dist is not None and dist > 25.0
+        zone = last.get("zone_id")
+        zone_changed = (
+            before_zone is not None and zone is not None and zone != before_zone
+        )
+        periodic = poll_i > 0 and (poll_i % 3 == 0)
+        if not (saw_loading or jumped or zone_changed or scene == "unknown" or periodic):
+            return False
+        full = self._confirm_read()
+        if not isinstance(full, dict) or full.get("scene_kind") != "home":
+            return False
+        hp = _hp_of(full)
+        return hp is None or hp > 0
+
+    def _confirm_read(self):
+        """优先轻量单位读（1.9s），没有就退回全量读。读崩了当没读到。"""
+        for fn in (self.read_nearby_fn, self.read_full_fn):
+            if not fn:
+                continue
+            try:
+                got = fn()
+            except Exception:
+                got = None
+            if isinstance(got, dict):
+                return got
+        return {}
 
     def execute(self, snap=None, **kwargs):
         stat = kwargs.get("stat")
@@ -4379,6 +4434,8 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
         tap_fn=tap_fn, read_fast_fn=read_fast_fn, read_full_fn=read_full_fn,
         move_skill=move_skill, coords=coords,
         settle_s=kwargs.get("escape_settle_s", 0.0),
+        # 回城加载后快读可能长期 unknown，规划时用单位读确认家园并提交场景。
+        read_nearby_fn=read_nearby_fn,
     )
     clear = ClearPanelSkill(
         tap_fn=tap_fn, run_fn=run_fn, coords=coords, grab_fn=grab_fn,

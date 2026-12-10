@@ -7508,6 +7508,159 @@ class HomeBagWakeupTests(unittest.TestCase):
         self.assertEqual(third.get("woke"), 2)
 
 
+class WaitHomeLoadingSceneTests(unittest.TestCase):
+    """回城加载后快读一直 unknown：靠一次单位读确认家园，不许死等 45 秒。
+
+    实机：沙盒回城过加载帧（in_world=False）后，Perception._fast_scene 把
+    _last_scene 清空、_saw_loading 置真，read_fast 之后永远返回 unknown，
+    直到有人 read_nearby/read_full 认出家园单位才会提交 "home"。
+    """
+
+    def _patch_time(self):
+        sleeps = []
+        clock = {"t": 1000.0}
+
+        def _sleep(sec):
+            sleeps.append(sec)
+            clock["t"] = clock["t"] + float(sec or 0.0)
+
+        orig_sleep, orig_time = SP.time.sleep, SP.time.time
+        SP.time.sleep, SP.time.time = _sleep, lambda: clock["t"]
+        return sleeps, clock, orig_sleep, orig_time
+
+    def test_unknown_after_loading_confirms_home_by_nearby_read(self):
+        sleeps, clock, orig_sleep, orig_time = self._patch_time()
+        taps, fast, nearby, full = [], [], [], []
+        try:
+            def read_fast():
+                fast.append(1)
+                if len(fast) == 1:
+                    return {"hp": 140, "in_world": False, "scene_kind": "unknown",
+                            "position": [0.0, 0.0, 0.0]}
+                return {"hp": 140, "in_world": True, "scene_kind": "unknown",
+                        "position": [30.0, 0.0, 0.0]}
+
+            def read_nearby():
+                nearby.append(1)
+                return {"hp": 140, "in_world": True, "scene_kind": "home",
+                        "position": [30.0, 0.0, 0.0]}
+
+            def read_full():
+                # 单位读优先：全量读若被先调就会拿到沙盒、把这条路拖到超时。
+                full.append(1)
+                return {"hp": 140, "in_world": True, "scene_kind": "sandbox"}
+
+            skill = SP.RecoverSkill(
+                tap_fn=lambda x, y: taps.append((x, y)),
+                coords=_coords_ok("btn_bag", "panel_close"),
+                read_fast_fn=read_fast, read_nearby_fn=read_nearby,
+                read_full_fn=read_full, settle_s=0.6,
+            )
+            got = skill._wait_home([0.0, 0.0, 0.0], clock["t"])
+        finally:
+            SP.time.sleep, SP.time.time = orig_sleep, orig_time
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        # 加载帧 + 一帧 unknown 就确认，没走到 45 秒。
+        self.assertEqual(len(fast), 2)
+        self.assertEqual(nearby, [1])
+        self.assertEqual(full, [])
+        self.assertLess(clock["t"] - 1000.0, 45.0)
+        # 确认到家后照常走 2.4s 淡入 + 开合背包唤醒懒加载。
+        self.assertIn(2.4, sleeps)
+        self.assertEqual(len(taps), 2)
+
+    def test_unknown_after_loading_falls_back_to_full_read(self):
+        sleeps, clock, orig_sleep, orig_time = self._patch_time()
+        fast, full = [], []
+        try:
+            def read_fast():
+                fast.append(1)
+                if len(fast) == 1:
+                    return {"hp": 140, "in_world": False, "scene_kind": "unknown",
+                            "position": [0.0, 0.0, 0.0]}
+                return {"hp": 140, "in_world": True, "scene_kind": "unknown",
+                        "position": [0.0, 0.0, 0.0]}
+
+            def read_full():
+                full.append(1)
+                return {"hp": 140, "scene_kind": "home",
+                        "position": [0.0, 0.0, 0.0]}
+
+            skill = SP.RecoverSkill(
+                read_fast_fn=read_fast, read_full_fn=read_full, settle_s=0.6,
+            )
+            got = skill._wait_home([0.0, 0.0, 0.0], clock["t"])
+        finally:
+            SP.time.sleep, SP.time.time = orig_sleep, orig_time
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertEqual(len(full), 1)
+        self.assertLess(clock["t"] - 1000.0, 45.0)
+
+    def test_sandbox_jump_with_sandbox_confirm_never_counts_as_home(self):
+        """沙盒内只是跑了 >25 格还没切图：单位读仍写 sandbox，绝不能判到家。"""
+        sleeps = []
+        clock = {"t": 1000.0}
+
+        def _sleep(sec):
+            sleeps.append(sec)
+            clock["t"] = clock["t"] + float(sec or 0.0)
+
+        taps, nearby = [], []
+        orig_sleep, orig_time = SP.time.sleep, SP.time.time
+        SP.time.sleep, SP.time.time = _sleep, lambda: clock["t"]
+        try:
+            def read_nearby():
+                nearby.append(1)
+                return {"hp": 140, "in_world": True, "scene_kind": "sandbox",
+                        "position": [40.0, 0.0, 0.0]}
+
+            skill = SP.RecoverSkill(
+                tap_fn=lambda x, y: taps.append((x, y)),
+                coords=_coords_ok("btn_bag", "panel_close"),
+                read_fast_fn=lambda: {
+                    "hp": 140, "in_world": True, "scene_kind": "sandbox",
+                    "position": [40.0, 0.0, 0.0],
+                },
+                read_nearby_fn=read_nearby, settle_s=0.6,
+            )
+            got = skill._wait_home([0.0, 0.0, 0.0], clock["t"])
+        finally:
+            SP.time.sleep, SP.time.time = orig_sleep, orig_time
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "STUCK")
+        self.assertIn("超时", got.reason)
+        # 确认读真的被调过，只是每次都还是 sandbox。
+        self.assertTrue(nearby)
+        # 没误判到家：不走 2.4s 淡入，也不开合背包。
+        self.assertNotIn(2.4, sleeps)
+        self.assertEqual(taps, [])
+
+    def test_legacy_stub_without_confirm_reads_keeps_moved_arrival(self):
+        """旧离线 stub：无 scene_kind、无 nearby/full 读，仍按位移 >1 格确认。"""
+        sleeps, clock, orig_sleep, orig_time = self._patch_time()
+        taps = []
+        try:
+            skill = SP.RecoverSkill(
+                tap_fn=lambda x, y: taps.append((x, y)),
+                read_fast_fn=lambda: {
+                    "hp": 140, "in_world": True, "position": [9.0, 0.0, 9.0],
+                },
+            )
+            self.assertIsNone(skill.read_nearby_fn)
+            self.assertIsNone(skill.read_full_fn)
+            self.assertEqual(skill._confirm_read(), {})
+            got = skill._wait_home([0.0, 0.0, 0.0], clock["t"])
+        finally:
+            SP.time.sleep, SP.time.time = orig_sleep, orig_time
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        # 没注入坐标表 -> 不盲点背包，但到达确认和老的位移逻辑一致。
+        self.assertEqual(taps, [])
+        self.assertIn(2.4, sleeps)
+
+
 class SandboxBagWakeupTests(unittest.TestCase):
     """进沙盒后主背包也是懒加载：确认进沙盒后再开合一次背包唤醒 slot 0..9。"""
 
