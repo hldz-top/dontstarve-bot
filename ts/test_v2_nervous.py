@@ -6485,6 +6485,176 @@ class PlaceBuildingSkillTests(unittest.TestCase):
         self.assertEqual(len(craft.calls), 2)
 
 
+_CAMPFIRE_COORDS = dict(_BUILD_COORDS)
+_CAMPFIRE_COORDS.update({
+    "craft_tab_fire_sandbox": {"x": 2230, "y": 185, "verified": True},
+    "craft_cat_light": {"x": 2074, "y": 392, "verified": True},
+    "craft_slot_campfire": {"x": 1660, "y": 108, "verified": True},
+})
+
+_CHEST_COORDS = dict(_HOME_PLACE_COORDS)
+_CHEST_COORDS.update({
+    "craft_tab_fire": {"x": 2230, "y": 353, "verified": True},
+    "craft_cat_town": {"x": 2072, "y": 865, "verified": True},
+    "craft_slot_treasurechest": {"x": 1660, "y": 108, "verified": True},
+})
+
+
+def _sandbox_site(**over):
+    snap = {
+        "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0], "nearby": [],
+        "inventory": {"cutgrass": 5, "log": 5},
+    }
+    snap.update(over)
+    return snap
+
+
+def _chest(i):
+    return {"prefab": "treasurechest", "x": float(i), "z": 0.0}
+
+
+class PlaceBuildingCampfireChestTests(unittest.TestCase):
+    """营火（沙盒，6 格幂等）与木箱（家园，可建多个、数量 +1 验收）。"""
+
+    def test_campfire_in_sandbox_builds_and_confirms(self):
+        snap = _sandbox_site()
+        after = _sandbox_site(
+            nearby=[{"prefab": "campfire", "x": 1.0, "z": 0.0}],
+            inventory={"cutgrass": 2, "log": 3},
+        )
+        taps = []
+        craft = _BuildCraft()
+        got = SP.PlaceBuildingSkill(
+            craft_skill=craft, tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: dict(after),
+            coords=_CAMPFIRE_COORDS, prefab="campfire",
+            allow_sandbox=True, place_settle_s=0,
+        ).execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta, {"campfire": 1})
+        self.assertEqual(taps, [(1280, 900)])
+        prefab, cn, kwargs = craft.calls[0]
+        self.assertEqual((prefab, cn), ("campfire", "营火"))
+        self.assertEqual(kwargs.get("tab_key"), "craft_tab_fire_sandbox")
+        self.assertEqual(kwargs.get("cat_key"), "craft_cat_light")
+        self.assertEqual(kwargs.get("slot_key"), "craft_slot_campfire")
+        self.assertIs(kwargs.get("is_building"), True)
+
+    def test_campfire_existing_within_six_is_idempotent(self):
+        taps = []
+        craft = _BuildCraft()
+        snap = _sandbox_site(
+            nearby=[{"prefab": "campfire", "x": 3.0, "z": 3.0}],
+        )
+        got = SP.PlaceBuildingSkill(
+            craft_skill=craft, tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: dict(snap),
+            coords=_CAMPFIRE_COORDS, prefab="campfire",
+            allow_sandbox=True, place_settle_s=0,
+        ).execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta, {"already_built": 1})
+        self.assertEqual(taps, [])
+        self.assertEqual(craft.calls, [])
+        # 已建幂等线 6.0 格；放置验收线 6.5 格。
+        skill = SP.PlaceBuildingSkill(coords=_CAMPFIRE_COORDS)
+        near = {"position": [0.0, 0.0, 0.0],
+                "nearby": [{"prefab": "firepit", "x": 6.0, "z": 0.0}]}
+        self.assertTrue(skill._has_building(near, "campfire"))
+        far = {"position": [0.0, 0.0, 0.0],
+               "nearby": [{"prefab": "campfire", "x": 6.6, "z": 0.0}]}
+        self.assertFalse(skill._has_building(far, "campfire"))
+
+    def test_campfire_ghost_far_away_is_not_confirmed(self):
+        snap = _sandbox_site()
+        # 预览幽灵离玩家 10 格，材料也一分没扣：既不在 6.5 格内，也不算真落地。
+        ghost = _sandbox_site(
+            nearby=[{"prefab": "campfire", "x": 10.0, "z": 0.0}],
+            inventory={"cutgrass": 5, "log": 5},
+        )
+        taps = []
+        got = SP.PlaceBuildingSkill(
+            craft_skill=_BuildCraft(),
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: dict(ghost),
+            coords=_CAMPFIRE_COORDS, prefab="campfire",
+            allow_sandbox=True, place_settle_s=0,
+        ).execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "BLOCKED")
+        self.assertEqual(taps, [(1280, 900), (1137, 901)])
+
+    def test_treasurechest_can_build_multiple_and_counts_one(self):
+        snap = _home_site(
+            nearby=[_chest(1)], inventory={"boards": 10}, warehouse={},
+        )
+        after1 = _home_site(
+            nearby=[_chest(1), _chest(2)], inventory={"boards": 7}, warehouse={},
+        )
+        after2 = _home_site(
+            nearby=[_chest(1), _chest(2), _chest(3)],
+            inventory={"boards": 4}, warehouse={},
+        )
+        seq = [after1, after2]
+        taps = []
+        craft = _BuildCraft()
+        skill = SP.PlaceBuildingSkill(
+            craft_skill=craft, move_skill=_BuildMove(),
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: seq.pop(0),
+            coords=_CHEST_COORDS, prefab="treasurechest", place_settle_s=0,
+        )
+        first = skill.execute(snap)
+        self.assertTrue(first.ok, first)
+        self.assertEqual(first.delta, {"treasurechest": 1})
+        # 不做单台幂等拦截：已有 2 台时仍能造第 3 台。
+        second = skill.execute(after1)
+        self.assertTrue(second.ok, second)
+        self.assertEqual(second.delta, {"treasurechest": 1})
+        self.assertEqual(len(craft.calls), 2)
+        self.assertEqual(taps, [(1244, 786), (1244, 786)])
+        prefab, cn, kwargs = craft.calls[-1]
+        self.assertEqual((prefab, cn), ("treasurechest", "木箱"))
+        self.assertEqual(kwargs.get("tab_key"), "craft_tab_fire")
+        self.assertEqual(kwargs.get("cat_key"), "craft_cat_town")
+        self.assertEqual(kwargs.get("slot_key"), "craft_slot_treasurechest")
+
+    def test_treasurechest_requires_count_plus_one(self):
+        snap = _home_site(
+            nearby=[_chest(1)], inventory={"boards": 10}, warehouse={},
+        )
+        # 材料扣了但视野里还是那 1 台：数量没 +1，不算落地。
+        after = _home_site(
+            nearby=[_chest(1)], inventory={"boards": 7}, warehouse={},
+        )
+        taps = []
+        got = SP.PlaceBuildingSkill(
+            craft_skill=_BuildCraft(),
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: dict(after),
+            coords=_CHEST_COORDS, prefab="treasurechest", place_settle_s=0,
+        ).execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "BLOCKED")
+        self.assertEqual(taps, [(1244, 786), (1101, 793)])
+
+    def test_treasurechest_only_in_home(self):
+        taps = []
+        craft = _BuildCraft()
+        got = SP.PlaceBuildingSkill(
+            craft_skill=craft, tap_fn=lambda x, y: taps.append((x, y)),
+            read_full_fn=lambda: _sandbox_site(),
+            coords=_CHEST_COORDS, prefab="treasurechest",
+            allow_sandbox=True, place_settle_s=0,
+        ).execute(_sandbox_site(
+            inventory={"boards": 10},
+        ))
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "WRONG_SCENE")
+        self.assertEqual(craft.calls, [])
+        self.assertEqual(taps, [])
+
+
 class DailyPopupClearTests(unittest.TestCase):
     """R2 关遮挡面板要认得签到弹窗，并优先点已标定的 popup_daily_close。"""
 
@@ -6629,6 +6799,253 @@ class PerceptionSensoryLightReadTests(unittest.TestCase):
         sens = sensory.Sensory(_Broken())
         self.assertEqual(sens.read_nearby()["scene_kind"], "sandbox")
         self.assertIsNone(sens.read_inventory())
+
+
+_NIGHT_CAMPFIRE_COORDS = {
+    "craft_slot_campfire": {"x": 1660, "y": 108, "verified": True},
+    "btn_place_confirm": {"x": 1280, "y": 900, "verified": True},
+}
+
+
+class NightCampfireChopTests(unittest.TestCase):
+    """黑夜安全林区：原地生营火续砍，6 格光照圈内砍树，营火灭立刻举火把。"""
+
+    @staticmethod
+    def _night_snap(**over):
+        snap = _sandbox(
+            time_phase="night",
+            equipped={"prefab": "axe", "dur": 40},
+            inventory={
+                "cutgrass": 5, "twigs": 5, "log": 4, "torch": 1, "axe": 1,
+            },
+            nearby=[],
+            choppable_trees=[_tree(1, 3.0, 0.0), _tree(2, 0.0, 4.0)],
+        )
+        snap.update(over)
+        return snap
+
+    @staticmethod
+    def _skills(place_fn, wood_fn, night_fn=None):
+        return {
+            "night_hold": _FnSkill(name="night_hold", fn=night_fn),
+            "place_building": _FnSkill(name="place_building", fn=place_fn),
+            "woodcut": _FnSkill(name="woodcut", fn=wood_fn),
+        }
+
+    def test_safe_forest_builds_campfire_and_chops_inside_circle(self):
+        snap = self._night_snap()
+        world = _World(snap, phase="night")
+        place = _FnSkill(name="place_building")
+
+        def place_fn(snap=None, **kwargs):
+            snap.setdefault("nearby", []).append(
+                {"id": 90, "prefab": "campfire", "x": 1.0, "z": 0.0},
+            )
+            return _res(reason="营火已放置", delta={"campfire": 1})
+
+        place.fn = place_fn
+        anchors = []
+        wood = _FnSkill(name="woodcut")
+
+        def wood_fn(snap=None, **kwargs):
+            anchors.append((kwargs.get("anchor_xyz"), kwargs.get("max_anchor_dist")))
+            trees = snap.get("choppable_trees") or []
+            if trees:
+                snap["choppable_trees"] = trees[1:]
+            return _res(reason="砍倒并捡木", delta={"log": 2})
+
+        wood.fn = wood_fn
+        night = _FnSkill(name="night_hold")
+        cb, _hip = _cb(
+            world,
+            {"night_hold": night, "place_building": place, "woodcut": wood},
+            move=_Move(world), coords=_NIGHT_CAMPFIRE_COORDS, max_night_polls=4,
+        )
+        cb._night_hold(snap)
+        self.assertEqual(len(place.calls), 1)
+        self.assertEqual(place.calls[0][1].get("prefab"), "campfire")
+        self.assertIs(place.calls[0][1].get("allow_sandbox"), True)
+        # 两棵树各砍一次；锚点始终是营火坐标，安全绳 6.0 格。
+        self.assertEqual(len(wood.calls), 2)
+        self.assertEqual(
+            anchors,
+            [([1.0, 0.0, 0.0], 6.0), ([1.0, 0.0, 0.0], 6.0)],
+        )
+        # 进夜举一次火把 + 圈内砍空后立刻再举回来，绝不空手摸黑。
+        self.assertEqual(len(night.calls), 2)
+        self.assertFalse(cb._night_campfire_no_build)
+
+    def test_existing_campfire_chops_without_building(self):
+        world = _World(
+            dict(self._night_snap(
+                nearby=[{"id": 90, "prefab": "campfire", "x": 2.0, "z": 0.0}],
+                choppable_trees=[_tree(1, 4.0, 0.0)],
+                inventory={"cutgrass": 0, "log": 0, "torch": 1, "axe": 1},
+            )),
+            phase="night",
+        )
+        snap = world.snap
+        place = _FnSkill(name="place_building")
+        anchors = []
+        wood = _FnSkill(name="woodcut")
+
+        def wood_fn(snap=None, **kwargs):
+            anchors.append(kwargs.get("anchor_xyz"))
+            snap["choppable_trees"] = []
+            return _res(reason="砍倒并捡木", delta={"log": 2})
+
+        wood.fn = wood_fn
+        cb, _hip = _cb(
+            world,
+            {"night_hold": _FnSkill(name="night_hold"),
+             "place_building": place, "woodcut": wood},
+            move=_Move(world), coords=_NIGHT_CAMPFIRE_COORDS, max_night_polls=3,
+        )
+        cb._night_hold(snap)
+        self.assertEqual(place.calls, [])
+        self.assertEqual(anchors, [[2.0, 0.0, 0.0]])
+
+    def test_lost_campfire_relights_torch_and_stops_building(self):
+        world = _World(
+            self._night_snap(
+                nearby=[{"id": 90, "prefab": "campfire", "x": 2.0, "z": 0.0}],
+                choppable_trees=[_tree(1, 4.0, 0.0)],
+            ),
+            phase="night",
+        )
+        snap = world.snap
+        night = _FnSkill(name="night_hold")
+        wood = _FnSkill(name="woodcut")
+
+        def wood_fn(snap=None, **kwargs):
+            # 砍完这一棵，营火也没了（熄灭/被拆）。
+            snap["choppable_trees"] = []
+            snap["nearby"] = [
+                u for u in (snap.get("nearby") or [])
+                if u.get("prefab") != "campfire"
+            ]
+            return _res(reason="砍倒并捡木", delta={"log": 2})
+
+        wood.fn = wood_fn
+        cb, _hip = _cb(
+            world,
+            {"night_hold": night, "place_building": _FnSkill("place_building"),
+             "woodcut": wood},
+            move=_Move(world), coords=_NIGHT_CAMPFIRE_COORDS, max_night_polls=3,
+        )
+        cb._night_hold(snap)
+        # 营火消失：进夜 + 砍完各举一次火把，并标记本夜不再重复生火。
+        self.assertEqual(len(night.calls), 2)
+        self.assertTrue(cb._night_campfire_no_build)
+
+    def test_relight_failure_escapes_immediately(self):
+        world = _World(
+            self._night_snap(
+                nearby=[{"id": 90, "prefab": "campfire", "x": 2.0, "z": 0.0}],
+                choppable_trees=[_tree(1, 4.0, 0.0)],
+            ),
+            phase="night",
+        )
+        snap = world.snap
+        escape = _FnSkill(name="escape_home")
+        night_state = {"n": 0}
+
+        def night_fn(snap=None, **kwargs):
+            night_state["n"] += 1
+            # 进夜那一次能举起来；营火没了要复举时才发现没料。
+            if night_state["n"] <= 1:
+                return _res(reason="举火把")
+            return _res(ok=False, code="NO_TORCH_MATERIAL", reason="没料续不上")
+
+        wood = _FnSkill(name="woodcut")
+
+        def wood_fn(snap=None, **kwargs):
+            snap["choppable_trees"] = []
+            snap["nearby"] = []
+            return _res(reason="砍倒并捡木", delta={"log": 2})
+
+        wood.fn = wood_fn
+        cb, _hip = _cb(
+            world,
+            {"night_hold": _FnSkill(name="night_hold", fn=night_fn),
+             "place_building": _FnSkill("place_building"),
+             "woodcut": wood, "escape_home": escape},
+            move=_Move(world), coords=_NIGHT_CAMPFIRE_COORDS, max_night_polls=2,
+        )
+        cb._night_hold(snap)
+        self.assertEqual(night_state["n"], 2)
+        self.assertGreaterEqual(len(escape.calls), 1)
+
+    def test_gate_refuses_unhealthy_or_unverified_states(self):
+        world = _World(self._night_snap(), phase="night")
+        cb, _hip = _cb(
+            world, {}, move=_Move(world),
+            coords=_NIGHT_CAMPFIRE_COORDS, max_night_polls=2,
+        )
+        base = dict(world.snap)
+        self.assertTrue(cb._can_night_campfire_chop(base))
+        # 敌怪贴脸：绝不站在怪身边砍树。
+        hostile = dict(base, hostiles=[_unit(51, "spider_build", 3.0, 0.0, 3.0)])
+        self.assertFalse(cb._can_night_campfire_chop(hostile))
+        # 血量低于 110（含读不到）不放行。
+        self.assertFalse(cb._can_night_campfire_chop(dict(base, hp=100)))
+        self.assertFalse(cb._can_night_campfire_chop(dict(base, hp=None)))
+        # 理智/饥饿低于门槛不放行。
+        self.assertFalse(cb._can_night_campfire_chop(dict(base, sanity=50)))
+        self.assertFalse(cb._can_night_campfire_chop(dict(base, hunger=40)))
+        # 没有备用火把不放行：营火一灭就只剩摸黑。
+        self.assertFalse(cb._can_night_campfire_chop(dict(
+            base, inventory={"cutgrass": 5, "log": 4, "axe": 1},
+        )))
+        # 圈内树不足、材料不够、背包满都不放行。
+        self.assertFalse(cb._can_night_campfire_chop(dict(
+            base, choppable_trees=[_tree(1, 3.0, 0.0)],
+        )))
+        self.assertFalse(cb._can_night_campfire_chop(dict(
+            base, inventory={"cutgrass": 1, "log": 4, "torch": 1, "axe": 1},
+        )))
+        self.assertFalse(cb._can_night_campfire_chop(dict(base, bag_free_slots=0)))
+        # 有营火时只需要圈内 1 棵树；没有营火时才要玩家 6.5 格内 2 棵。
+        self.assertTrue(cb._can_night_campfire_chop(dict(
+            base, nearby=[{"id": 90, "prefab": "campfire", "x": 2.0, "z": 0.0}],
+            choppable_trees=[_tree(1, 4.0, 0.0)],
+        )))
+
+    def test_unverified_coords_never_try_campfire(self):
+        snap = self._night_snap()
+        world = _World(snap, phase="night")
+        place = _FnSkill(name="place_building")
+        wood = _FnSkill(name="woodcut")
+        coords = {
+            "craft_slot_campfire": {"x": 1660, "y": 108, "verified": False},
+            "btn_place_confirm": {"x": 1280, "y": 900, "verified": True},
+        }
+        cb, _hip = _cb(
+            world, {"night_hold": _FnSkill(name="night_hold"),
+                    "place_building": place, "woodcut": wood},
+            move=_Move(world), coords=coords, max_night_polls=2,
+        )
+        cb._night_hold(snap)
+        self.assertEqual(place.calls, [])
+        self.assertEqual(wood.calls, [])
+
+    def test_hostile_night_hold_never_tries_campfire(self):
+        snap = self._night_snap(
+            hostiles=[_unit(51, "spider_build", 3.0, 0.0, 3.0)],
+        )
+        world = _World(snap, phase="night")
+        place = _FnSkill(name="place_building")
+        wood = _FnSkill(name="woodcut")
+        escape = _FnSkill(name="escape_home")
+        cb, _hip = _cb(
+            world, {"night_hold": _FnSkill(name="night_hold"),
+                    "place_building": place, "woodcut": wood,
+                    "escape_home": escape},
+            move=_Move(world), coords=_NIGHT_CAMPFIRE_COORDS, max_night_polls=1,
+        )
+        cb._night_hold(snap)
+        self.assertEqual(place.calls, [])
+        self.assertEqual(wood.calls, [])
 
 
 class HarvestBatchCerebellumTests(unittest.TestCase):

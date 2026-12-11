@@ -716,6 +716,11 @@ CRAFT_CATEGORY = {
     # 科技页→精炼第2行是木板（1 木板 = 4 原木，10 块/叠 = 40 原木/格），
     # 2026-12-11 实机点验：详情 842/4 并实造 2 块。仓库 2 倍空间压缩靠它。
     "boards": ("craft_tab_science", "craft_cat_refine", "craft_slot_boards"),
+    # 火页→照明第1行「营火」（草3+原木2），2026-12-11 实机点验。
+    # 夜里在安全树林原地生火，把守夜死等换成圈内原木产能。
+    "campfire": ("craft_tab_fire", "craft_cat_light", "craft_slot_campfire"),
+    # 火页→建筑第1行「木箱」（木板3），2026-12-11 实机点验。
+    "treasurechest": ("craft_tab_fire", "craft_cat_town", "craft_slot_treasurechest"),
 }
 # 沙盒右列没有家园顶格绿植花，火页上移到第 1 格，装备页也跟着上移。
 # 左栏分类和格子与家园相同。
@@ -726,8 +731,12 @@ CRAFT_CATEGORY_SANDBOX = {
     "pickaxe": ("craft_tab_fire_sandbox", "craft_cat_tools", "craft_slot_pickaxe"),
     "spear": ("craft_tab_gear_sandbox", "craft_cat_war", "craft_slot_spear"),
     "armorwood": ("craft_tab_gear_sandbox", "craft_cat_armor", "craft_slot_armorwood"),
+    # 沙盒右列没有家园顶格绿植花，火页上移到第 1 格；左栏分类与家园相同。
+    # 夜里原地生营火走这条沙盒火页路径（2026-12-11 坐标已实机点验）。
+    "campfire": ("craft_tab_fire_sandbox", "craft_cat_light", "craft_slot_campfire"),
     # 科学机器只在家园造（PlaceBuildingSkill 默认 scene_kind=home）。
     # 沙盒右列只有 3 格、科技页位置未实机标定，不给沙盒路径。
+    # 木箱只在家园造，同样不进沙盒表。
 }
 
 
@@ -1900,7 +1909,8 @@ class WoodcutSkill:
         # 本次 execute 因敌怪/巢穴跳过几棵树。全跳光就不再漫游，直接 NO_TARGET。
         self._danger_skipped = 0
 
-    def execute(self, snap=None, dig_stump=True, **kwargs):
+    def execute(self, snap=None, dig_stump=True, anchor_xyz=None,
+                max_anchor_dist=None, **kwargs):
         t0 = time.time()
         if snap is None and self.read_full_fn:
             try:
@@ -1909,19 +1919,29 @@ class WoodcutSkill:
                 snap = None
         snap = snap or {}
         now = self.now_fn()
+        # 黑夜营火续砍：锚点圈内选树/拾木/挖根。两个参数都没传时 anchor=None，
+        # 走原来的整片林逻辑，旧调用与旧单测行为 100% 不变。
+        anchor = _anchor_constraint(anchor_xyz, max_anchor_dist)
         self._danger_skipped = 0
-        trees = self._candidates(snap, now)
+        trees = self._candidates(snap, now, anchor=anchor)
         self.explorer.mark_pos(snap.get("position"), len(trees))
         if len(trees) >= 2:
-            anchor = _xyz_pos(snap.get("position"))
-            if anchor is not None:
-                self._forest_anchor = list(anchor)
+            anchor_pos = _xyz_pos(snap.get("position"))
+            if anchor_pos is not None:
+                self._forest_anchor = list(anchor_pos)
         if not trees:
             if self._danger_skipped:
                 # 活树都在敌怪/蜘蛛巢半径里。别为了找树往巢里走。
                 return _res(
                     False, "NO_TARGET",
                     "活树都在敌怪/巢穴 %s 格内，不站蜘蛛网上砍树" % WOOD_DANGER_RADIUS,
+                    True, t0=t0,
+                )
+            if anchor is not None:
+                # 光照锚点模式绝不漫游出圈：圈内没树就当场收斧回营火边。
+                return _res(
+                    False, "NO_TARGET",
+                    "营火 %.1f 格光照圈内没有可砍的活树" % anchor[1],
                     True, t0=t0,
                 )
             roamed = self._roam_for_forest(snap, now, t0)
@@ -2086,7 +2106,7 @@ class WoodcutSkill:
                 # 手游点「砍伐」会自动切相邻树：目标树还立着，周围已经倒一地原木。
                 # 先看地上有没有能捡的木头，有就捡走，别空手 TIMEOUT 丢一地原木。
                 full_timeout = self._full() or {}
-                if not self._nearby_logs(full_timeout, xyz, pos):
+                if not self._nearby_logs(full_timeout, xyz, pos, anchor=anchor):
                     return _res(False, "TIMEOUT", "砍到上限树还在", True,
                                 delta={"swings": swings}, t0=t0)
                 timed_out = True
@@ -2108,10 +2128,10 @@ class WoodcutSkill:
         # 砍到上限还没倒的树不挖根，先把已经倒下的原木捡了。
         # dig_stump=False 是批砍模式：斧头不离手，树桩留给一次换铲的批挖。
         if not timed_out and dig_stump:
-            stumps_dug = self._dig_fresh_stump(snap, full, xyz, pos, pos_fn)
+            stumps_dug = self._dig_fresh_stump(snap, full, xyz, pos, pos_fn, anchor=anchor)
             if stumps_dug:
                 full = self._full() or full
-        logs = self._nearby_logs(full, xyz, pos)
+        logs = self._nearby_logs(full, xyz, pos, anchor=anchor)
         if not logs and not timed_out and self.swing_sleep:
             # 树刚倒：倒地动画还要约 0.9s 才掉出圆木，这一帧视野里只有松果。
             # 等落地再读一次视野，别当下就判「树倒了但背包圆木没有增加」。
@@ -2119,7 +2139,7 @@ class WoodcutSkill:
             full = self._nearby() or {}
             if not isinstance(full, dict):
                 full = {}
-            logs = self._nearby_logs(full, xyz, pos)
+            logs = self._nearby_logs(full, xyz, pos, anchor=anchor)
         interact_at = self._locate_once("interact", INTERACT_BTN) if logs else None
         for lg in logs:
             # 走近距离收紧到 0.9：站远一点时交互焦点容易被旁边松果抢走。
@@ -2149,7 +2169,7 @@ class WoodcutSkill:
             retry_view = self._nearby() or {}
             if not isinstance(retry_view, dict):
                 retry_view = {}
-            retry_logs = self._nearby_logs(retry_view, xyz, pos)
+            retry_logs = self._nearby_logs(retry_view, xyz, pos, anchor=anchor)
             if retry_logs:
                 retry_at = self._locate_once("interact", INTERACT_BTN)
                 for lg in retry_logs:
@@ -2411,8 +2431,11 @@ class WoodcutSkill:
             return None, None
         return picked
 
-    def _dig_fresh_stump(self, snap, full, xyz, pos, pos_fn):
-        """砍倒后顺手挖树桩。没铲子、切铲失败、附近不是树类树桩，都当没这回事。"""
+    def _dig_fresh_stump(self, snap, full, xyz, pos, pos_fn, anchor=None):
+        """砍倒后顺手挖树桩。没铲子、切铲失败、附近不是树类树桩，都当没这回事。
+
+        anchor 是黑夜营火光照圈：圈外树桩一律不挖，绝不为了一根原木走出光圈。
+        """
         if not xyz:
             return 0
         if not (_owns_any(full, SHOVEL_NAMES) or _owns_any(snap, SHOVEL_NAMES)):
@@ -2424,6 +2447,8 @@ class WoodcutSkill:
             if not isinstance(u, dict) or not D.is_diggable_stump(u):
                 continue
             sz = _xyz(u)
+            if not _within_anchor(sz, anchor):
+                continue
             dist = _xz_dist(xyz, sz) if sz else None
             if dist is None or dist > 12.0:
                 continue
@@ -2518,7 +2543,7 @@ class WoodcutSkill:
                 return True
         return False
 
-    def _candidates(self, snap, now):
+    def _candidates(self, snap, now, anchor=None):
         import domain_kb as D
         raw = snap.get("choppable_trees")
         if not isinstance(raw, list):
@@ -2538,6 +2563,8 @@ class WoodcutSkill:
             if exp is not None and now < exp:
                 continue
             xyz = _xyz(u)
+            if not _within_anchor(xyz, anchor):
+                continue
             cur = _as_xz(snap.get("position"))
             if xyz and self.walls.is_blocked(cur, xyz, now):
                 continue
@@ -2564,13 +2591,18 @@ class WoodcutSkill:
                 return (got["x"], got["y"])
         return fallback
 
-    def _nearby_logs(self, full, tree_xyz, player_pos):
-        """只捡离刚倒下的树 12 格内的圆木，近的先捡，最多 8 个。"""
+    def _nearby_logs(self, full, tree_xyz, player_pos, anchor=None):
+        """只捡离刚倒下的树 12 格内的圆木，近的先捡，最多 8 个。
+
+        anchor 是黑夜营火光照圈：圈外原木不捡，绝不追着一根木头走出光圈。
+        """
         rows = []
         for u in (full or {}).get("nearby") or []:
             if not isinstance(u, dict) or u.get("prefab") != "log":
                 continue
             lz = _xyz(u)
+            if not _within_anchor(lz, anchor):
+                continue
             dist_tree = _xz_dist(tree_xyz, lz) if tree_xyz and lz else None
             if tree_xyz is not None:
                 if dist_tree is None or dist_tree > 12.0:
@@ -2667,6 +2699,100 @@ def _xyz_pos(pos):
     except (TypeError, ValueError):
         return None
     return [x, 0.0, z]
+
+
+# 营火/石头营火是夜里的光源锚点。灰烬、熄灭、放置预览幽灵都不是能续砍的活火。
+CAMPFIRE_PREFABS = ("campfire", "firepit")
+CAMPFIRE_DEAD_KEYS = ("ash", "burnt", "burned", "extinguish", "coldfire")
+TREASURECHEST_PREFABS = ("treasurechest",)
+# 营火光照安全绳：砍树/捡木都不许走出 6 格光圈。放置后的验收半径略放到 6.5。
+CAMPFIRE_SAFE_DIST = 6.0
+CAMPFIRE_ACCEPT_DIST = 6.5
+
+
+def _unit_stem(unit):
+    """单位 prefab 去引擎前后缀后的主干名。读不到返回空串。"""
+    if not isinstance(unit, dict):
+        return ""
+    import domain_kb as D
+    return D.engine_prefab(unit.get("prefab") or unit.get("name"))
+
+
+def is_live_campfire(unit):
+    """真烧着的营火/石头营火。灰烬、熄灭、放置预览幽灵一律不算。"""
+    if not isinstance(unit, dict):
+        return False
+    cls = str(unit.get("cls") or "").lower()
+    if "virtual" in cls:
+        return False
+    for key in ("extinguished", "is_extinguished", "burned_out", "burnout", "dead"):
+        if unit.get(key) is True:
+            return False
+    stem = _unit_stem(unit)
+    if not stem or not any(k in stem for k in CAMPFIRE_PREFABS):
+        return False
+    return not any(k in stem for k in CAMPFIRE_DEAD_KEYS)
+
+
+def is_treasurechest_unit(unit):
+    """真落地的木箱。放置态预览幽灵不算，否则 +1 验收会被假阳性骗过。"""
+    if not isinstance(unit, dict):
+        return False
+    cls = str(unit.get("cls") or "").lower()
+    if "virtual" in cls:
+        return False
+    return any(k in _unit_stem(unit) for k in TREASURECHEST_PREFABS)
+
+
+def campfire_near(snap, radius=CAMPFIRE_SAFE_DIST):
+    """玩家 radius 格内最近的在燃营火。位置/坐标都读不到返回 None。
+
+    有玩家坐标就按平面距离算；没有时退回感知给的 dist（和 _unit_dist 同口径），
+    绝不自己编一个坐标。
+    """
+    if not isinstance(snap, dict):
+        return None
+    pos = _xyz_pos(snap.get("position"))
+    try:
+        limit = float(radius)
+    except (TypeError, ValueError):
+        limit = CAMPFIRE_SAFE_DIST
+    best = None
+    for unit in snap.get("nearby") or []:
+        if not is_live_campfire(unit):
+            continue
+        dist = _xz_dist(pos, _xyz(unit)) if pos is not None else None
+        if dist is None:
+            dist = _num_val(unit.get("dist"))
+        if dist is None or dist > limit + 1e-9:
+            continue
+        if best is None or dist < best[1]:
+            best = (unit, dist)
+    return best
+
+
+def _anchor_constraint(anchor_xyz, max_anchor_dist):
+    """光照锚点约束 (anchor_xyz, limit)。两个参数缺一个就不启用约束。"""
+    if anchor_xyz is None or max_anchor_dist is None:
+        return None
+    anchor = _xyz_pos(anchor_xyz)
+    if anchor is None:
+        return None
+    try:
+        limit = float(max_anchor_dist)
+    except (TypeError, ValueError):
+        return None
+    return (anchor, max(0.0, limit))
+
+
+def _within_anchor(xyz, anchor):
+    """目标坐标是否在光照锚点圈内。没有坐标就证明不了在圈内，按圈外处理。"""
+    if anchor is None:
+        return True
+    if xyz is None:
+        return False
+    dist = _xz_dist(anchor[0], xyz)
+    return dist is not None and dist <= anchor[1] + 1e-9
 
 
 def _mine_counts(snap):
@@ -4035,7 +4161,8 @@ class ClearPanelSkill:
 
 _CRAFT_CN = {"axe": "斧子", "torch": "火把", "shovel": "铲子",
              "spear": "长矛", "armorwood": "木甲",
-             "pickaxe": "鹤嘴锄", "researchlab": "科学机器"}
+             "pickaxe": "鹤嘴锄", "researchlab": "科学机器",
+             "campfire": "营火", "treasurechest": "木箱"}
 CRAFT_RECIPES = {
     "axe": {"twigs": 1, "flint": 1},
     "torch": {"cutgrass": 2, "twigs": 2},
@@ -4048,6 +4175,10 @@ CRAFT_RECIPES = {
     # 科学机器：金块×1 + 原木×4 + 石头×4（2026-12-10 实机详情）。
     # 家园实机会自动从仓库扣料，判定时要把 warehouse 存量算进来。
     "researchlab": {"goldnugget": 1, "log": 4, "rocks": 4},
+    # 营火：草×3 + 原木×2（2026-12-11 实机详情）。黑夜安全树林生火续砍用。
+    "campfire": {"cutgrass": 3, "log": 2},
+    # 木箱：木板×3（2026-12-11 实机详情 119/3）。家园可建多个，无单台幂等。
+    "treasurechest": {"boards": 3},
 }
 # 历史任务单称这张表为 _CRAFT_COSTS。唯一事实来源仍是 CRAFT_RECIPES，别名只为旧引用。
 _CRAFT_COSTS = CRAFT_RECIPES
@@ -4266,19 +4397,23 @@ BUILD_RECIPE_FALLBACK = {"goldnugget": 1, "log": 4, "rocks": 4}
 
 
 class PlaceBuildingSkill:
-    """家园造建筑并放置。默认科学机器 researchlab（金块1+原木4+石头4）。
+    """造建筑并放置。默认科学机器 researchlab（金块1+原木4+石头4）。
 
-    幂等：附近已有科学机器/炼金引擎就直接成功，不重复花材料。
-    只在 scene_kind=home 执行（显式 allow_sandbox=True 才放行沙盒）。
+    科学机器：附近已有科学机器/炼金引擎就直接成功，不重复花材料（原行为不变）。
+    营火 campfire：沙盒内 allow_sandbox=True 走 craft_tab_fire_sandbox 配方页，
+    6 格内已有活营火/石头营火时幂等；放置确认用 btn_place_confirm，
+    验收 nearby 出现 campfire 且距玩家 <= 6.5 格。
+    木箱 treasurechest：只在家园造，放置确认用 btn_home_place_confirm，
+    验收 nearby 里 treasurechest 数量 +1；允许建多个，不做单台幂等拦截。
     放置键必须 verified。首次落点被占（如传送门）时挪 3.5 格重试一次，
-    仍不生成就点 btn_place_cancel 退出放置态，绝不连续空点确认键。
+    仍不生成就点对应的取消键退出放置态，绝不连续空点确认键。
     """
 
     name = "place_building"
 
     def __init__(self, craft_skill=None, move_skill=None, tap_fn=None,
                  read_full_fn=None, coords=None, prefab="researchlab",
-                 cn="科学机器", allow_sandbox=False, place_settle_s=1.5,
+                 cn=None, allow_sandbox=False, place_settle_s=1.5,
                  shift=(3.5, 3.5)):
         self.craft_skill = craft_skill
         self.move_skill = move_skill
@@ -4302,30 +4437,58 @@ class PlaceBuildingSkill:
         if not isinstance(snap, dict):
             snap = self._full() or {}
         prefab = kwargs.get("prefab") or self.prefab
-        cn = kwargs.get("cn") or self.cn
+        if kwargs.get("cn"):
+            cn = kwargs.get("cn")
+        elif prefab == self.prefab:
+            cn = self.cn
+        else:
+            cn = _CRAFT_CN.get(prefab) or prefab
         allow_sandbox = bool(kwargs.get("allow_sandbox", self.allow_sandbox))
-        import domain_kb as D
-        # 幂等：已经有一台科学机器就不再造第二台，也不碰材料。
-        if any(D.is_science_machine(u) for u in snap.get("nearby") or []):
-            return _res(
-                True, "OK", "科学机器已存在", False,
-                delta={"already_built": 1}, t0=t0,
-            )
         scene = snap.get("scene_kind")
-        if scene != "home" and not allow_sandbox:
-            return _res(
-                False, "WRONG_SCENE",
-                "科学机器只在家园造（当前 scene_kind=%s）" % scene,
-                True, t0=t0,
-            )
+        # 幂等只对科学机器：researchlab/researchlab2 造过一台就不再花材料。
+        # 营火只在 6 格内已有活火时幂等；木箱允许建多个，绝不拦截。
+        if prefab in ("researchlab", "researchlab2"):
+            import domain_kb as D
+            if any(D.is_science_machine(u) for u in snap.get("nearby") or []):
+                return _res(
+                    True, "OK", "科学机器已存在", False,
+                    delta={"already_built": 1}, t0=t0,
+                )
+        elif prefab == "campfire":
+            near = campfire_near(snap, CAMPFIRE_SAFE_DIST)
+            if near is not None:
+                return _res(
+                    True, "OK", "营火已在 %.1f 格内" % near[1], False,
+                    delta={"already_built": 1}, t0=t0,
+                )
+        if prefab == "treasurechest":
+            if scene != "home":
+                return _res(
+                    False, "WRONG_SCENE",
+                    "木箱只在家园造（当前 scene_kind=%s）" % scene,
+                    True, t0=t0,
+                )
+        elif scene != "home" and not allow_sandbox:
+            if prefab in ("researchlab", "researchlab2"):
+                why = "科学机器只在家园造（当前 scene_kind=%s）" % scene
+            else:
+                why = "%s 只在家园造（当前 scene_kind=%s）" % (cn, scene)
+            return _res(False, "WRONG_SCENE", why, True, t0=t0)
         # 家园放置态的浮动 ✓/X 在建筑脚下（比沙盒营火那对高出 114px），
         # 只有坐标表注册了 btn_home_place_* 才用家园键；老 mock 只配了
         # btn_place_* 时回退兼容。家园键显式存在但未验证则拒绝，不盲点回退。
         confirm_key, cancel_key = "btn_place_confirm", "btn_place_cancel"
-        if scene == "home" and (
+        home_keys = (
             _coord_registered(self.coords, "btn_home_place_confirm")
             or _coord_registered(self.coords, "btn_home_place_cancel")
-        ):
+        )
+        if prefab == "treasurechest" and scene == "home" and not home_keys:
+            # 家园木箱优先家园放置键；只有老 mock 连 btn_place_* 都没配时才回退。
+            home_keys = not (
+                _coord_registered(self.coords, "btn_place_confirm")
+                or _coord_registered(self.coords, "btn_place_cancel")
+            )
+        if scene == "home" and home_keys:
             confirm_key = "btn_home_place_confirm"
             cancel_key = "btn_home_place_cancel"
         confirm_ok, confirm_xy = _verified_xy(self.coords, confirm_key)
@@ -4364,8 +4527,10 @@ class PlaceBuildingSkill:
             )
         tab, cat, slot = path
         # 放置态会生成预览幽灵实体：落点被挡时 nearby 也能读到 researchlab，
-        # 但材料没扣。先记下配方原料基线，确认时必须看到至少一种原料减少。
+        # 但材料没扣。先记下配方原料基线与同类建筑基线，确认时必须看到
+        # 至少一种原料减少（木箱还要求 nearby 数量 +1）。
         before_totals = self._material_totals(snap, prefab)
+        before_count = self._built_count(snap, prefab)
         try:
             got = craft.execute(
                 prefab, cn, strategy="category",
@@ -4394,9 +4559,9 @@ class PlaceBuildingSkill:
 
         _tap(self.tap_fn, confirm_xy)
         after = self._read_after_confirm()
-        if self._is_confirmed_placed(after, before_totals, prefab):
+        if self._is_confirmed_placed(after, before_totals, prefab, before_count):
             return _res(
-                True, "OK", "科学机器已放置", False,
+                True, "OK", "%s已放置" % cn, False,
                 delta={prefab: 1}, t0=t0,
             )
         if self.move_skill is not None:
@@ -4406,16 +4571,16 @@ class PlaceBuildingSkill:
                 _walk(self.move_skill, base, dest, arrive=0.6)
                 _tap(self.tap_fn, confirm_xy)
                 after = self._read_after_confirm()
-                if self._is_confirmed_placed(after, before_totals, prefab):
+                if self._is_confirmed_placed(after, before_totals, prefab, before_count):
                     return _res(
-                        True, "OK", "科学机器已放置（挪位后）", False,
+                        True, "OK", "%s已放置（挪位后）" % cn, False,
                         delta={prefab: 1}, t0=t0,
                     )
         if after is None:
             # 读不到落地快照就既不能报成功、也不能盲点取消（可能已经建好）。
             return _res(
                 False, "UNVERIFIED",
-                "放置后读不到快照，无法核验科学机器；未点取消",
+                "放置后读不到快照，无法核验%s；未点取消" % cn,
                 True, t0=t0,
             )
         # 落点被传送门/建筑占住，确认键不会建出东西。点取消退出 placing 态，
@@ -4423,7 +4588,7 @@ class PlaceBuildingSkill:
         _tap(self.tap_fn, cancel_xy)
         return _res(
             False, "BLOCKED",
-            "科学机器未生成（落点可能被传送门挡住），已取消放置",
+            "%s未生成（落点可能被传送门挡住），已取消放置" % cn,
             True, delta={prefab: 0}, t0=t0,
         )
 
@@ -4469,16 +4634,21 @@ class PlaceBuildingSkill:
             out[mat] = {"bag": bag, "total": total}
         return out
 
-    def _is_confirmed_placed(self, after, before_totals, prefab):
+    def _is_confirmed_placed(self, after, before_totals, prefab,
+                            before_count=None):
         """真落地核验：只看 nearby 会把放置状态的预览幽灵当成已建成。
 
         放置确认键落点被挡/没成交时，预览实体仍在 nearby 里，但配方材料
         一分没扣（实机 Cycle 12 的假阳性）。所以有真实背包字典时要求至少
         一种配方原料减少才算落地，否则按未成交处理走挪位重试/取消闭环。
         旧轻量单测 mock 不带 inventory 键，沿用 _has_building 保持兼容。
+        木箱允许建多个：另要求 nearby 里 treasurechest 数量比放置前 +1。
         """
-        if not self._has_building(after):
+        if not self._has_building(after, prefab):
             return False
+        if prefab == "treasurechest" and before_count is not None:
+            if self._built_count(after, prefab) < int(before_count) + 1:
+                return False
         inv = after.get("inventory") if isinstance(after, dict) else None
         if not isinstance(inv, dict) or not before_totals:
             return True
@@ -4495,15 +4665,33 @@ class PlaceBuildingSkill:
                 return True
         return False
 
-    @staticmethod
-    def _has_building(full):
-        import domain_kb as D
+    def _built_count(self, full, prefab):
+        """视野里同类建筑的数量。营火按最近那台算 0/1，木箱按台数算。"""
+        if prefab == "treasurechest":
+            if not isinstance(full, dict):
+                return 0
+            return sum(
+                1 for unit in full.get("nearby") or []
+                if is_treasurechest_unit(unit)
+            )
+        return 1 if self._has_building(full, prefab) else 0
+
+    def _has_building(self, full, prefab=None):
+        """nearby 里有没有这台建筑。科学机器/营火/木箱各按自己的口径判定。"""
         if not isinstance(full, dict):
             return False
-        for unit in full.get("nearby") or []:
-            if D.is_science_machine(unit):
-                return True
-        return False
+        prefab = prefab or self.prefab
+        if prefab in ("researchlab", "researchlab2"):
+            import domain_kb as D
+            return any(D.is_science_machine(u) for u in full.get("nearby") or [])
+        if prefab == "campfire":
+            return campfire_near(full, CAMPFIRE_ACCEPT_DIST) is not None
+        if prefab == "treasurechest":
+            return any(is_treasurechest_unit(u) for u in full.get("nearby") or [])
+        return any(
+            isinstance(u, dict) and _unit_stem(u) == prefab
+            for u in full.get("nearby") or []
+        )
 
     def _shift_dest(self, base):
         """往旁边挪 3.5 格。读不到当前位置就返回 None，不乱编坐标。"""

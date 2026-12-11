@@ -625,6 +625,147 @@ class WoodcutTests(unittest.TestCase):
         self.assertEqual(home_walks, [])
 
 
+class WoodcutAnchorTests(unittest.TestCase):
+    """黑夜营火续砍：anchor_xyz + max_anchor_dist 把动作锁在 6 格光照圈内。"""
+
+    @staticmethod
+    def _fast(state):
+        return {
+            "axe_dur": state["axe"],
+            "tree_present": not state["down"],
+            "equipped": "axe",
+        }
+
+    def _full(self, state, logs=None, stumps=None):
+        return {
+            "position": [0.0, 0.0, 0.0],
+            "inventory": {"log": state["log"], "axe": 1, "shovel": 1},
+            "nearby": list(logs or []) + list(stumps or []),
+            "equipped": "axe",
+            "axe_dur": state["axe"],
+        }
+
+    def _skill(self, state, read_full):
+        taps = []
+
+        def tap(x, y=None):
+            taps.append((x, y))
+            if (x, y) == (1904, 660):
+                state["axe"] -= 1
+                if state["axe"] <= 95:
+                    state["down"] = True
+            if (x, y) == (1980, 845):
+                state["log"] += 1
+
+        class Move:
+            def __init__(self):
+                self.calls = []
+
+            def walk_to(self, pos_fn, target, arrive_dist=0.9, max_steps=8):
+                self.calls.append(tuple(target))
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        move = Move()
+        skill = SP.WoodcutSkill(
+            tap_fn=tap, read_fast_fn=lambda: self._fast(state),
+            read_full_fn=lambda: read_full(state), move_skill=move,
+            swing_sleep=0, max_batches=1, batch_swings=5,
+        )
+        return skill, taps, move
+
+    def test_only_chops_and_picks_logs_inside_circle(self):
+        state = {"axe": 100, "log": 0, "down": False}
+        logs = [
+            {"prefab": "log", "x": 2.5, "z": 0.0, "dist": 2.5},
+            {"prefab": "log", "x": 9.0, "z": 0.0, "dist": 9.0},
+        ]
+        skill, taps, move = self._skill(
+            state, lambda st: self._full(st, logs=logs if st["down"] else []),
+        )
+        snap = {
+            "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+            "equipped": "axe",
+            "axe_dur": 100,
+            "inventory": {"log": 0, "axe": 1},
+            "choppable_trees": [
+                {"id": 1, "prefab": "evergreen", "actions": [5],
+                 "dist": 2.0, "x": 2.0, "z": 0.0},
+                {"id": 2, "prefab": "evergreen", "actions": [5],
+                 "dist": 10.0, "x": 10.0, "z": 0.0},
+            ],
+        }
+        got = skill.execute(
+            snap, anchor_xyz=[0.0, 0.0, 0.0], max_anchor_dist=6.0,
+        )
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta.get("log"), 1)
+        # 只朝圈内那棵树和圈内那堆原木走，圈外的树/原木一步都不去。
+        self.assertEqual(move.calls[0], (2.0, 0.0, 0.0))
+        self.assertEqual(move.calls[1], (2.5, 0.0, 0.0))
+        self.assertEqual(len(move.calls), 2)
+        self.assertNotIn((10.0, 0.0, 0.0), move.calls)
+        self.assertNotIn((9.0, 0.0, 0.0), move.calls)
+        self.assertEqual(len([t for t in taps if t == (1904, 660)]), 5)
+
+    def test_no_tree_inside_circle_never_roams(self):
+        state = {"axe": 100, "log": 0, "down": False}
+        skill, _taps, move = self._skill(state, lambda st: self._full(st))
+        got = skill.execute(
+            {
+                "scene_kind": "sandbox",
+                "position": [0.0, 0.0, 0.0],
+                "equipped": "axe",
+                "axe_dur": 100,
+                "choppable_trees": [
+                    {"id": 2, "prefab": "evergreen", "actions": [5],
+                     "dist": 10.0, "x": 10.0, "z": 0.0},
+                ],
+            },
+            anchor_xyz=[0.0, 0.0, 0.0], max_anchor_dist=6.0,
+        )
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertIn("光照圈", got.reason)
+        # 光照锚点模式绝不漫游出圈：一步都不走。
+        self.assertEqual(move.calls, [])
+
+    def test_stump_outside_circle_is_skipped(self):
+        state = {"axe": 100, "log": 0, "down": False}
+        stumps = [
+            {"prefab": "evergreen_stump", "actions": [11], "x": 3.0, "z": 0.0},
+            {"prefab": "evergreen_stump", "actions": [11], "x": 9.0, "z": 0.0},
+        ]
+        skill, _taps, move = self._skill(
+            state, lambda st: self._full(st, stumps=stumps),
+        )
+
+        class _Equip:
+            def execute(self, prefab, snap=None, **kwargs):
+                if isinstance(snap, dict):
+                    snap["equipped"] = {"prefab": prefab, "dur": 50}
+                return SB.SkillResult(True, "OK", {}, 0.0, "换铲", False)
+
+        skill.equip_skill = _Equip()
+        got = skill.execute(
+            {
+                "scene_kind": "sandbox",
+                "position": [0.0, 0.0, 0.0],
+                "equipped": "axe",
+                "axe_dur": 100,
+                "inventory": {"log": 0, "axe": 1, "shovel": 1},
+                "choppable_trees": [
+                    {"id": 1, "prefab": "evergreen", "actions": [5],
+                     "dist": 2.0, "x": 2.0, "z": 0.0},
+                ],
+            },
+            anchor_xyz=[0.0, 0.0, 0.0], max_anchor_dist=6.0,
+        )
+        # mock 的交互点会把原木数 +1，这里只关心走位：圈内树桩挖了，圈外那根绝不追。
+        self.assertIn((3.0, 0.0, 0.0), move.calls)
+        self.assertNotIn((9.0, 0.0, 0.0), move.calls)
+
+
 class NightHoldTests(unittest.TestCase):
     def test_low_torch_crafts_then_equips(self):
         calls = []
@@ -1163,6 +1304,55 @@ class Phase7bCoordsTests(unittest.TestCase):
         )
         self.assertIsNone(SP._craft_path("boards", "sandbox"))
         self.assertEqual(SP.LOGS_PER_BOARD, 4)
+
+
+class Phase7cCoordsTests(unittest.TestCase):
+    """2026-12-11 实机点验的营火/建筑分类/木箱坐标。"""
+
+    @staticmethod
+    def _table():
+        with open(os.path.join(ROOT, "config", "coords.json"), encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_campfire_and_town_coords_verified_and_pixel_exact(self):
+        table = self._table()
+        expect = {
+            "craft_slot_campfire": (1660, 108),
+            "craft_cat_town": (2072, 865),
+            "craft_slot_treasurechest": (1660, 108),
+        }
+        for key, (x, y) in expect.items():
+            ent = table.get(key)
+            self.assertIsInstance(ent, dict, key)
+            self.assertIs(ent.get("verified"), True, key)
+            self.assertEqual(
+                (int(round(float(ent["xf"]) * 2400)),
+                 int(round(float(ent["yf"]) * 1080))),
+                (x, y), key,
+            )
+            self.assertIn("2026-12-11", ent.get("note", ""), key)
+
+    def test_craft_paths_and_chinese_names(self):
+        self.assertEqual(
+            SP.CRAFT_CATEGORY["campfire"],
+            ("craft_tab_fire", "craft_cat_light", "craft_slot_campfire"),
+        )
+        self.assertEqual(
+            SP.CRAFT_CATEGORY_SANDBOX["campfire"],
+            ("craft_tab_fire_sandbox", "craft_cat_light", "craft_slot_campfire"),
+        )
+        self.assertEqual(
+            SP.CRAFT_CATEGORY["treasurechest"],
+            ("craft_tab_fire", "craft_cat_town", "craft_slot_treasurechest"),
+        )
+        # 木箱只在家园造，沙盒表里绝不能有它。
+        self.assertIsNone(SP.CRAFT_CATEGORY_SANDBOX.get("treasurechest"))
+        self.assertEqual(SP._CRAFT_CN["campfire"], "营火")
+        self.assertEqual(SP._CRAFT_CN["treasurechest"], "木箱")
+        self.assertEqual(SP.CRAFT_RECIPES["campfire"], {"cutgrass": 3, "log": 2})
+        self.assertEqual(SP.CRAFT_RECIPES["treasurechest"], {"boards": 3})
+        # 红线不回归：付费地皮入口永久 false。
+        self.assertIs(self._table()["craft_slot_6"]["verified"], False)
 
 
 class BagSurplusTests(unittest.TestCase):

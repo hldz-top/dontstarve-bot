@@ -76,6 +76,14 @@ _TORCH_RELIGHT = 35
 _NIGHT_ROAM_MIN_TORCH = 55
 # 走完一段前沿后手里还 >50% 才顺手捡 1 件；捡料时火把也在烧，一步一停。
 _NIGHT_SWEEP_MIN_TORCH = 50
+# 黑夜安全营火续砍：营火 6 格光照是安全绳，砍树/捡木/挖根都不出圈。
+_CAMPFIRE_LIGHT_DIST = 6.0
+# 原地生火前要求玩家 6.5 格内至少 2 棵可砍活树，生完火才有得砍。
+_CAMPFIRE_BUILD_TREE_DIST = 6.5
+# 三条身体门槛。血量读不到一律不放行；理智/饥饿读到低于门槛才拦。
+_CAMPFIRE_MIN_HP = 110
+_CAMPFIRE_MIN_SANITY = 60
+_CAMPFIRE_MIN_HUNGER = 50
 # 一次快读掉这么多血就按“被咬中”处理，走一半也要停。
 _ACUTE_HP_DROP = 10
 # 走路时每 2 步、且距上次 ≥3 秒，才全量刷一次 nearby。
@@ -292,6 +300,18 @@ def _has_axe(obs):
         if waterline.carried_count(obs, name) > 0:
             return True
     return False
+
+
+def _has_usable_torch(obs):
+    """随身（手里/背包/快捷栏）有没有一根能点着的火把。
+
+    营火续砍时必须留底：营火一灭就要能立刻把火把举回来防查理。
+    """
+    if not isinstance(obs, dict):
+        return False
+    if waterline.carried_count(obs, "torch") > 0:
+        return True
+    return _equipped_prefab(obs) == "torch"
 
 
 def _has_shovel(obs):
@@ -583,6 +603,8 @@ class Cerebellum(object):
         self._night_prev_hp = None
         # 夜探中标记：走一半的中断复查只放 R0，绝不从 _walk 里递归回 _night_hold。
         self._night_roam_active = False
+        # 本夜原地生火失败/营火消失后不再重复生火，避免整夜反复开面板空耗。
+        self._night_campfire_no_build = False
         try:
             self.night_poll_s = float(night_poll_s or 0.0)
         except (TypeError, ValueError):
@@ -2177,7 +2199,14 @@ class Cerebellum(object):
             if self._pre_roam_relight(obs, skill):
                 return
             roamed = False
-            if self._can_night_roam(obs):
+            # 安全营火续砍优先于无产出夜探：有活火/能就地生火就先砍圈内树。
+            # 门禁不过或有风险时保持原样回退夜探/守夜，不改变旧行为。
+            camping = False
+            if self._can_night_campfire_chop(obs):
+                camping = True
+                if self._night_campfire_chop_step(obs, skill):
+                    return
+            if not camping and self._can_night_roam(obs):
                 roamed = True
                 before = skill_pack._as_xz(obs.get("position"))
                 if self._night_roam_step(obs, skill):
@@ -2196,8 +2225,248 @@ class Cerebellum(object):
                 if phase:
                     obs["time_phase"] = phase
             if phase == "day":
+                # 天亮重置「本夜不再生火」，下一夜还能重新点营火。
+                self._night_campfire_no_build = False
                 self._sheath_torch_at_dawn(obs)
                 return
+
+    def _campfire_anchor(self, obs):
+        """玩家 6 格内最近的在燃营火。没有就 None。"""
+        got = skill_pack.campfire_near(obs, _CAMPFIRE_LIGHT_DIST)
+        return got[0] if got is not None else None
+
+    def _campfire_alive(self, obs, anchor_xyz):
+        """锚点那颗营火还在不在。按坐标认，不按「离玩家 6 格」认。
+
+        砍完一棵树玩家可能已经贴到光圈边缘，拿距离重新判会把还在烧的营火
+        当成消失，白白收斧跑回火边。
+        """
+        if not isinstance(obs, dict) or anchor_xyz is None:
+            return False
+        for unit in obs.get("nearby") or []:
+            if not skill_pack.is_live_campfire(unit):
+                continue
+            dist = skill_pack._xz_dist(anchor_xyz, skill_pack._xyz(unit))
+            if dist is not None and dist <= 1.5:
+                return True
+        return False
+
+    def _campfire_trees(self, obs, anchor_xz, radius):
+        """光照锚点 radius 格内可安全砍的活树：非 twiggy、非危险区、非墙后。"""
+        if not isinstance(obs, dict) or anchor_xz is None:
+            return []
+        try:
+            limit = float(radius)
+        except (TypeError, ValueError):
+            return []
+        now = self._now()
+        cur = skill_pack._as_xz(obs.get("position"))
+        out = []
+        for unit in skill_pack.safe_choppable_trees(obs):
+            if "twiggy" in str(unit.get("prefab") or "").lower():
+                continue
+            xyz = skill_pack._xyz(unit)
+            dist = skill_pack._xz_dist(anchor_xz, xyz) if xyz else None
+            if dist is None or dist > limit + 1e-9:
+                continue
+            if xyz and self.walls is not None and hasattr(self.walls, "is_blocked"):
+                try:
+                    if self.walls.is_blocked(cur, xyz, now):
+                        continue
+                except Exception:
+                    pass
+            out.append(unit)
+        return out
+
+    def _campfire_build_ready(self):
+        """营火配方行与放置确认键都实机验证过才允许开面板。"""
+        if self.coords is None:
+            return False
+        for key in ("craft_slot_campfire", "btn_place_confirm"):
+            ok, _xy = skill_pack._verified_xy(self.coords, key)
+            if not ok:
+                return False
+        return True
+
+    def _can_night_campfire_chop(self, obs):
+        """黑夜安全营火续砍的硬门禁。任意一条不满足就 False，回退旧守夜/夜探。
+
+        安全线一条都不降：健康血线 + 理智/饥饿下限 + 无 R0 + 背包有空格 +
+        有斧 + 随时能把火把举回来 + 圈内有树（或材料够就地生火）。
+        """
+        if not isinstance(obs, dict):
+            return False
+        if obs.get("scene_kind") != "sandbox" or self.move_skill is None:
+            return False
+        hp = _num(obs.get("hp", obs.get("health")))
+        if hp is None or hp < _CAMPFIRE_MIN_HP:
+            return False
+        sanity = _num(obs.get("sanity"))
+        if sanity is not None and sanity < _CAMPFIRE_MIN_SANITY:
+            return False
+        hunger = _num(obs.get("hunger"))
+        if hunger is not None and hunger < _CAMPFIRE_MIN_HUNGER:
+            return False
+        # 0 敌怪、无 R0。有怪贴脸时直接回退旧守夜/撤离，绝不站怪身边砍树。
+        if self._walk_abort_reason(obs) is not None:
+            return False
+        free = _free_slots(obs)
+        if free is not None and free < 1:
+            return False
+        if not _has_axe(obs):
+            return False
+        # 备用火把是底线：营火一灭必须能立刻举火把，否则这片林子不进。
+        if not _has_usable_torch(obs):
+            return False
+        pos = skill_pack._xyz_pos(obs.get("position"))
+        if pos is None:
+            return False
+        near = skill_pack.campfire_near(obs, _CAMPFIRE_LIGHT_DIST)
+        if near is not None:
+            # 已有活火：营火 6 格内至少有 1 棵可砍活树。
+            self._night_campfire_no_build = False
+            anchor = skill_pack._xyz(near[0])
+            return bool(self._campfire_trees(obs, anchor, _CAMPFIRE_LIGHT_DIST))
+        if self._night_campfire_no_build:
+            # 本夜已经试过生火且失败/火灭了：不再重复开面板空耗。
+            return False
+        if not self._campfire_build_ready():
+            # 离线未提供 coords、或营火/放置键未验证：绝不盲点。
+            return False
+        if waterline.carried_count(obs, "cutgrass") < 3:
+            return False
+        if waterline.carried_count(obs, "log") < 2:
+            return False
+        # 原地生火：玩家 6.5 格内至少 2 棵可砍活树，生完才有得砍。
+        return len(self._campfire_trees(obs, pos, _CAMPFIRE_BUILD_TREE_DIST)) >= 2
+
+    def _night_campfire_chop_step(self, obs, night_skill):
+        """营火圈内砍 1 棵树。True=守夜收摊，False=继续守夜轮询。
+
+        生火失败本夜不再重试；每次砍完立即全量复检，营火消失/圈内无树/背包满
+        或掉血风险都先把火把举回来，绝不摸黑站着。
+        """
+        fire_xyz = None
+        fire = self._campfire_anchor(obs)
+        if fire is not None:
+            fire_xyz = skill_pack._xyz(fire)
+        if fire_xyz is None:
+            if not self._place_night_campfire(obs):
+                self._night_campfire_no_build = True
+                self._night_relight_or_escape(obs, night_skill)
+                return True
+            fire = self._campfire_anchor(obs)
+            fire_xyz = skill_pack._xyz(fire) if fire is not None else None
+            if fire_xyz is None:
+                # 造了没落地：本夜不再重复生火，立刻举回火把。
+                self._night_campfire_no_build = True
+                self._night_relight_or_escape(obs, night_skill)
+                return True
+        # 以营火 XZ 为锚点，只砍 6 格光照圈内的 1 棵树（圈外绝不漫游）。
+        wood = _skill(self.registry, "woodcut")
+        result = _call_chop(
+            wood, obs, dig_stump=False,
+            anchor_xyz=fire_xyz, max_anchor_dist=_CAMPFIRE_LIGHT_DIST,
+        )
+        # 每次砍完立即强制复检：先重读全量，再查血量/敌怪/时间。
+        fresh = self._observe(force=True)
+        if isinstance(fresh, dict) and fresh:
+            obs = self._merge_obs(obs, fresh)
+        self._note_chop_drop(obs, result)
+        scene = obs.get("scene_kind")
+        if (scene and scene != "sandbox") or obs.get("in_world") is False:
+            # 被撤离/回城/掉线加载：立刻收摊，不在家园或加载界面动火。
+            return True
+        if self._sync_night_phase(obs) == "day":
+            # 天亮了：收斧结束守夜，下一夜重新允许点营火。
+            self._night_campfire_no_build = False
+            self._sheath_torch_at_dawn(obs)
+            return True
+        if self._check_r0_only(obs) is not None:
+            # R0 已经自己跑完撤离/反杀/停手，别再举一次火把打断它。
+            return True
+        if self._night_campfire_risk(obs):
+            # 掉血/低血：先把火把举回来；举不回来就立刻撤离保命。
+            self._night_relight_or_escape(obs, night_skill)
+            return True
+        if not self._campfire_alive(obs, fire_xyz):
+            # 营火没了：本夜不再重复生火，反正火把已经举起来。
+            self._night_campfire_no_build = True
+            self._night_relight_or_escape(obs, night_skill)
+            return False
+        trees = self._campfire_trees(obs, fire_xyz, _CAMPFIRE_LIGHT_DIST)
+        free = _free_slots(obs)
+        if not trees or (free is not None and free < 1):
+            # 圈内砍空或背包塞满：收斧举火把，原地守到天亮。
+            self._night_relight_or_escape(obs, night_skill)
+            return False
+        return False
+
+    def _place_night_campfire(self, obs):
+        """就地生营火。place_building 成功后必须全量重读确认真的在 6 格内。"""
+        skill = _skill(self.registry, "place_building")
+        if skill is None:
+            return False
+        got = _call(
+            skill, "execute", snap=obs,
+            prefab="campfire", allow_sandbox=True,
+        )
+        if not _ok(got):
+            return False
+        fresh = self._observe(force=True)
+        if isinstance(fresh, dict) and fresh:
+            self._merge_obs(obs, fresh)
+        return self._campfire_anchor(obs) is not None
+
+    def _night_relight_or_escape(self, obs, night_skill):
+        """收斧后立刻把火把举回来。举不回来就立刻撤离，绝不摸黑站着。"""
+        got = _call(night_skill, "execute", snap=obs)
+        if got is None or not _ok(got):
+            self._escape(obs)
+            return False
+        self._adopt(obs, force=True)
+        return True
+
+    def _note_chop_drop(self, obs, result):
+        """把 WoodcutSkill 的掉血补进观测：被啃一口要立刻反应，不等下一份快照。"""
+        if not isinstance(obs, dict):
+            return
+        delta = _delta(result)
+        hp = _num(delta.get("hp"))
+        drop = _num(delta.get("hp_drop"))
+        if hp is not None:
+            now = _num(obs.get("hp", obs.get("health")))
+            if now is None or hp < now:
+                obs["hp"] = hp
+        if drop is not None and drop > 0:
+            obs["hp_drop"] = drop
+
+    def _sync_night_phase(self, obs):
+        """本机轮盘相位写回 obs。读不到轮盘就退回 obs 里已有的 time_phase。"""
+        clock = self._clock_only()
+        if isinstance(clock, dict):
+            if isinstance(obs, dict):
+                obs["clock"] = clock
+                phase = clock.get("phase")
+                if phase:
+                    obs["time_phase"] = phase
+            return str(clock.get("phase") or "")
+        return _phase_of(obs)
+
+    def _night_campfire_risk(self, obs):
+        """砍完复检的掉血风险。R0（敌怪/死亡）由调用方先单独跑，避免重复动作。"""
+        if not isinstance(obs, dict):
+            return True
+        hp = _num(obs.get("hp", obs.get("health")))
+        if hp is not None and hp <= _NIGHT_HP:
+            return True
+        base = self._night_prev_hp
+        drop = _num(obs.get("hp_drop"))
+        if drop is None and hp is not None and base is not None:
+            drop = base - hp
+        if drop is not None and drop >= _NIGHT_DROP_ABORT:
+            return True
+        return False
 
     def _can_night_roam(self, obs):
         """夜探前置全过才出门：手里真举着健康火把、有余量、血厚、没有 R0。
@@ -2338,6 +2607,8 @@ class Cerebellum(object):
         全盲的突发掉血也直接读条（中轻伤不知道谁咬的，盲跑 15 格容易撞进怪怀里）；
         只有掉血 ≥40 才按树精重拍特征先拉开 15 格，防连拍。
         """
+        # 撤离等于这一夜结束：下一夜重新评估能不能原地生营火。
+        self._night_campfire_no_build = False
         params = _reflex_params(act)
         urgent = self._urgent_escape_now(obs, act)
         fled = False
