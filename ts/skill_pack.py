@@ -60,6 +60,9 @@ WOOD_DANGER_RADIUS = 10.0
 # 砍树途中痛觉红线：hp 掉到 60 以下、一次掉 10 点、或已经死了，立刻中断保命。
 WOOD_HP_RED = 60.0
 WOOD_HP_DROP = 10.0
+# 黑夜营火续砍（anchor 模式）单独收紧到 4 点：穿木甲挨猎犬一口只掉 4 血，
+# 白天那 10 点阈值要等挨两三口才停，砍一棵树就多挨好几口。白天非锚点不变。
+WOOD_ANCHOR_HP_DROP = 4.0
 # 树倒后倒地动画约 0.9s 才把圆木吐到地上。这之前视野里只有松果，
 # 急着捡会先点松果，然后误判「树倒了但背包圆木没有增加」。
 WOOD_LOG_FALL_S = 0.9
@@ -2026,6 +2029,9 @@ class WoodcutSkill:
         dur_start = dur_after_equip if dur_after_equip is not None else _axe_dur(snap)
         dur_now = dur_start
         hp_start = _hp_of(snap)
+        # 黑夜营火续砍挨咬只掉 4 血/口，阈值必须比白天低，否则一整棵树砍完
+        # 才收斧。白天仍用 WOOD_HP_DROP=10，旧单测与旧行为不变。
+        hp_drop_abort = WOOD_ANCHOR_HP_DROP if anchor is not None else WOOD_HP_DROP
         swings = 0
         tree_up = True
         full_timeout = None
@@ -2043,7 +2049,7 @@ class WoodcutSkill:
             if hp_now is not None and (
                 hp_now <= 0
                 or hp_now <= WOOD_HP_RED
-                or (hp_start is not None and hp_start - hp_now >= WOOD_HP_DROP)
+                or (hp_start is not None and hp_start - hp_now >= hp_drop_abort)
             ):
                 hp_drop = max(0.0, (hp_start - hp_now) if hp_start is not None else 0.0)
                 return _res(

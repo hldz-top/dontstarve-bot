@@ -634,6 +634,7 @@ class WoodcutAnchorTests(unittest.TestCase):
             "axe_dur": state["axe"],
             "tree_present": not state["down"],
             "equipped": "axe",
+            "hp": state.get("hp", 140),
         }
 
     def _full(self, state, logs=None, stumps=None):
@@ -672,6 +673,51 @@ class WoodcutAnchorTests(unittest.TestCase):
             swing_sleep=0, max_batches=1, batch_swings=5,
         )
         return skill, taps, move
+
+    def test_anchor_mode_aborts_swing_on_four_hp_drop(self):
+        """黑夜营火续砍穿木甲挨猎犬一口只掉 4 血，必须当批收斧。"""
+        state = {"axe": 100, "log": 0, "down": False, "hp": 136}
+        skill, taps, _move = self._skill(state, lambda st: self._full(st))
+        snap = {
+            "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+            "equipped": "axe",
+            "axe_dur": 100,
+            "hp": 140,
+            "inventory": {"log": 0, "axe": 1},
+            "choppable_trees": [
+                {"id": 1, "prefab": "evergreen", "actions": [5],
+                 "dist": 2.0, "x": 2.0, "z": 0.0},
+            ],
+        }
+        got = skill.execute(
+            snap, anchor_xyz=[0.0, 0.0, 0.0], max_anchor_dist=6.0,
+        )
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "UNDER_ATTACK")
+        self.assertEqual(got.delta.get("hp_drop"), 4)
+        # 第一批 5 刀砍完立刻停，交回小脑逃生，不再挥第二批。
+        self.assertEqual(len([t for t in taps if t == (1904, 660)]), 5)
+
+    def test_day_mode_keeps_ten_hp_drop_threshold(self):
+        """白天非锚点仍是 10 点阈值：4 点擦伤不打断砍树。"""
+        state = {"axe": 100, "log": 0, "down": False, "hp": 136}
+        skill, taps, _move = self._skill(state, lambda st: self._full(st))
+        snap = {
+            "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+            "equipped": "axe",
+            "axe_dur": 100,
+            "hp": 140,
+            "inventory": {"log": 0, "axe": 1},
+            "choppable_trees": [
+                {"id": 1, "prefab": "evergreen", "actions": [5],
+                 "dist": 2.0, "x": 2.0, "z": 0.0},
+            ],
+        }
+        got = skill.execute(snap)
+        self.assertNotEqual(got.code, "UNDER_ATTACK")
+        self.assertEqual(len([t for t in taps if t == (1904, 660)]), 5)
 
     def test_only_chops_and_picks_logs_inside_circle(self):
         state = {"axe": 100, "log": 0, "down": False}

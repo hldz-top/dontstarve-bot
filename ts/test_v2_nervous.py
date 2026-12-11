@@ -3185,6 +3185,102 @@ class V2R6FixTests(unittest.TestCase):
         self.assertGreaterEqual(hip.stats["escapes"], 1)
         self.assertEqual(night.calls, [])
 
+    def test_night_poll_aborts_on_armored_hound_cumulative_drop(self):
+        """穿木甲挨猎犬一口只掉 4 血：滚动基准永远够不到 6，累计 8 必须逃生。"""
+
+        class Sens(object):
+            def __init__(self):
+                self.hp = 136
+
+            def read_fast(self):
+                return {
+                    "scene_kind": "sandbox", "in_world": True,
+                    "hp": self.hp, "equipped": {"prefab": "torch", "dur": 80},
+                }
+
+            def observe(self, force=False, **kwargs):
+                raise AssertionError("累计掉血不该再等全量轮询")
+
+        night = _FnSkill(name="night_hold")
+        escape = _FnSkill(name="escape_home")
+        sens = Sens()
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hippocampus.Hippocampus(path=False),
+            _Reg(**{"night_hold": night, "escape_home": escape}),
+            now_fn=lambda: 1000.0, night_poll_s=0.0,
+        )
+        # 进夜基准 140：第 1 轮 136 只累计 -4，不到 8，不逃。
+        cb._night_prev_hp = 140
+        cb._night_peak_hp = 140
+        obs = {
+            "scene_kind": "sandbox", "in_world": True, "hp": 140,
+            "position": [0.0, 0.0, 0.0], "equipped": None,
+        }
+        self.assertFalse(cb._night_poll_abort(obs, night, poll_idx=0))
+        self.assertEqual(escape.calls, [])
+        self.assertEqual(cb._night_prev_hp, 136)
+        self.assertEqual(cb._night_peak_hp, 140)
+        # 第 2 轮 132：单次仍只掉 4，但本夜累计 -8，必须立刻中止守夜。
+        sens.hp = 132
+        self.assertTrue(cb._night_poll_abort(obs, night, poll_idx=1))
+        self.assertEqual(len(escape.calls), 1)
+        self.assertEqual(escape.calls[0][0], "escape_home")
+        self.assertEqual(obs["hp"], 132)
+        self.assertEqual(obs["hp_drop"], 8)
+        # 峰值只升不降：不能被当前 132 拉低，否则下一口又会重新算。
+        self.assertEqual(cb._night_peak_hp, 140)
+
+    def test_night_poll_ignores_single_scratch_under_cumulative_threshold(self):
+        """偶发一次擦伤 140→136 后再不掉血：累计 -4 < 8，不许误逃。"""
+
+        class Sens(object):
+            def __init__(self):
+                self.hp = 136
+
+            def read_fast(self):
+                return {
+                    "scene_kind": "sandbox", "in_world": True,
+                    "hp": self.hp, "equipped": {"prefab": "torch", "dur": 80},
+                }
+
+            def observe(self, force=False, **kwargs):
+                raise AssertionError("不该等到全量轮询")
+
+        night = _FnSkill(name="night_hold")
+        escape = _FnSkill(name="escape_home")
+        sens = Sens()
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hippocampus.Hippocampus(path=False),
+            _Reg(**{"night_hold": night, "escape_home": escape}),
+            now_fn=lambda: 1000.0, night_poll_s=0.0,
+        )
+        cb._night_prev_hp = 140
+        cb._night_peak_hp = 140
+        obs = {
+            "scene_kind": "sandbox", "in_world": True, "hp": 140,
+            "position": [0.0, 0.0, 0.0], "equipped": None,
+        }
+        # 140 → 136 之后血量稳住在 136，连跑三轮都不该触发。
+        for idx in (0, 1, 2):
+            self.assertFalse(cb._night_poll_abort(obs, night, poll_idx=idx), idx)
+        self.assertEqual(escape.calls, [])
+        self.assertEqual(cb._night_peak_hp, 140)
+        self.assertNotIn("hp_drop", obs)
+
+    def test_night_campfire_risk_stops_on_armored_hound_cumulative_drop(self):
+        """营火续砍：一口 4 血不算风险，累计两口 8 血立刻停砍举火/撤离。"""
+        cb = muscle_memory.Cerebellum(
+            None, reflex_shield.ReflexShield(), hippocampus.Hippocampus(path=False),
+            _Reg(), now_fn=lambda: 1000.0, night_poll_s=0.0,
+        )
+        cb._night_prev_hp = 140
+        cb._night_peak_hp = 140
+        # 第一口：滚动基准与累计都只有 4，不收斧。
+        self.assertFalse(cb._night_campfire_risk({"hp": 136, "hp_drop": 4}))
+        self.assertEqual(cb._night_peak_hp, 140)
+        # 第二口：滚动基准（4）不够 6，靠累计 -8 触发。
+        self.assertTrue(cb._night_campfire_risk({"hp": 132, "hp_drop": 4}))
+
     def test_night_poll_ignores_slow_hunger_drop(self):
         class Sens(object):
             def __init__(self):

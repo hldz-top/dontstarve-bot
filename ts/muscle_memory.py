@@ -68,6 +68,10 @@ _NIGHT_HP = 60
 # 守夜快读一次掉这么多血就按“被拍中”处理，立刻撤离。穿木甲被鱼人/蜘蛛/触手
 # 拍一下也要掉 6~12 血；黑夜饥饿每秒只掉约 1 血，不会误触发。
 _NIGHT_DROP_ABORT = 6
+# 穿木甲挨猎犬一口只掉 4 血（20 × 0.2），单次永远够不到 6。滚动基准每轮又被
+# 当前低血覆盖，140 → 136 → 132 会一路磨到护甲碎裂。这里另记一个只升不降的
+# 本夜峰值血量，累计掉 2 口的 8 血就必须逃生。
+_NIGHT_CUMULATIVE_DROP_ABORT = 8
 # 续火把红线 35%：一次换装约 6 秒，火焰每秒掉约 1.3%，35% 还留 ~26 秒。
 # 等到 25% 再换，换装期间就有熄火挨查理的风险。
 _TORCH_RELIGHT = 35
@@ -601,6 +605,9 @@ class Cerebellum(object):
         self._walk_abort = None
         # 守夜快读的滚动血量基准：两次轮询之间被拍掉的血不能被下一次快读吞掉。
         self._night_prev_hp = None
+        # 本夜只升不降的血量峰值。滚动基准会被当前低血覆盖，穿木甲挨猎犬一口
+        # 只掉 4 血时单次阈值永远不触发，必须拿峰值算本夜累计掉血。
+        self._night_peak_hp = None
         # 夜探中标记：走一半的中断复查只放 R0，绝不从 _walk 里递归回 _night_hold。
         self._night_roam_active = False
         # 本夜原地生火失败/营火消失后不再重复生火，避免整夜反复开面板空耗。
@@ -2207,6 +2214,8 @@ class Cerebellum(object):
             self._adopt(obs, force=True)
         # 守夜轮询的血量基准：拿进夜前这一帧的 hp，之后每次快读滚动更新。
         self._night_prev_hp = _num(obs.get("hp", obs.get("health")))
+        # 累计掉血的参照点必须是进夜时的血量，不能跟着滚动基准一起被拉低。
+        self._night_peak_hp = self._night_prev_hp
         for _i in range(self.max_night_polls):
             if self._night_poll_abort(obs, skill, poll_idx=_i):
                 return
@@ -2475,11 +2484,28 @@ class Cerebellum(object):
         hp = _num(obs.get("hp", obs.get("health")))
         if hp is not None and hp <= _NIGHT_HP:
             return True
+        # 砍树期间峰值也要跟着刷新：进夜以后一直砍、没走守夜轮询时，峰值就停在
+        # 进夜那帧，累计掉血才有个不动的锚。
+        if hp is not None:
+            if self._night_peak_hp is None:
+                self._night_peak_hp = (
+                    self._night_prev_hp
+                    if self._night_prev_hp is not None else hp
+                )
+            if hp > self._night_peak_hp:
+                self._night_peak_hp = hp
         base = self._night_prev_hp
         drop = _num(obs.get("hp_drop"))
         if drop is None and hp is not None and base is not None:
             drop = base - hp
         if drop is not None and drop >= _NIGHT_DROP_ABORT:
+            return True
+        if (
+            hp is not None
+            and self._night_peak_hp is not None
+            and (self._night_peak_hp - hp) >= _NIGHT_CUMULATIVE_DROP_ABORT
+        ):
+            # 穿木甲挨两口猎犬累计 8 血：滚动基准每口只看到 4，这里兜住。
             return True
         return False
 
@@ -3118,7 +3144,8 @@ class Cerebellum(object):
         快读真的给了装备（离线 mock）时仍立即判断。
 
         穿木甲被鱼人/蜘蛛/触手拍一下只掉 6~12 血，等 hp<=60 才反应往往已经护甲
-        碎裂、血线直接见底。这里用滚动基准 prev_hp 抓单次掉血，并给全量轮询补上
+        碎裂、血线直接见底。这里用滚动基准 prev_hp 抓单次掉血，再用只升不降的
+        本夜峰值抓累计掉血（穿木甲挨猎犬一口只有 4 血），并给全量轮询补上
         R0 敌怪检查：黑夜里有 merm/spider/hound/leif 走近就立刻撤。
         """
         fast = self._read_fast()
@@ -3140,15 +3167,32 @@ class Cerebellum(object):
             base = _num(obs.get("hp", obs.get("health")))
         if hp is not None:
             self._night_prev_hp = hp
-        if hp is not None and base is not None and (base - hp) >= _NIGHT_DROP_ABORT:
+        # 峰值只升不降：滚动基准被当前低血覆盖后，穿木甲挨猎犬一口 4 血就再也
+        # 凑不满单次阈值。这里记住本夜最高血量，用累计掉血兜底。
+        if self._night_peak_hp is None:
+            self._night_peak_hp = base if base is not None else hp
+        if hp is not None and hp > self._night_peak_hp:
+            self._night_peak_hp = hp
+        drop = None
+        if hp is not None and base is not None:
             drop = base - hp
+        cumulative = None
+        if hp is not None and self._night_peak_hp is not None:
+            cumulative = self._night_peak_hp - hp
+        if (
+            (drop is not None and drop >= _NIGHT_DROP_ABORT)
+            or (cumulative is not None
+                and cumulative >= _NIGHT_CUMULATIVE_DROP_ABORT)
+        ):
+            # 单次突发和本夜累计哪个先到都算被拍中，报大的那个数给复盘用。
+            hit = max(drop or 0, cumulative or 0)
             hold = obs if isinstance(obs, dict) else {}
             hold["hp"] = hp
-            hold["hp_drop"] = drop
+            hold["hp_drop"] = hit
             self._escape(hold, act={
                 "rule_id": "R0", "action": "escape_home",
-                "params": {"hp_drop": drop},
-                "reason": "黑夜守夜突发掉血 -%s" % drop,
+                "params": {"hp_drop": hit},
+                "reason": "黑夜守夜突发掉血 -%s" % hit,
             })
             return True
         if hp is not None and hp <= _NIGHT_HP:
