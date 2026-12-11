@@ -1844,6 +1844,11 @@ class Cerebellum(object):
                 if self.rest_poll_s > 0:
                     time.sleep(self.rest_poll_s)
             obs = self._observe(force=True) or obs
+        # 回城整备完手里还举着火把，下一趟下沙盒会一路空烧耐久（实机第 12→13 轮：
+        # 夜里举火把守完直接撤离回家，没走天亮收火把，第 14 轮白天进门照样白烧）。
+        # 家园没有黑夜威胁，收火把恒安全；缺斧/缺 equip 科技时 _sheath_torch 静默失败。
+        if _equipped_prefab(obs) == "torch":
+            self._sheath_torch(obs, force_refresh=False)
         if self.hippocampus is not None:
             self.hippocampus.mark_waterline_audit(self._now())
         return self._finish(
@@ -2013,6 +2018,16 @@ class Cerebellum(object):
             return self._finish("travel", False, "BLOCKED", "未知目的地 %s" % dest)
         self._invalidate()
         if _ok(got):
+            if dest == "sandbox":
+                # 落地后重读一次：上一趟夜里撤离时手上的火把会原样带到白天。
+                self._adopt(obs, force=True)
+                if (
+                    _phase_of(obs) not in ("night", "imminent_night")
+                    and _equipped_prefab(obs) == "torch"
+                ):
+                    # 白天/黄昏进门就收火把换斧头，别扛着燃烧的火把在树旁空烧耐久。
+                    # 黑夜/临夜绝不收：收火把等于喂查理，耐久烧光也比熄火强。
+                    self._sheath_torch(obs, force_refresh=False)
             return self._finish(
                 "travel", True, "DONE", _reason(got) or ("前往 %s" % dest),
                 delta=_delta(got),

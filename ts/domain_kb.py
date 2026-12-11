@@ -509,7 +509,8 @@ ATTACK_ACTION_ID = 6
 PASSIVE_CREATURES = frozenset({
     "crow", "robin", "robin_winter", "canary", "puffin", "butterfly", "rabbit",
     "beefalo", "babybeefalo", "pigman", "bunnyman", "chester", "hutch", "perd",
-    "catcoon", "mole", "koalefant_summer", "koalefant_winter", "glommer",
+    "catcoon", "catcooman", "mole", "koalefant_summer", "koalefant_winter",
+    "glommer",
     "mandrake", "smallbird", "teenbird", "lightninggoat", "penguin", "bee",
 })
 # 纯视觉暗影特效：饥荒里不攻击玩家，贴脸也只是画面抖动，绝不触发逃跑。

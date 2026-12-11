@@ -2704,7 +2704,9 @@ def _xyz_pos(pos):
 # 营火/石头营火是夜里的光源锚点。灰烬、熄灭、放置预览幽灵都不是能续砍的活火。
 CAMPFIRE_PREFABS = ("campfire", "firepit")
 CAMPFIRE_DEAD_KEYS = ("ash", "burnt", "burned", "extinguish", "coldfire")
-TREASURECHEST_PREFABS = ("treasurechest",)
+# 家园木箱实机 prefab 是带下划线的 treasure_chest（cls=UnitHome），
+# 早期笔记写成不带下划线的 treasurechest，两种写法都要认。
+TREASURECHEST_PREFABS = ("treasurechest", "treasure_chest")
 # 营火光照安全绳：砍树/捡木都不许走出 6 格光圈。放置后的验收半径略放到 6.5。
 CAMPFIRE_SAFE_DIST = 6.0
 CAMPFIRE_ACCEPT_DIST = 6.5

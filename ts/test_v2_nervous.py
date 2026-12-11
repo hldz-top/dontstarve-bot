@@ -11472,5 +11472,150 @@ class GatherUpgradeMaterialsMacroTests(unittest.TestCase):
         self.assertEqual(got.delta["collected"], {"carrot": 1})
 
 
+class TorchSheathOnPitstopAndTravelTests(unittest.TestCase):
+    """实机第 12~16 轮：夜里举火把守完直接撤离回家，没走天亮 `_sheath_torch_at_dawn`。
+
+    第 14 轮白天再下沙盒时手里还举着那根燃烧的火把，一路空烧耐久，还在树旁
+    显示「点燃」。两处兜底：回城整备完收火把；白天/黄昏进沙盒落地就收火把。
+    黑夜/临夜绝不收——收火把等于喂查理，烧光耐久也比熄火强。
+    """
+
+    def _equip(self):
+        class _Equip(object):
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, prefab, snap=None, **kwargs):
+                self.calls.append(prefab)
+                if isinstance(snap, dict):
+                    snap["equipped"] = {"prefab": prefab, "dur": 40}
+                return _res(reason="换上 %s" % prefab)
+
+        return _Equip()
+
+    @staticmethod
+    def _enter(snap=None, **kwargs):
+        if isinstance(snap, dict):
+            snap["scene_kind"] = "sandbox"
+        return _res(reason="进沙盒")
+
+    def test_home_pitstop_sheaths_hand_torch_before_next_trip(self):
+        world = _World(_home(
+            inventory={"log": 0, "axe": 1, "goldenaxe": 1, "torch": 1},
+            equipped={"prefab": "torch", "dur": 90},
+            bag_free_slots=8,
+        ))
+        equip = self._equip()
+        cb, _hip = _cb(world, {"equip": equip})
+        got = cb.home_pitstop(deposit_logs=False, clear_junk=False, rest=False)
+        self.assertTrue(got.ok, got)
+        # 优先进阶斧，其次普通斧；手里那根火把回包里，不再扛着出门。
+        self.assertEqual(equip.calls, ["goldenaxe"])
+        self.assertEqual(world.snap["equipped"]["prefab"], "goldenaxe")
+
+    def test_home_pitstop_without_axe_keeps_torch_silently(self):
+        # 没斧/没 equip 科技时 `_sheath_torch` 静默失败，整备照样算完成。
+        world = _World(_home(
+            inventory={"log": 0, "torch": 1},
+            equipped={"prefab": "torch", "dur": 90},
+        ))
+        equip = self._equip()
+        cb, _hip = _cb(world, {"equip": equip})
+        got = cb.home_pitstop(deposit_logs=False, clear_junk=False, rest=False)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(equip.calls, [])
+        self.assertEqual(world.snap["equipped"]["prefab"], "torch")
+        # 连 equip 技能都没注册的轻量离线桩也不许被打红。
+        bare = _World(_home(
+            inventory={"log": 0, "axe": 1, "torch": 1},
+            equipped={"prefab": "torch", "dur": 90},
+        ))
+        cb_bare, _hip2 = _cb(bare, {})
+        self.assertTrue(cb_bare.home_pitstop(
+            deposit_logs=False, clear_junk=False, rest=False).ok)
+        self.assertEqual(bare.snap["equipped"]["prefab"], "torch")
+
+    def test_travel_sandbox_by_day_and_dusk_sheaths_torch(self):
+        for phase, deg in (("day", 200.0), ("dusk", 60.0)):
+            world = _World(_home(
+                inventory={"log": 0, "axe": 1, "goldenaxe": 1, "torch": 1},
+                equipped={"prefab": "torch", "dur": 90},
+            ))
+            world.clock["phase"] = phase
+            world.clock["deg_to_night"] = deg
+            equip = self._equip()
+            cb, _hip = _cb(world, {
+                "enter_sandbox": _FnSkill(self._enter, "enter_sandbox"),
+                "equip": equip,
+            })
+            got = cb.travel("sandbox")
+            self.assertTrue(got.ok, (phase, got.summary))
+            self.assertEqual(equip.calls, ["goldenaxe"], phase)
+            self.assertEqual(world.snap["equipped"]["prefab"], "goldenaxe", phase)
+
+    def test_travel_sandbox_at_night_and_imminent_night_keeps_torch(self):
+        for phase in ("night", "imminent_night"):
+            world = _World(_home(
+                inventory={"log": 0, "axe": 1, "goldenaxe": 1, "torch": 1},
+                equipped={"prefab": "torch", "dur": 90},
+            ))
+            world.clock["phase"] = phase
+            world.clock["deg_to_night"] = 0.0
+            equip = self._equip()
+            cb, _hip = _cb(world, {
+                "enter_sandbox": _FnSkill(self._enter, "enter_sandbox"),
+                "equip": equip,
+            })
+            got = cb.travel("sandbox")
+            self.assertTrue(got.ok, (phase, got.summary))
+            self.assertEqual(equip.calls, [], phase)
+            self.assertEqual(world.snap["equipped"]["prefab"], "torch", phase)
+
+    def test_travel_sandbox_leaves_axe_alone(self):
+        world = _World(_home(
+            inventory={"log": 0, "axe": 1, "torch": 1},
+            equipped={"prefab": "axe", "dur": 40},
+        ))
+        equip = self._equip()
+        cb, _hip = _cb(world, {
+            "enter_sandbox": _FnSkill(self._enter, "enter_sandbox"),
+            "equip": equip,
+        })
+        self.assertTrue(cb.travel("sandbox").ok)
+        self.assertEqual(equip.calls, [])
+
+
+class TreasureChestEnginePrefabTests(unittest.TestCase):
+    """实机建成木箱后读到 {'cls': 'UnitHome', 'prefab': 'treasure_chest'}。
+
+    早期只认不带下划线的 treasurechest，于是「木箱真造出来了但验收读不到」。
+    两种写法都认，但放置态预览幽灵照旧不算。
+    """
+
+    def test_both_prefab_spellings_count_as_built(self):
+        for prefab in ("treasurechest", "treasure_chest", "TREASURE_CHEST",
+                       "treasure_chest_build", "ds_treasure_chest_build"):
+            self.assertTrue(SP.is_treasurechest_unit({
+                "cls": "UnitHome", "prefab": prefab,
+            }), prefab)
+        self.assertTrue(SP.is_treasurechest_unit({
+            "cls": "UnitHome", "prefab": "treasure_chest", "actions": [54]}))
+
+    def test_virtual_preview_ghost_is_not_built(self):
+        for cls in ("UnitVirtual", "UnitVirtualHome", "unitvirtualhome"):
+            for prefab in ("treasurechest", "treasure_chest"):
+                self.assertFalse(SP.is_treasurechest_unit({
+                    "cls": cls, "prefab": prefab,
+                }), (cls, prefab))
+
+    def test_other_buildings_are_not_chests(self):
+        for prefab in ("campfire", "firepit", "researchlab", "chest", ""):
+            self.assertFalse(SP.is_treasurechest_unit({
+                "cls": "UnitHome", "prefab": prefab,
+            }), prefab)
+        self.assertFalse(SP.is_treasurechest_unit(None))
+        self.assertFalse(SP.is_treasurechest_unit("treasure_chest"))
+
+
 if __name__ == "__main__":
     unittest.main()

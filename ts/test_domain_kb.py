@@ -282,6 +282,37 @@ class WalrusHouseIsNotALivingHostile(unittest.TestCase):
         self.assertTrue(D.is_hostile_unit(walrus))
 
 
+class CatcoomanWorkmanIsFriendly(unittest.TestCase):
+    """实机第 8 轮：桦树林 catcooman_workman_build@6.06 被误判敌怪，触发 R0 逃回家。
+
+    家园/桦树林猫工 catcooman 是友好 NPC。PASSIVE_CREATURES 里只有 catcoon 时，
+    "catcooman_workman" 不以 "catcoon_" 开头，引擎兜底（UnitCreature + action 6）
+    就把它当活怪。整族 catcooman 都要豁免，真怪一个都不能被连带放过。
+    """
+
+    def test_catcooman_names_are_not_hostile(self):
+        for name in ("catcooman", "CATCOOMAN", "catcooman_workman",
+                     "catcooman_workman_build", "ds_catcooman_workman_basic",
+                     "catcoon", "catcoon_build"):
+            self.assertFalse(D.is_hostile(name), name)
+        # 真怪照旧：豁免只放开猫工，不许放大成「谁都不是怪」。
+        for name in ("hound", "crawlinghorror", "terrorbeak", "tallbird",
+                     "killerbee", "spider"):
+            self.assertTrue(D.is_hostile(name), name)
+
+    def test_catcooman_unit_is_not_a_living_hostile(self):
+        unit = {"prefab": "catcooman_workman_build", "cls": "UnitCreature",
+                "actions": [6], "dist": 6.06, "x": 6.06, "z": 0.0}
+        self.assertFalse(D.is_hostile_unit(unit))
+        self.assertFalse(D.is_fightable_hostile(unit))
+        self.assertFalse(D.is_hostile_nest_unit(unit))
+        self.assertIn("catcooman", D.PASSIVE_CREATURES)
+        # 同样的 cls + 攻击动作码，真怪仍必须判敌。
+        self.assertTrue(D.is_hostile_unit(
+            {"prefab": "hound", "cls": "UnitCreature", "actions": [6],
+             "dist": 6.0, "x": 6.0, "z": 0.0}))
+
+
 class MiningAndScience(unittest.TestCase):
     """2026-12-10 实机标定：MINE=10，rock2 是金矿，researchlab 是科学机器。"""
 
