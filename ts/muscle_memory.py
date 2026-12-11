@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""小脑：0-token 肌肉记忆。6 个参数化宏 + 路过顺手采 + 步间脊髓快反射。
+"""小脑：0-token 肌肉记忆。10 个参数化宏 + 路过顺手采 + 步间脊髓快反射。
 
 不自己识图、不调 adb。空间记忆复用 skill_pack.MapExplorer / BlockedSectorMemory，
 动作复用注册表里已经验证过的技能。反射命中就干净停，把决定权交回上层。
@@ -9,6 +9,7 @@ import math
 import time
 from dataclasses import dataclass, field
 
+import combat
 import skill_pack
 import waterline
 
@@ -20,20 +21,57 @@ MACRO_NAMES = (
     "craft_gear",
     "home_pitstop",
     "travel",
+    "mine_boulders",
+    "build_science",
+    # wood_10k：家园把原木压成木板（2 倍压缩）与仓库升星。
+    "compress_logs",
+    "upgrade_warehouse",
+    # 仓库升级料采集（胡萝卜 / 蝴蝶翅膀 / 便便…），按目标字典逐个派技能。
+    "gather_upgrade_materials",
 )
 _STOPS = {
     "DONE", "REFLEX", "PLAYER_DEAD", "BAG_FULL", "BATCH_REACHED", "WATERLINE_LOW",
     "NO_TARGET", "NO_TOOL", "BLOCKED", "WRONG_SCENE",
 }
-_CRAFTABLE = ("axe", "torch", "shovel")
+_CRAFTABLE = ("axe", "torch", "shovel", "spear", "armorwood", "pickaxe")
 _AXES = ("axe", "goldenaxe")
+_PICKAXES = ("pickaxe", "goldenpickaxe")
+# 鹤嘴锄配方：树枝×2 + 燧石×2（skill_pack.CRAFT_RECIPES 同一份事实）。
+_PICKAXE_MATS = {"twigs": 2, "flint": 2}
+# 这些失败码说明存仓技能根本没开家园仓库面板，跟完的读数还是懒加载半份。
+# 只有没命中这些码的调用才算「水合过」，才允许权威写回（含减少）。
+_NO_PANEL_CODES = ("UNVERIFIED_COORDS", "NO_TOOL", "NO_TARGET", "WRONG_SCENE")
+# 视野没矿时最多走几段前沿去找矿区，别把一整轮都耗在找矿上。
+_MINE_ROAM_SEGMENTS = 4
+_MINE_FREE_FLOOR = 2
 _BASICS = ("cutgrass", "twigs", "flint")
+# 仓库升级料 → 派哪个现役技能。多目标宏只按这张表分发，不现场发明动作。
+UPGRADE_TARGET_SKILLS = {
+    "carrot": "gather_carrot",
+    "butterflywings": "hunt_butterfly",
+    "poop": "gather_poop",
+    "twigs": "gather_twigs",
+    "flint": "gather_flint",
+    "cutgrass": "gather_cutgrass",
+    "rocks": "mine_rock",
+    "nitre": "mine_rock",
+    "goldnugget": "mine_rock",
+}
+# 同一个目标连挂这么多次就先跳过，换下一个未达标目标，别把整轮耗在一处。
+_UPGRADE_FAIL_SKIP = 3
 # 出门线，与 rule_engine / campaign 的 (hp, sanity, hunger) 一致。
 _REST_FLOOR = (("hp", 130), ("sanity", 120), ("hunger", 130))
 _SEGMENT = 16.0
 _ARRIVE_LANDMARK = 6.0
 _BLACKLIST_S = 60.0
 _NIGHT_HP = 60
+# 守夜快读一次掉这么多血就按“被拍中”处理，立刻撤离。穿木甲被鱼人/蜘蛛/触手
+# 拍一下也要掉 6~12 血；黑夜饥饿每秒只掉约 1 血，不会误触发。
+_NIGHT_DROP_ABORT = 6
+# 穿木甲挨猎犬一口只掉 4 血（20 × 0.2），单次永远够不到 6。滚动基准每轮又被
+# 当前低血覆盖，140 → 136 → 132 会一路磨到护甲碎裂。这里另记一个只升不降的
+# 本夜峰值血量，累计掉 2 口的 8 血就必须逃生。
+_NIGHT_CUMULATIVE_DROP_ABORT = 8
 # 续火把红线 35%：一次换装约 6 秒，火焰每秒掉约 1.3%，35% 还留 ~26 秒。
 # 等到 25% 再换，换装期间就有熄火挨查理的风险。
 _TORCH_RELIGHT = 35
@@ -42,6 +80,14 @@ _TORCH_RELIGHT = 35
 _NIGHT_ROAM_MIN_TORCH = 55
 # 走完一段前沿后手里还 >50% 才顺手捡 1 件；捡料时火把也在烧，一步一停。
 _NIGHT_SWEEP_MIN_TORCH = 50
+# 黑夜安全营火续砍：营火 6 格光照是安全绳，砍树/捡木/挖根都不出圈。
+_CAMPFIRE_LIGHT_DIST = 6.0
+# 原地生火前要求玩家 6.5 格内至少 2 棵可砍活树，生完火才有得砍。
+_CAMPFIRE_BUILD_TREE_DIST = 6.5
+# 三条身体门槛。血量读不到一律不放行；理智/饥饿读到低于门槛才拦。
+_CAMPFIRE_MIN_HP = 110
+_CAMPFIRE_MIN_SANITY = 60
+_CAMPFIRE_MIN_HUNGER = 50
 # 一次快读掉这么多血就按“被咬中”处理，走一半也要停。
 _ACUTE_HP_DROP = 10
 # 走路时每 2 步、且距上次 ≥3 秒，才全量刷一次 nearby。
@@ -54,6 +100,13 @@ _THREAT_NEAR_RADIUS = 14.0
 _FLEE_JUMP = 15.0
 # 赶路撞进禁区时的绕行角度：先缓后急、先右后左。
 _DETOUR_ANGLES = (60.0, -60.0, 90.0, -90.0)
+# 极速脱战红线：血 ≤60、或 12 格内已有跑得比人快的猎犬/高脚鸟，直接读条回家。
+# 判断在 combat.should_urgent_escape。突发掉血：视野全盲时中轻伤（<40）也不盲跑，
+# 直接原地读条；只有 ≥40 的盲重击才按树精重拍先反向拉 15 格。
+_URGENT_HP = 60
+_URGENT_FAST_RADIUS = combat.URGENT_FAST_RADIUS
+# 本地开图时顺手采最多 3 件，别让探路变成搬家。
+_EXPLORE_SWEEP_PICKS = 3
 
 
 @dataclass
@@ -115,6 +168,16 @@ def _map_stop(code):
     if code in ("STUCK", "UNVERIFIED_COORDS", "UNKNOWN_UI", "TIMEOUT"):
         return "BLOCKED"
     return "BLOCKED" if code else "BLOCKED"
+
+
+# WoodcutSkill 砍倒了却没捡到原木时的固定文案：树倒了，但松果/树桩抢走了交互焦点。
+# 这不是「这片林子没树」，一棵没捡到不该把旁边七八棵活树一起判死。
+_ZERO_WOOD_MARK = skill_pack.WOOD_ZERO_LOG_REASON
+
+
+def _zero_wood(result):
+    """这一刀是不是「只砍倒、0 原木」。只看 NO_TARGET + 那句固定原因。"""
+    return _code(result) == "NO_TARGET" and _ZERO_WOOD_MARK in _reason(result)
 
 
 def _off_route(walked):
@@ -220,6 +283,20 @@ def _free_slots(obs):
     return _num(obs.get("bag_free_slots"))
 
 
+def _counts_text(counts):
+    """{prefab: n} 收成 "carrot×3、poop×5"。非正数/坏值不进文案。"""
+    rows = []
+    for name, num in (counts or {}).items():
+        try:
+            num = int(num)
+        except (TypeError, ValueError):
+            continue
+        if num <= 0:
+            continue
+        rows.append("%s×%d" % (name, num))
+    return "、".join(rows)
+
+
 def _has_axe(obs):
     if not isinstance(obs, dict):
         return False
@@ -227,6 +304,102 @@ def _has_axe(obs):
         if waterline.carried_count(obs, name) > 0:
             return True
     return False
+
+
+def _has_usable_torch(obs):
+    """随身（手里/背包/快捷栏）有没有一根能点着的火把。
+
+    营火续砍时必须留底：营火一灭就要能立刻把火把举回来防查理。
+    """
+    if not isinstance(obs, dict):
+        return False
+    if waterline.carried_count(obs, "torch") > 0:
+        return True
+    return _equipped_prefab(obs) == "torch"
+
+
+def _has_shovel(obs):
+    if not isinstance(obs, dict):
+        return False
+    for name in ("shovel", "goldenshovel"):
+        if waterline.carried_count(obs, name) > 0:
+            return True
+    eq = obs.get("equipped")
+    pref = eq.get("prefab") if isinstance(eq, dict) else eq
+    return pref in ("shovel", "goldenshovel")
+
+
+def _owns(obs, names):
+    """随身（背包 / 手上 / 装备栏）有没有其中一件。"""
+    names = tuple(names or ())
+    if not isinstance(obs, dict) or not names:
+        return False
+    for name in names:
+        if waterline.carried_count(obs, name) > 0:
+            return True
+    eq = obs.get("equipped")
+    pref = eq.get("prefab") if isinstance(eq, dict) else eq
+    if pref in names:
+        return True
+    for it in obs.get("equipped_items") or []:
+        pf = it.get("prefab") if isinstance(it, dict) else it
+        if pf in names:
+            return True
+    return False
+
+
+def _house_count(obs, prefab):
+    house = obs.get("warehouse") if isinstance(obs, dict) else None
+    if not isinstance(house, dict):
+        return 0
+    try:
+        return max(0, int(house.get(prefab) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _mine_totals(obs):
+    """随身 + 仓库的金块 / 石头。家园仓里的也算：造科学机器会自动扣仓库。"""
+    gold = waterline.carried_count(obs, "goldnugget")
+    gold += waterline.carried_count(obs, "gold_nugget")
+    gold += _house_count(obs, "goldnugget") + _house_count(obs, "gold_nugget")
+    rocks = waterline.carried_count(obs, "rocks") + _house_count(obs, "rocks")
+    return {"goldnugget": gold, "rocks": rocks}
+
+
+def _acute_drop(obs, act=None):
+    """这一帧是不是突发掉血（hp_drop > 0），或反射原因里写明「突发掉血」。
+
+    树精重拍（单次 ≥40）时 nearby 可能还没刷新出树精坐标：按掉血本身就得先跑，
+    不能站桩读条。中轻伤则交给 combat.should_urgent_escape 判断是否原地回城。
+    """
+    obs = obs if isinstance(obs, dict) else {}
+    params = _reflex_params(act)
+    drop = _num(obs.get("hp_drop"))
+    if drop is None or drop <= 0:
+        drop = _num(params.get("hp_drop"))
+    if drop is not None and drop > 0:
+        return True
+    text = "%s %s" % (_reflex_text(act), params.get("reason") or params.get("why") or "")
+    return "突发掉血" in text
+
+
+def _call_chop(skill, snap, **opts):
+    """批砍调用。旧 mock 的 execute 不认 dig_stump 时自动退回只传 snap。"""
+    if skill is None:
+        return None
+    fn = getattr(skill, "execute", None)
+    if not callable(fn):
+        return None
+    try:
+        return fn(snap=snap, **opts)
+    except TypeError:
+        try:
+            return fn(snap=snap)
+        except Exception:
+            return None
+    except Exception:
+        return None
 
 
 def _unit_dist(obs, unit):
@@ -430,8 +603,15 @@ class Cerebellum(object):
         self._last_nearby_poll_ts = 0.0
         self._live_dead_noted = False
         self._walk_abort = None
+        # 守夜快读的滚动血量基准：两次轮询之间被拍掉的血不能被下一次快读吞掉。
+        self._night_prev_hp = None
+        # 本夜只升不降的血量峰值。滚动基准会被当前低血覆盖，穿木甲挨猎犬一口
+        # 只掉 4 血时单次阈值永远不触发，必须拿峰值算本夜累计掉血。
+        self._night_peak_hp = None
         # 夜探中标记：走一半的中断复查只放 R0，绝不从 _walk 里递归回 _night_hold。
         self._night_roam_active = False
+        # 本夜原地生火失败/营火消失后不再重复生火，避免整夜反复开面板空耗。
+        self._night_campfire_no_build = False
         try:
             self.night_poll_s = float(night_poll_s or 0.0)
         except (TypeError, ValueError):
@@ -589,7 +769,8 @@ class Cerebellum(object):
             "aborted": aborted, "abort_reason": abort_reason,
         }
 
-    def harvest_forest(self, target_logs=None, dig_stumps=True, sweep=True, max_trees=10):
+    def harvest_forest(self, target_logs=None, dig_stumps=True, sweep=True,
+                       max_trees=10, auto_explore_steps=2):
         obs = self._observe(force=True)
         if obs.get("scene_kind") != "sandbox":
             return self._finish("harvest_forest", False, "WRONG_SCENE", "砍树只在沙盒", steps=0)
@@ -597,13 +778,21 @@ class Cerebellum(object):
             loops = max(0, int(max_trees))
         except (TypeError, ValueError):
             loops = 10
+        try:
+            explore_budget = max(0, int(auto_explore_steps))
+        except (TypeError, ValueError):
+            explore_budget = 2
         chopped = 0
         fails = 0
+        # 连着几棵「砍倒却 0 原木」。只有连到 2 棵才按原来的失败退出，
+        # 免得一棵树被松果抢了焦点就把旁边整片活树林丢掉。
+        zero_log_streak = 0
         log_gain = 0
         stumps = 0
         last_fail = "NO_TARGET"
         for _i in range(loops):
-            obs = self._observe(force=True) or obs
+            # 进门那份 obs 直接复用。原来循环头又 force 读一次，等于每棵树读两遍全量；
+            # 砍完一棵已经在上一轮末尾刷过 obs，这里再刷就是纯浪费。
             if obs.get("scene_kind") not in (None, "sandbox"):
                 return self._harvest_stop(
                     False, "WRONG_SCENE", "已离开沙盒", chopped, log_gain, stumps, obs,
@@ -659,14 +848,102 @@ class Cerebellum(object):
                     )
             trees = obs.get("choppable_trees") or []
             if not isinstance(trees, list) or not trees:
-                if self.hippocampus is not None:
-                    self.hippocampus.record_forest(obs.get("position"), 0, now=self._now())
-                return self._harvest_stop(
-                    chopped > 0, "NO_TARGET", "附近没有可砍的活树",
-                    chopped, log_gain, stumps, obs,
-                )
+                # 0-token 判空：先把这片安全树桩（新旧都算）一次换铲清光，再清掉
+                # 26 格内的旧林锚点，然后自己开图找新林，不把空林子交回大模型。
+                dug, gain, reflex = self._batch_dig_stumps(obs, target_logs, dig_stumps)
+                stumps += dug
+                log_gain += gain
+                if reflex is not None:
+                    return self._harvest_stop(
+                        False, _reflex_stop(reflex), _reflex_text(reflex),
+                        chopped, log_gain, stumps, obs, reflex=reflex,
+                    )
+                if dug:
+                    obs = self._observe(force=True) or obs
+                    free = _free_slots(obs)
+                    if free is not None and free <= 2:
+                        return self._harvest_stop(
+                            True, "BAG_FULL", "批挖树桩后背包空格≤2",
+                            chopped, log_gain, stumps, obs,
+                        )
+                    carried = waterline.carried_count(obs, "log")
+                    if target_logs is not None and carried >= _as_target(target_logs):
+                        return self._harvest_stop(
+                            True, "BATCH_REACHED", "批挖树桩后随身圆木达到本批",
+                            chopped, log_gain, stumps, obs,
+                        )
+                self._clear_empty_forest(obs.get("position"))
+                while explore_budget > 0 and self._can_auto_explore(obs, target_logs):
+                    explore_budget -= 1
+                    moved = self._step_frontier(obs)
+                    abort = self._pop_walk_abort()
+                    if abort is not None:
+                        # 走一半被脊髓截断：反射已经跑过，立刻交回上层。
+                        self._sync_explorer()
+                        return self._finish_walk_abort(
+                            "harvest_forest", abort, steps=chopped,
+                            delta={"log": log_gain, "trees": chopped,
+                                   "stumps_dug": stumps},
+                        )
+                    self._sync_explorer()
+                    obs = self._observe(force=True) or obs
+                    reflex = self._check_reflex(obs, clock_only=True)
+                    if reflex is not None:
+                        return self._harvest_stop(
+                            False, "REFLEX", _reflex_text(reflex),
+                            chopped, log_gain, stumps, obs, reflex=reflex,
+                        )
+                    trees = obs.get("choppable_trees") or []
+                    n_trees = len(trees) if isinstance(trees, list) else 0
+                    if self.hippocampus is not None and n_trees:
+                        self.hippocampus.record_forest(
+                            obs.get("position"), n_trees, now=self._now(),
+                        )
+                    if self.explorer is not None:
+                        self.explorer.mark_pos(obs.get("position"), n_trees)
+                    self._sync_explorer()
+                    free = _free_slots(obs)
+                    if free is not None and free <= 2:
+                        return self._harvest_stop(
+                            True, "BAG_FULL", "探图时背包空格≤2",
+                            chopped, log_gain, stumps, obs,
+                        )
+                    carried = waterline.carried_count(obs, "log")
+                    if target_logs is not None and carried >= _as_target(target_logs):
+                        return self._harvest_stop(
+                            True, "BATCH_REACHED", "探图时随身圆木达到本批",
+                            chopped, log_gain, stumps, obs,
+                        )
+                    if sweep:
+                        got = self.sweep_nearby(
+                            obs, radius=8.0, max_picks=_EXPLORE_SWEEP_PICKS,
+                        )
+                        stop = _got_stop(got)
+                        if stop is not None:
+                            return self._harvest_stop(
+                                False, stop, _got_summary(got),
+                                chopped, log_gain, stumps, got.get("obs") or obs,
+                                reflex=got.get("reflex"),
+                            )
+                        obs = got.get("obs") or obs
+                        trees = obs.get("choppable_trees") or []
+                        if isinstance(trees, list) and trees:
+                            # 顺手采完视野里已经有活树：直接接着砍，不退回大模型。
+                            break
+                    if n_trees > 0:
+                        # 本地视野已经出现活树：直接接着砍，不退回大模型。
+                        break
+                    if not moved:
+                        break
+                trees = obs.get("choppable_trees") or []
+                if not isinstance(trees, list) or not trees:
+                    return self._harvest_stop(
+                        chopped > 0, "NO_TARGET", "附近没有可砍的活树",
+                        chopped, log_gain, stumps, obs,
+                    )
             wood = _skill(self.registry, "woodcut")
-            result = _call(wood, "execute", snap=obs)
+            # 批砍时斧头不离手：树桩留给一次换铲的批挖，不在每棵树中间切铲。
+            result = _call_chop(wood, obs, dig_stump=False)
             if _code(result) == "UNDER_ATTACK":
                 # 5×5 连砍期间被啃掉一截血：先把这次掉血同步进观测，再当场跑脊髓。
                 # 命中就撤回家园/停手，绝不再去试砍第二棵树。
@@ -677,8 +954,16 @@ class Cerebellum(object):
                     _reflex_text(reflex) or _reason(result),
                     chopped, log_gain, stumps, obs, reflex=reflex,
                 )
+            chop_delta = _delta(result)
+            if _ok(result) and ("roam_dist" in chop_delta or "trees_found" in chop_delta):
+                # 漫游寻林是成功推进，不是砍树失败。拿旧 obs 复读一次漫游就会
+                # 直接 BLOCKED，所以先换一份新观测再继续找树，不累加 fails。
+                self._sync_explorer()
+                obs = self._observe(force=True) or obs
+                continue
             if self._chop_succeeded(result):
                 fails = 0
+                zero_log_streak = 0
                 chopped += 1
                 gain, dug = self._note_chop(result, dig_stumps)
                 log_gain += gain
@@ -699,18 +984,129 @@ class Cerebellum(object):
             fails += 1
             last_fail = _map_stop(_code(result)) or "BLOCKED"
             self._sync_explorer()
+            if _zero_wood(result):
+                zero_log_streak += 1
+                if zero_log_streak < 2:
+                    # 树倒了、原木被松果/树桩抢了焦点：先刷一次视野把倒下的树换掉，
+                    # 旁边还有活树就接着砍下一棵，不为一棵 0 木收队。
+                    obs = self._observe(force=True) or obs
+                    trees_left = obs.get("choppable_trees")
+                    if isinstance(trees_left, list) and trees_left:
+                        continue
+            else:
+                zero_log_streak = 0
             if fails >= 2:
+                # 批砍模式斧头不离手，树桩全堆到最后。连着两棵砍不成也要先把
+                # 身边的安全树桩清掉再收尾，别白丢一地能挖出原木的树桩。
+                stumps_here = obs.get("diggable_stumps") if isinstance(obs, dict) else None
+                if dig_stumps and (chopped > 0 or stumps_here):
+                    dug, gain, reflex = self._batch_dig_stumps(
+                        obs, target_logs, dig_stumps,
+                    )
+                    stumps += dug
+                    log_gain += gain
+                    if reflex is not None:
+                        return self._harvest_stop(
+                            False, _reflex_stop(reflex), _reflex_text(reflex),
+                            chopped, log_gain, stumps, obs, reflex=reflex,
+                        )
                 return self._harvest_stop(
                     False, last_fail, _reason(result) or "连续砍树失败",
                     chopped, log_gain, stumps, obs,
                 )
         if chopped:
+            # 正常收尾前把这批砍倒的树桩一次换铲清光，别留一地树桩给下一轮。
+            if dig_stumps:
+                dug, gain, reflex = self._batch_dig_stumps(obs, target_logs, dig_stumps)
+                stumps += dug
+                log_gain += gain
+                if reflex is not None:
+                    return self._harvest_stop(
+                        False, _reflex_stop(reflex), _reflex_text(reflex),
+                        chopped, log_gain, stumps, obs, reflex=reflex,
+                    )
             return self._harvest_stop(
                 True, "DONE", "砍完本轮 %s 棵" % chopped, chopped, log_gain, stumps, obs,
             )
         return self._harvest_stop(
             False, last_fail, "没有砍到树", chopped, log_gain, stumps, obs,
         )
+
+    def _can_auto_explore(self, obs, target_logs):
+        """还有没有余力自己开图：有移动技能、还有斧、背包不挤、本批没达标。"""
+        if self.move_skill is None or not _has_axe(obs):
+            return False
+        free = _free_slots(obs)
+        if free is not None and free <= 2:
+            return False
+        if target_logs is not None and (
+            waterline.carried_count(obs, "log") >= _as_target(target_logs)
+        ):
+            return False
+        return True
+
+    def _clear_empty_forest(self, pos):
+        """砍空的林子不留锚点：海马体与探图器一起清，防 sync_from_explorer 复活。"""
+        if self.hippocampus is not None:
+            self.hippocampus.record_forest(pos, 0, now=self._now())
+        explorer = getattr(self, "explorer", None)
+        fn = getattr(explorer, "clear_forests_near", None) if explorer is not None else None
+        if callable(fn):
+            try:
+                fn(pos, radius=26.0)
+            except Exception:
+                pass
+
+    def _batch_dig_stumps(self, obs, target_logs, dig_stumps):
+        """一次换铲清光视野里的安全新旧树桩。返回 (挖了几个, 圆木增量, 反射)。"""
+        if not dig_stumps or not isinstance(obs, dict):
+            return 0, 0, None
+        wood = _skill(self.registry, "woodcut")
+        fn = getattr(wood, "dig_nearby_stumps", None) if wood is not None else None
+        if not callable(fn):
+            return 0, 0, None
+        if not _has_shovel(obs):
+            return 0, 0, None
+        stumps = obs.get("diggable_stumps")
+        if not (isinstance(stumps, list) and stumps):
+            return 0, 0, None
+
+        def stop_fn():
+            free = _free_slots(obs)
+            if free is not None and free <= 2:
+                return "BAG_FULL"
+            if target_logs is not None and (
+                waterline.carried_count(obs, "log") >= _as_target(target_logs)
+            ):
+                return "BATCH_REACHED"
+            return None
+
+        try:
+            got = fn(
+                snap=obs,
+                reflex_check_fn=lambda: self._check_reflex(obs, clock_only=True),
+                stop_check_fn=stop_fn,
+            )
+        except TypeError:
+            try:
+                got = fn(obs)
+            except Exception:
+                got = None
+        except Exception:
+            got = None
+        delta = _delta(got)
+        try:
+            dug = max(0, int(delta.get("stumps_dug") or 0))
+        except (TypeError, ValueError):
+            dug = 0
+        try:
+            gain = max(0, int(delta.get("log") or 0))
+        except (TypeError, ValueError):
+            gain = 0
+        act = delta.get("reflex")
+        if dug and self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
+            self.hippocampus.add_stat("stumps_dug", dug)
+        return dug, gain, act
 
     def explore_and_replenish(self, mode="forest", focus=None, max_steps=8, sweep_radius=8.0):
         obs = self._observe(force=True)
@@ -783,8 +1179,9 @@ class Cerebellum(object):
                     reflex=got.get("reflex"), steps=steps,
                 )
             obs = got.get("obs") or obs
-            trees = obs.get("choppable_trees") or []
-            n_trees = len(trees) if isinstance(trees, list) else 0
+            # 只登记安全活树林。全在敌怪/巢穴 10 格禁区里时按 0 棵处理，
+            # 绝不把危险蜘蛛林记成地标，皮层也就不会反复被骗来砍同一片。
+            n_trees = self._safe_tree_count(obs)
             if self.hippocampus is not None:
                 self.hippocampus.record_forest(obs.get("position"), n_trees, now=self._now())
             if self.explorer is not None:
@@ -915,27 +1312,516 @@ class Cerebellum(object):
             if name == "torch" and _phase_of(obs) not in ("night", "imminent_night"):
                 # 手游制造完会自动装备火把。白天/黄昏造完立刻切回斧头，别空烧耐久。
                 self._sheath_torch(obs, force_refresh=False)
+            if name == "armorwood":
+                # 造完木甲自动穿上（手游多数会自己穿，没穿就补一次）。失败静默。
+                self._wear_body_armor(obs)
         return self._finish("craft_gear", True, "DONE", "制造完成", delta={"crafted": made})
 
-    def home_pitstop(self, deposit_logs=True, clear_junk=True, rest=True, max_rest_polls=25):
+    def mine_boulders(self, target_gold=4, target_rocks=6, max_rocks=6,
+                      prefer_gold=True):
+        """沙盒采金矿/石矿。缺镐先顺手造，视野没矿就前沿探路找矿区。
+
+        优先级与 MineRockSkill 一致：金矿 rock2 先挖。累计口径是「随身 + 仓库」，
+        因为家园造科学机器会直接扣仓里的金块和石头。
+        """
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != "sandbox":
+            return self._finish(
+                "mine_boulders", False, "WRONG_SCENE", "采矿只在沙盒",
+            )
+        try:
+            want_gold = max(1, int(target_gold))
+        except (TypeError, ValueError):
+            want_gold = 4
+        try:
+            want_rocks = max(1, int(target_rocks))
+        except (TypeError, ValueError):
+            want_rocks = 6
+        try:
+            limit = max(1, int(max_rocks))
+        except (TypeError, ValueError):
+            limit = 6
+        prefer_gold = bool(prefer_gold)
+        skill = _skill(self.registry, "mine_rock")
+        if skill is None:
+            return self._finish(
+                "mine_boulders", False, "NO_TOOL", "没有注册 mine_rock 技能",
+            )
+        mined = 0
+        walked = 0
+        misses = 0
+        totals = _mine_totals(obs)
+        if not _owns(obs, _PICKAXES):
+            # 缺镐：草枝燧够就先造一把，省一趟回城。
+            have_twigs = waterline.carried_count(obs, "twigs")
+            have_flint = waterline.carried_count(obs, "flint")
+            if have_twigs < _PICKAXE_MATS["twigs"] or have_flint < _PICKAXE_MATS["flint"]:
+                return self._finish(
+                    "mine_boulders", False, "NO_TOOL",
+                    "没有鹤嘴锄，树枝(%s)/燧石(%s)也不够造" % (have_twigs, have_flint),
+                    delta={"goldnugget": totals["goldnugget"],
+                           "rocks": totals["rocks"]},
+                )
+            reflex = self._check_reflex(obs, clock_only=True)
+            if reflex is not None:
+                return self._finish(
+                    "mine_boulders", False, _reflex_stop(reflex),
+                    _reflex_text(reflex), reflex=reflex,
+                )
+            if not self._craft_one("pickaxe", obs):
+                return self._finish(
+                    "mine_boulders", False, "NO_TOOL", "造鹤嘴锄失败",
+                )
+            obs = self._observe(force=True) or obs
+            if not _owns(obs, _PICKAXES):
+                return self._finish(
+                    "mine_boulders", False, "NO_TOOL", "造完鹤嘴锄仍读不到镐",
+                )
+        while mined < limit:
+            totals = _mine_totals(obs)
+            if (totals["goldnugget"] >= want_gold
+                    and totals["rocks"] >= want_rocks):
+                break
+            free = _free_slots(obs)
+            if free is not None and free <= _MINE_FREE_FLOOR:
+                return self._finish(
+                    "mine_boulders", True, "BAG_FULL",
+                    "背包空格 %s≤%s" % (int(free), _MINE_FREE_FLOOR),
+                    delta={"goldnugget": totals["goldnugget"],
+                           "rocks": totals["rocks"], "mined": mined,
+                           "walked": walked},
+                )
+            rocks = skill_pack.safe_mineable_rocks(obs, prefer_gold=prefer_gold)
+            if not rocks:
+                # 视野没有安全矿石：前沿探路找矿区，找到就立刻开挖。
+                found = False
+                for _seg in range(_MINE_ROAM_SEGMENTS):
+                    reflex = self._check_reflex(obs, clock_only=True)
+                    if reflex is not None:
+                        return self._finish(
+                            "mine_boulders", False, _reflex_stop(reflex),
+                            _reflex_text(reflex), reflex=reflex,
+                            delta={"mined": mined, "walked": walked},
+                        )
+                    if not self._step_frontier(obs, max_attempts=1, max_steps=6):
+                        abort = self._pop_walk_abort()
+                        if abort is not None:
+                            return self._finish_walk_abort(
+                                "mine_boulders", abort,
+                                delta={"mined": mined, "walked": walked},
+                            )
+                        break
+                    walked += 1
+                    obs = self._observe(force=True) or obs
+                    trees = obs.get("choppable_trees") or []
+                    if self.hippocampus is not None and trees:
+                        # 找矿路上顺手记下林区锚点，回程砍树不用重新找林。
+                        self.hippocampus.record_forest(
+                            obs.get("position"), len(trees), now=self._now(),
+                        )
+                    if skill_pack.safe_mineable_rocks(obs, prefer_gold=prefer_gold):
+                        found = True
+                        break
+                if not found:
+                    rocks = skill_pack.safe_mineable_rocks(
+                        obs, prefer_gold=prefer_gold)
+                    if not rocks:
+                        totals = _mine_totals(obs)
+                        return self._finish(
+                            "mine_boulders", False, "NO_TARGET",
+                            "附近没有可安全开采的矿石，探图也没找到",
+                            delta={"goldnugget": totals["goldnugget"],
+                                   "rocks": totals["rocks"], "mined": mined,
+                                   "walked": walked},
+                        )
+            reflex = self._check_reflex(obs, clock_only=True)
+            if reflex is not None:
+                return self._finish(
+                    "mine_boulders", False, _reflex_stop(reflex),
+                    _reflex_text(reflex), reflex=reflex,
+                    delta={"mined": mined, "walked": walked},
+                )
+            got = _call(
+                skill, "execute", snap=obs, prefer_gold=prefer_gold,
+                abort_fn=self._mine_abort_fn(obs),
+            )
+            if not _ok(got):
+                stop = _map_stop(_code(got))
+                totals = _mine_totals(obs)
+                if stop == "NO_TARGET" and misses < 2:
+                    # 目标矿被抢/消失：重读视野再找。连丢两次就交回上层，不空转。
+                    misses += 1
+                    obs = self._observe(force=True) or obs
+                    continue
+                return self._finish(
+                    "mine_boulders", False, stop,
+                    _reason(got) or "挖矿失败",
+                    reflex=getattr(got, "reflex", None),
+                    delta={"goldnugget": totals["goldnugget"],
+                           "rocks": totals["rocks"], "mined": mined,
+                           "walked": walked},
+                )
+            mined += 1
+            misses = 0
+            obs = self._observe(force=True) or obs
+        totals = _mine_totals(obs)
+        return self._finish(
+            "mine_boulders", True, "DONE",
+            "采矿 %d 趟：金块%d 石头%d" % (mined, totals["goldnugget"], totals["rocks"]),
+            delta={"goldnugget": totals["goldnugget"], "rocks": totals["rocks"],
+                   "mined": mined, "walked": walked},
+        )
+
+    def _mine_abort_fn(self, obs):
+        """挥镐间隙的极速复查。命中 R0/R1 就让挖矿当场停，反射已经执行过。"""
+        base = dict(obs) if isinstance(obs, dict) else {}
+
+        def _check():
+            snap = dict(base)
+            fresh = self._read_fast()
+            if isinstance(fresh, dict):
+                for key, val in fresh.items():
+                    if val is not None:
+                        snap[key] = val
+            return self._check_reflex(snap, clock_only=True)
+
+        return _check
+
+    def build_science(self, building="researchlab"):
+        """家园造科学机器并落地。幂等：已有机器就直接成功。"""
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != "home":
+            return self._finish(
+                "build_science", False, "WRONG_SCENE", "科学机器只在家园造",
+            )
+        # 家园主背包懒加载：先开合一次，别拿半份快照判材料。
+        obs = self._wake_home_bag(obs)
+        prefab = str(building or "researchlab")
+        skill = _skill(self.registry, "place_building")
+        if skill is None:
+            return self._finish(
+                "build_science", False, "NO_TOOL", "没有注册 place_building 技能",
+            )
+        got = _call(skill, "execute", snap=obs, prefab=prefab)
+        if not _ok(got):
+            return self._finish(
+                "build_science", False, _map_stop(_code(got)),
+                _reason(got) or "科学机器没造出来", delta=_delta(got),
+            )
+        if self.hippocampus is not None and hasattr(self.hippocampus, "mark_science_built"):
+            self.hippocampus.mark_science_built(True)
+        delta = _delta(got)
+        return self._finish(
+            "build_science", True, "DONE",
+            _reason(got) or ("%s 已落地" % prefab), delta=delta,
+        )
+
+    def compress_logs(self, max_boards=20):
+        """家园把原木压成木板（1 板 = 4 原木，10 板/格 = 40 原木/格）后立刻存板。
+
+        压完绝不留木板在背包：下一步就是出门砍树，木板必须进仓库。
+        """
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != "home":
+            return self._finish(
+                "compress_logs", False, "WRONG_SCENE", "木板只在家园压",
+            )
+        skill = _skill(self.registry, "compress_logs")
+        if skill is None:
+            return self._finish(
+                "compress_logs", False, "NO_TOOL", "没有注册 compress_logs 技能",
+            )
+        batch = _num(max_boards)
+        try:
+            batch = max(1, int(batch if batch is not None else 20))
+        except (TypeError, ValueError):
+            batch = 20
+        got = _call(skill, "execute", snap=obs, max_batch=batch, keep_logs=40)
+        if not _ok(got):
+            return self._finish(
+                "compress_logs", False, _map_stop(_code(got)),
+                _reason(got) or "原木没压成木板", delta=_delta(got),
+            )
+        made = max(0, int(_num(_delta(got).get("boards_crafted"), 0) or 0))
+        deposited = 0
+        hydrated = False
+        if made > 0:
+            got_dep = self._deposit_boards(obs)
+            deposited = self._boards_deposit_actual(got_dep)
+            # 压板让仓库原木真的减少：只有开过仓库面板（水合）才允许落这个减少。
+            hydrated = self._panel_hydrated(got_dep)
+        obs = self._observe(force=True) or obs
+        self._sync_warehouse_slots(obs, allow_decrease=hydrated)
+        return self._finish(
+            "compress_logs", True, "DONE",
+            "压木板 %s 块并入库 %s 块" % (made, deposited),
+            delta={
+                "boards_crafted": made,
+                "logs_consumed": made * 4,
+                "boards_deposited": deposited,
+            },
+            steps=1,
+        )
+
+    def gather_upgrade_materials(self, targets=None, max_steps=16):
+        """沙盒按升级清单逐项收集。targets 是 {prefab: 想要的数量}。
+
+        - 只看背包 + 仓库已有数（仓库为 None 时只算背包），已有够的绝不多采。
+        - 每步先跑完整脊髓反射：R0 逃跑 / R1 黑夜守夜 / R2 垂危一律立刻止损。
+        - 背包满且未达标目标一件也叠不进去时返回 BAG_FULL，不空转。
+        - 同一目标连挂 3 次就跳过换下一个；全都没路可走返回 NO_TARGET。
+        """
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != "sandbox":
+            return self._finish(
+                "gather_upgrade_materials", False, "WRONG_SCENE",
+                "升级料只在沙盒收集",
+            )
+        want = {}
+        raw_targets = targets if isinstance(targets, dict) else {}
+        for key, val in raw_targets.items():
+            prefab = str(key or "").strip()
+            if not prefab:
+                continue
+            try:
+                need = int(val)
+            except (TypeError, ValueError):
+                need = 0
+            if need > 0:
+                want[prefab] = need
+        if not want:
+            return self._finish(
+                "gather_upgrade_materials", True, "DONE", "没有要收集的升级料",
+                delta={"collected": {}, "remaining": {}}, steps=0,
+            )
+        try:
+            loops = max(0, int(max_steps))
+        except (TypeError, ValueError):
+            loops = 16
+        start_have = {p: self._upgrade_have(obs, p) for p in want}
+        fails = {}
+        skipped = {}
+        steps = 0
+        for _i in range(loops):
+            obs = self._observe(force=True) or obs
+            # 1. 完整反射：命中就按既有规则止损，绝不在反射之后继续派技能。
+            reflex = self._check_reflex(obs, clock_only=True)
+            if reflex is not None:
+                return self._finish(
+                    "gather_upgrade_materials", False, "REFLEX", _reflex_text(reflex),
+                    reflex=reflex,
+                    delta=self._upgrade_delta(obs, want, start_have), steps=steps,
+                )
+            have = {p: self._upgrade_have(obs, p) for p in want}
+            remaining = {p: want[p] - have[p] for p in want if have[p] < want[p]}
+            # 2. 全部达标立刻收工。放在满包判定之前：料齐了就别报 BAG_FULL。
+            if not remaining:
+                return self._finish(
+                    "gather_upgrade_materials", True, "DONE",
+                    "升级料已齐：%s" % _counts_text(want),
+                    delta={"collected": self._upgrade_collected(have, start_have),
+                           "remaining": {}},
+                    steps=steps,
+                )
+            # 3. 背包满：未达标目标一件可叠加的堆都没有就停，省得白跑。
+            free = _free_slots(obs)
+            if free is not None and free <= 0:
+                stackable = any(
+                    waterline.carried_count(obs, p) > 0 for p in remaining
+                )
+                if not stackable:
+                    return self._finish(
+                        "gather_upgrade_materials", False, "BAG_FULL",
+                        "背包已满，升级料没处放",
+                        delta=self._upgrade_delta(obs, want, start_have),
+                        steps=steps,
+                    )
+            # 4. 按目标映射派技能。跳过的目标不再试，换下一个未达标目标。
+            prefab = None
+            for name in want:
+                if name in remaining and not skipped.get(name):
+                    prefab = name
+                    break
+            if prefab is None:
+                return self._finish(
+                    "gather_upgrade_materials", False, "NO_TARGET",
+                    "升级料找不到：%s" % _counts_text(remaining),
+                    delta=self._upgrade_delta(obs, want, start_have), steps=steps,
+                )
+            skill_name = UPGRADE_TARGET_SKILLS.get(prefab)
+            skill = _skill(self.registry, skill_name) if skill_name else None
+            if skill is None:
+                # 没注册对应技能算彻底没路：直接跳过这个目标。
+                fails[prefab] = _UPGRADE_FAIL_SKIP
+                skipped[prefab] = True
+                continue
+            got = _call(skill, "execute", snap=obs)
+            steps += 1
+            act = got.get("reflex") if isinstance(got, dict) else getattr(got, "reflex", None)
+            if act is not None:
+                return self._finish(
+                    "gather_upgrade_materials", False, "REFLEX", _reflex_text(act),
+                    reflex=act,
+                    delta=self._upgrade_delta(obs, want, start_have), steps=steps,
+                )
+            if _ok(got):
+                fails[prefab] = 0
+                obs = self._observe(force=True) or obs
+                continue
+            count = fails.get(prefab, 0) + 1
+            fails[prefab] = count
+            if count >= _UPGRADE_FAIL_SKIP:
+                skipped[prefab] = True
+        obs = self._observe(force=True) or obs
+        have = {p: self._upgrade_have(obs, p) for p in want}
+        remaining = {p: want[p] - have[p] for p in want if have[p] < want[p]}
+        if not remaining:
+            return self._finish(
+                "gather_upgrade_materials", True, "DONE",
+                "升级料已齐：%s" % _counts_text(want),
+                delta={"collected": self._upgrade_collected(have, start_have),
+                       "remaining": {}},
+                steps=steps,
+            )
+        return self._finish(
+            "gather_upgrade_materials", False, "NO_TARGET",
+            "步数用尽仍有升级料没集齐：%s" % _counts_text(remaining),
+            delta={"collected": self._upgrade_collected(have, start_have),
+                   "remaining": remaining},
+            steps=steps,
+        )
+
+    @staticmethod
+    def _upgrade_have(obs, prefab):
+        """已有数 = 背包 + 仓库。仓库懒加载为 None 时只算背包。"""
+        n = waterline.carried_count(obs, prefab)
+        if isinstance(obs, dict) and isinstance(obs.get("warehouse"), dict):
+            n += _house_count(obs, prefab)
+        return n
+
+    @staticmethod
+    def _upgrade_collected(have, start_have):
+        """本轮新采到的数量（仓库已有数不计入 delta）。"""
+        return {
+            p: have[p] - start_have[p]
+            for p in have if have[p] > start_have.get(p, 0)
+        }
+
+    def _upgrade_delta(self, obs, want, start_have):
+        have = {p: self._upgrade_have(obs, p) for p in want}
+        remaining = {p: want[p] - have[p] for p in want if have[p] < want[p]}
+        return {
+            "collected": self._upgrade_collected(have, start_have),
+            "remaining": remaining,
+        }
+
+    def upgrade_warehouse(self):
+        """家园仓库/家园升星。容量没涨就不算成功，绝不假报。"""
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != "home":
+            return self._finish(
+                "upgrade_warehouse", False, "WRONG_SCENE", "仓库升级只在家园",
+            )
+        skill = _skill(self.registry, "upgrade_warehouse")
+        if skill is None:
+            return self._finish(
+                "upgrade_warehouse", False, "NO_TOOL", "没有注册 upgrade_warehouse 技能",
+            )
+        got = _call(skill, "execute", snap=obs)
+        if not _ok(got):
+            return self._finish(
+                "upgrade_warehouse", False, _map_stop(_code(got)),
+                _reason(got) or "仓库没升级成功", delta=_delta(got),
+            )
+        obs = self._observe(force=True) or obs
+        # 升级只碰容量，没开仓库面板：格数快照仍按「只许不降」写，别被半份读数倒退。
+        self._sync_warehouse_slots(obs, allow_decrease=False)
+        return self._finish(
+            "upgrade_warehouse", True, "DONE",
+            _reason(got) or "仓库升级完成", delta=_delta(got), steps=1,
+        )
+
+    def home_pitstop(self, deposit_logs=True, clear_junk=True, rest=True,
+                     max_rest_polls=25, compress_logs=None):
         obs = self._observe(force=True)
         if obs.get("scene_kind") != "home":
             return self._finish("home_pitstop", False, "WRONG_SCENE", "整备只在家园")
+        # 家园主背包懒加载：先开合一次把 slot 1..9 唤醒，否则存仓会把半份快照当全部。
+        obs = self._wake_home_bag(obs)
         deposited = 0
+        boards_deposited = 0
+        compressed = 0
+        # 本轮是否真的开过家园仓库面板。开过之后的格数是水合值，增减都权威；
+        # 没开过就只能读到懒加载半份，绝不许把海马体的真实值倒退覆写。
+        hydrated = False
+        house = _skill(self.registry, "warehouse_deposit")
         if deposit_logs and waterline.carried_count(obs, "log") > 0:
-            house = _skill(self.registry, "warehouse_deposit")
             got = _call(house, "execute", snap=obs)
             deposited = self._deposit_actual(got)
+            hydrated = self._panel_hydrated(got)
             if self.hippocampus is not None:
                 self.hippocampus.record_deposit(deposited)
+            obs = self._observe(force=True) or obs
+        # 木板绝不背着下沙盒：木甲/建筑都不吃它，仓库才是它的家。
+        if waterline.carried_count(obs, "boards") > 0:
+            got_boards = self._deposit_boards(obs)
+            boards_deposited = self._boards_deposit_actual(got_boards)
+            hydrated = hydrated or self._panel_hydrated(got_boards)
+            if got_boards is not None:
+                obs = self._observe(force=True) or obs
+        # 满仓收尾：仓库格数同步回海马体，快塞满时不再存杂物，别抢最后几个木头格。
+        warehouse_free = self._sync_warehouse_slots(obs, allow_decrease=hydrated)
+        # 压木板只保留人工显式入口：只有调用方明确传 compress_logs=True 才压。
+        # wood_10k 满仓、仓库空位 <= 10 也绝不自动压板——砍树与 wood_10k 只囤纯原木。
+        if self._wants_compression(compress_logs):
+            compress = _skill(self.registry, "compress_logs")
+            for _i in range(3):
+                got_zip = _call(
+                    compress, "execute", snap=obs,
+                    max_batch=skill_pack.BOARDS_PER_STACK,
+                    keep_logs=skill_pack.COMPRESS_KEEP_LOGS,
+                )
+                if not _ok(got_zip):
+                    break
+                compressed += max(0, int(_num(
+                    _delta(got_zip).get("boards_crafted"), 0) or 0))
+                obs = self._observe(force=True) or obs
+                if waterline.carried_count(obs, "boards") > 0:
+                    got_more = self._deposit_boards(obs)
+                    boards_deposited += self._boards_deposit_actual(got_more)
+                    # 只有真的开过仓库面板，之后的格数/存量才允许权威减少。
+                    hydrated = hydrated or self._panel_hydrated(got_more)
+                    obs = self._observe(force=True) or obs
+                warehouse_free = self._sync_warehouse_slots(obs, allow_decrease=hydrated)
+        # 多余半残火把丢地上：地上不占仓库格，还顺手腾背包格装原木。
+        # 所以哪怕仓库快满（free<=6）也照丢，这条不受下面的满仓保护线约束。
+        # 只保留耐久最高的 2 根在背包里（DROP_SURPLUS_KEEP_MAX）。
+        drop = _skill(self.registry, "drop_surplus")
+        if drop is not None and skill_pack._main_bag_slot_count(obs, "torch") > 2:
+            _call(drop, "execute", snap=obs)
             obs = self._observe(force=True) or obs
         if clear_junk:
             free = _free_slots(obs)
             if free is None or free < 6:
-                bag = _skill(self.registry, "free_bag_slots")
-                # 只把清杂物交给技能。技能自己跳过 RESERVE_PROTECTED，这里不另开存仓清单。
-                _call(bag, "execute", snap=obs)
-                obs = self._observe(force=True) or obs
+                # 背包也塞死了（≤2 格）就必须清：不清就再也装不进原木，
+                # 回城—出门会空转。宁可牺牲 1~2 个仓库格也不让整局卡死。
+                if self._warehouse_nearly_full(obs, warehouse_free) and not (
+                        free is not None and free <= 2):
+                    # 仓库只剩 ≤6 格：只存原木，杂物宁可留在背包里。
+                    pass
+                else:
+                    bag = _skill(self.registry, "free_bag_slots")
+                    # 只把清杂物交给技能。技能自己跳过 RESERVE_PROTECTED，这里不另开存仓清单。
+                    # 科技没造好前把镐留在身上：格子再紧也别把吃饭家伙存进仓库。
+                    junk_got = _call(
+                        bag, "execute", snap=obs, exclude=self._junk_exclude(),
+                    )
+                    obs = self._observe(force=True) or obs
+                    # 清杂物走的就是存仓：真的开了面板才算水合过。
+                    self._sync_warehouse_slots(
+                        obs,
+                        allow_decrease=hydrated or self._panel_hydrated(junk_got),
+                    )
         rested = 0
         if rest and self._home_can_rest(obs) and _below_floor(obs):
             try:
@@ -965,12 +1851,162 @@ class Cerebellum(object):
                 if self.rest_poll_s > 0:
                     time.sleep(self.rest_poll_s)
             obs = self._observe(force=True) or obs
+        # 回城整备完手里还举着火把，下一趟下沙盒会一路空烧耐久（实机第 12→13 轮：
+        # 夜里举火把守完直接撤离回家，没走天亮收火把，第 14 轮白天进门照样白烧）。
+        # 家园没有黑夜威胁，收火把恒安全；缺斧/缺 equip 科技时 _sheath_torch 静默失败。
+        if _equipped_prefab(obs) == "torch":
+            self._sheath_torch(obs, force_refresh=False)
         if self.hippocampus is not None:
             self.hippocampus.mark_waterline_audit(self._now())
         return self._finish(
             "home_pitstop", True, "DONE", "家园整备完成",
-            delta={"deposited": deposited, "rested": rested},
+            delta={
+                "deposited": deposited,
+                "boards_deposited": boards_deposited,
+                "compressed": compressed,
+                "rested": rested,
+            },
         )
+
+    @staticmethod
+    def _wants_compression(flag):
+        """只有显式 compress_logs=True 才压。wood_10k 与满仓都不自动压板。"""
+        return flag is True
+
+    def _deposit_boards(self, obs):
+        """只存木板。技能不认 targets 就放弃，绝不退化成「顺手把原木也存了」。"""
+        house = _skill(self.registry, "warehouse_deposit")
+        fn = getattr(house, "execute", None) if house is not None else None
+        if not callable(fn):
+            return None
+        try:
+            return fn(snap=obs, targets=["boards"])
+        except Exception:
+            return None
+
+    @staticmethod
+    def _boards_deposit_actual(got):
+        """存板技能把木板记在 junk 桶里（不是原木进度），这里只取板数。"""
+        junk = _delta(got).get("junk")
+        if not isinstance(junk, dict):
+            return 0
+        try:
+            return max(0, int(junk.get("boards") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _goal_needs_warehouse(self):
+        """当前目标是不是「把仓库塞满」。旧 logs 目标完全不走新分支。"""
+        hip = self.hippocampus
+        goal = getattr(hip, "goal", None) if hip is not None else None
+        if not isinstance(goal, dict):
+            return False
+        return str(goal.get("mode") or "logs") in (
+            "fill_warehouse", "tech_and_fill_warehouse",
+        )
+
+    @staticmethod
+    def _panel_hydrated(got):
+        """这次技能调用是否真的开过家园仓库面板。
+
+        拿不到结果、坐标未验证、或在开面板前就退了（没有可存目标），都不算
+        水合，之后的读数仍可能只有半份，不许倒退覆盖已水合的格数。
+        """
+        if got is None:
+            return False
+        return _code(got) not in _NO_PANEL_CODES
+
+    def _sync_warehouse_slots(self, obs, allow_decrease=False):
+        """把这一轮的仓库格数快照写回海马体。读不到就保持旧值，不落 0。
+
+        allow_decrease=False（默认）时只接受不降的读数：家园/沙盒仓库面板
+        没打开前，HomeResource 常只给半份（19/60），会把 30/60 倒退覆写掉。
+        真开过面板水合后的那一轮由调用方传 True，增减都权威落盘。
+        返回值是写回后海马体里的权威空格数（退化读数被拒时不是本轮读到的值），
+        调用方拿它判 free<=6 防杂物线。
+        """
+        hip = self.hippocampus
+        if hip is None or not hasattr(hip, "update_warehouse_state"):
+            return None
+        if not isinstance(obs, dict):
+            return None
+        free = obs.get("warehouse_free_slots")
+        if free is None:
+            return None
+        args = (obs.get("warehouse_used"), obs.get("warehouse_capacity"), free)
+        kwargs = {"log_partial": obs.get("warehouse_log_partial")}
+        # wood_10k 口径：仓库原木/木板跟着格数一起同步。压板后原木真的变少，
+        # 只有开过仓库面板（allow_decrease=True）才允许落这个减少。
+        house = obs.get("warehouse")
+        if isinstance(house, dict):
+            if house.get("log") is not None:
+                kwargs["warehouse_log"] = house.get("log")
+            if house.get("boards") is not None:
+                kwargs["warehouse_boards"] = house.get("boards")
+        written = None
+        try:
+            written = hip.update_warehouse_state(
+                *args, allow_decrease=allow_decrease, **kwargs
+            )
+        except TypeError:
+            # 旧 mock 的海马体不认 allow_decrease / 木板字段，逐级退回原签名。
+            for key in ("warehouse_boards", "warehouse_log"):
+                kwargs.pop(key, None)
+            try:
+                written = hip.update_warehouse_state(
+                    *args, allow_decrease=allow_decrease, **kwargs
+                )
+            except TypeError:
+                try:
+                    written = hip.update_warehouse_state(*args, **kwargs)
+                except Exception:
+                    return None
+            except Exception:
+                return None
+        except Exception:
+            return None
+        # 本次退化读数可能被海马体拒了：带回去的必须是权威 free，
+        # 否则 home_pitstop 会拿退化的 40 绕过 free<=6 防杂物保护。
+        return self._authoritative_free(written, hip, free)
+
+    @staticmethod
+    def _authoritative_free(written, hip, fallback):
+        """写回之后以海马体里的仓库空格为准，取不到才回退本轮读数。"""
+        for src in (written, getattr(hip, "goal", None)):
+            if not isinstance(src, dict):
+                continue
+            got = _num(src.get("warehouse_free_slots"))
+            if got is not None:
+                return got
+        return fallback
+
+    def _junk_exclude(self):
+        """清包时要留在身上的 prefab。只有「科技先行」目标且机器没造好才护镐。"""
+        hip = self.hippocampus
+        goal = getattr(hip, "goal", None) if hip is not None else None
+        if not isinstance(goal, dict):
+            return []
+        if not goal.get("require_science"):
+            return []
+        if getattr(hip, "science_machine_built", False):
+            return []
+        return ["pickaxe", "goldenpickaxe"]
+
+    def _warehouse_nearly_full(self, obs, free_slots=None):
+        """仓库只剩 ≤6 格（或已满）且当前是满仓目标：清杂物必须让路给原木。
+
+        只动 fill_warehouse / tech_and_fill_warehouse 两个新目标，旧 logs 目标
+        100% 保持原有清包行为。调用方要自己处理「背包也满了」的死局。
+        """
+        if not self._goal_needs_warehouse():
+            return False
+        goal = getattr(self.hippocampus, "goal", {}) or {}
+        free = _num(free_slots)
+        if free is None:
+            free = _num(goal.get("warehouse_free_slots"))
+        if free is None:
+            free = _num(obs.get("warehouse_free_slots")) if isinstance(obs, dict) else None
+        return free is not None and free <= 6
 
     def travel(self, dest="sandbox"):
         obs = self._observe(force=False)
@@ -989,6 +2025,16 @@ class Cerebellum(object):
             return self._finish("travel", False, "BLOCKED", "未知目的地 %s" % dest)
         self._invalidate()
         if _ok(got):
+            if dest == "sandbox":
+                # 落地后重读一次：上一趟夜里撤离时手上的火把会原样带到白天。
+                self._adopt(obs, force=True)
+                if (
+                    _phase_of(obs) not in ("night", "imminent_night")
+                    and _equipped_prefab(obs) == "torch"
+                ):
+                    # 白天/黄昏进门就收火把换斧头，别扛着燃烧的火把在树旁空烧耐久。
+                    # 黑夜/临夜绝不收：收火把等于喂查理，耐久烧光也比熄火强。
+                    self._sheath_torch(obs, force_refresh=False)
             return self._finish(
                 "travel", True, "DONE", _reason(got) or ("前往 %s" % dest),
                 delta=_delta(got),
@@ -1064,6 +2110,9 @@ class Cerebellum(object):
         if action == "player_dead":
             # 幽灵界面没有回家按钮，点了只会空耗。停手等人工处理。
             return
+        if action == "fight_hostile":
+            self._fight_hostile(obs, act=act)
+            return
         if action == "escape_home":
             self._escape(obs, act=act)
             return
@@ -1098,10 +2147,58 @@ class Cerebellum(object):
         if action == "night_hold":
             self._night_hold(obs)
 
+    def _fight_hostile(self, obs, act=None):
+        """脊髓判过五重门槛才走到这里。技能缺失/返回失败都立刻无缝转回家。"""
+        got = _call(_skill(self.registry, "fight_hostile"), "execute", snap=obs)
+        if not _ok(got):
+            self._escape(obs, act=act)
+            return
+        self._invalidate()
+
+    def _wear_body_armor(self, obs):
+        """造完木甲补穿一次。已经穿着/包里没有/换装失败都静默，不覆盖造装成功。"""
+        try:
+            if _body_armor_prefab(obs) == "armorwood":
+                return False
+            if waterline.carried_count(obs, "armorwood") <= 0:
+                return False
+            got = _call(_skill(self.registry, "equip"), "execute",
+                        snap=obs, prefab="armorwood")
+            return _ok(got)
+        except Exception:
+            return False
+
+    def _wake_home_bag(self, obs):
+        """家园主背包懒加载：开合一次背包再重读，避免 slot 1..9 漏读。
+
+        回城/造装后 CInventory.itemLst 可能只挂着半份快照。真机才动：
+        没有 tap_fn、或 btn_bag/panel_close 未验证就原样返回。
+        """
+        if not isinstance(obs, dict) or obs.get("scene_kind") != "home":
+            return obs
+        if not _bag_looks_lazy(obs):
+            return obs
+        if self.tap_fn is None:
+            return obs
+        bag_ok, bag_xy = skill_pack._verified_xy(self.coords, "btn_bag")
+        close_ok, close_xy = skill_pack._verified_xy(self.coords, "panel_close")
+        if not bag_ok or not close_ok:
+            return obs
+        skill_pack._tap(self.tap_fn, bag_xy)
+        if self.sweep_settle_s > 0:
+            time.sleep(0.8)
+        skill_pack._tap(self.tap_fn, close_xy)
+        if self.sweep_settle_s > 0:
+            time.sleep(0.4)
+        self._invalidate()
+        return self._observe(force=True) or obs
+
     def _night_hold(self, obs):
         skill = _skill(self.registry, "night_hold")
         got = _call(skill, "execute", snap=obs)
-        if _code(got) == "NO_TORCH_MATERIAL":
+        # 举火把只要没核验成功就撤：NO_TORCH_MATERIAL 是没料，EQUIP_UNVERIFIED
+        # 是换装失手（手里可能还是斧头）。两种情况在夜里原地轮询都只会被查理拍死。
+        if got is not None and not _ok(got):
             self._escape(obs)
             return
         if not isinstance(obs, dict):
@@ -1115,6 +2212,10 @@ class Cerebellum(object):
             # 进夜前那份 obs 还写着斧头。真机 read_fast 的 equipped 恒为 None，
             # 这里不全量刷一次就永远不敢出门夜探。
             self._adopt(obs, force=True)
+        # 守夜轮询的血量基准：拿进夜前这一帧的 hp，之后每次快读滚动更新。
+        self._night_prev_hp = _num(obs.get("hp", obs.get("health")))
+        # 累计掉血的参照点必须是进夜时的血量，不能跟着滚动基准一起被拉低。
+        self._night_peak_hp = self._night_prev_hp
         for _i in range(self.max_night_polls):
             if self._night_poll_abort(obs, skill, poll_idx=_i):
                 return
@@ -1122,7 +2223,14 @@ class Cerebellum(object):
             if self._pre_roam_relight(obs, skill):
                 return
             roamed = False
-            if self._can_night_roam(obs):
+            # 安全营火续砍优先于无产出夜探：有活火/能就地生火就先砍圈内树。
+            # 门禁不过或有风险时保持原样回退夜探/守夜，不改变旧行为。
+            camping = False
+            if self._can_night_campfire_chop(obs):
+                camping = True
+                if self._night_campfire_chop_step(obs, skill):
+                    return
+            if not camping and self._can_night_roam(obs):
                 roamed = True
                 before = skill_pack._as_xz(obs.get("position"))
                 if self._night_roam_step(obs, skill):
@@ -1141,8 +2249,265 @@ class Cerebellum(object):
                 if phase:
                     obs["time_phase"] = phase
             if phase == "day":
+                # 天亮重置「本夜不再生火」，下一夜还能重新点营火。
+                self._night_campfire_no_build = False
                 self._sheath_torch_at_dawn(obs)
                 return
+
+    def _campfire_anchor(self, obs):
+        """玩家 6 格内最近的在燃营火。没有就 None。"""
+        got = skill_pack.campfire_near(obs, _CAMPFIRE_LIGHT_DIST)
+        return got[0] if got is not None else None
+
+    def _campfire_alive(self, obs, anchor_xyz):
+        """锚点那颗营火还在不在。按坐标认，不按「离玩家 6 格」认。
+
+        砍完一棵树玩家可能已经贴到光圈边缘，拿距离重新判会把还在烧的营火
+        当成消失，白白收斧跑回火边。
+        """
+        if not isinstance(obs, dict) or anchor_xyz is None:
+            return False
+        for unit in obs.get("nearby") or []:
+            if not skill_pack.is_live_campfire(unit):
+                continue
+            dist = skill_pack._xz_dist(anchor_xyz, skill_pack._xyz(unit))
+            if dist is not None and dist <= 1.5:
+                return True
+        return False
+
+    def _campfire_trees(self, obs, anchor_xz, radius):
+        """光照锚点 radius 格内可安全砍的活树：非 twiggy、非危险区、非墙后。"""
+        if not isinstance(obs, dict) or anchor_xz is None:
+            return []
+        try:
+            limit = float(radius)
+        except (TypeError, ValueError):
+            return []
+        now = self._now()
+        cur = skill_pack._as_xz(obs.get("position"))
+        out = []
+        for unit in skill_pack.safe_choppable_trees(obs):
+            if "twiggy" in str(unit.get("prefab") or "").lower():
+                continue
+            xyz = skill_pack._xyz(unit)
+            dist = skill_pack._xz_dist(anchor_xz, xyz) if xyz else None
+            if dist is None or dist > limit + 1e-9:
+                continue
+            if xyz and self.walls is not None and hasattr(self.walls, "is_blocked"):
+                try:
+                    if self.walls.is_blocked(cur, xyz, now):
+                        continue
+                except Exception:
+                    pass
+            out.append(unit)
+        return out
+
+    def _campfire_build_ready(self):
+        """营火配方行与放置确认键都实机验证过才允许开面板。"""
+        if self.coords is None:
+            return False
+        for key in ("craft_slot_campfire", "btn_place_confirm"):
+            ok, _xy = skill_pack._verified_xy(self.coords, key)
+            if not ok:
+                return False
+        return True
+
+    def _can_night_campfire_chop(self, obs):
+        """黑夜安全营火续砍的硬门禁。任意一条不满足就 False，回退旧守夜/夜探。
+
+        安全线一条都不降：健康血线 + 理智/饥饿下限 + 无 R0 + 背包有空格 +
+        有斧 + 随时能把火把举回来 + 圈内有树（或材料够就地生火）。
+        """
+        if not isinstance(obs, dict):
+            return False
+        if obs.get("scene_kind") != "sandbox" or self.move_skill is None:
+            return False
+        hp = _num(obs.get("hp", obs.get("health")))
+        if hp is None or hp < _CAMPFIRE_MIN_HP:
+            return False
+        sanity = _num(obs.get("sanity"))
+        if sanity is not None and sanity < _CAMPFIRE_MIN_SANITY:
+            return False
+        hunger = _num(obs.get("hunger"))
+        if hunger is not None and hunger < _CAMPFIRE_MIN_HUNGER:
+            return False
+        # 0 敌怪、无 R0。有怪贴脸时直接回退旧守夜/撤离，绝不站怪身边砍树。
+        if self._walk_abort_reason(obs) is not None:
+            return False
+        free = _free_slots(obs)
+        if free is not None and free < 1:
+            return False
+        if not _has_axe(obs):
+            return False
+        # 备用火把是底线：营火一灭必须能立刻举火把，否则这片林子不进。
+        if not _has_usable_torch(obs):
+            return False
+        pos = skill_pack._xyz_pos(obs.get("position"))
+        if pos is None:
+            return False
+        near = skill_pack.campfire_near(obs, _CAMPFIRE_LIGHT_DIST)
+        if near is not None:
+            # 已有活火：营火 6 格内至少有 1 棵可砍活树。
+            self._night_campfire_no_build = False
+            anchor = skill_pack._xyz(near[0])
+            return bool(self._campfire_trees(obs, anchor, _CAMPFIRE_LIGHT_DIST))
+        if self._night_campfire_no_build:
+            # 本夜已经试过生火且失败/火灭了：不再重复开面板空耗。
+            return False
+        if not self._campfire_build_ready():
+            # 离线未提供 coords、或营火/放置键未验证：绝不盲点。
+            return False
+        if waterline.carried_count(obs, "cutgrass") < 3:
+            return False
+        if waterline.carried_count(obs, "log") < 2:
+            return False
+        # 原地生火：玩家 6.5 格内至少 2 棵可砍活树，生完才有得砍。
+        return len(self._campfire_trees(obs, pos, _CAMPFIRE_BUILD_TREE_DIST)) >= 2
+
+    def _night_campfire_chop_step(self, obs, night_skill):
+        """营火圈内砍 1 棵树。True=守夜收摊，False=继续守夜轮询。
+
+        生火失败本夜不再重试；每次砍完立即全量复检，营火消失/圈内无树/背包满
+        或掉血风险都先把火把举回来，绝不摸黑站着。
+        """
+        fire_xyz = None
+        fire = self._campfire_anchor(obs)
+        if fire is not None:
+            fire_xyz = skill_pack._xyz(fire)
+        if fire_xyz is None:
+            if not self._place_night_campfire(obs):
+                self._night_campfire_no_build = True
+                self._night_relight_or_escape(obs, night_skill)
+                return True
+            fire = self._campfire_anchor(obs)
+            fire_xyz = skill_pack._xyz(fire) if fire is not None else None
+            if fire_xyz is None:
+                # 造了没落地：本夜不再重复生火，立刻举回火把。
+                self._night_campfire_no_build = True
+                self._night_relight_or_escape(obs, night_skill)
+                return True
+        # 以营火 XZ 为锚点，只砍 6 格光照圈内的 1 棵树（圈外绝不漫游）。
+        wood = _skill(self.registry, "woodcut")
+        result = _call_chop(
+            wood, obs, dig_stump=False,
+            anchor_xyz=fire_xyz, max_anchor_dist=_CAMPFIRE_LIGHT_DIST,
+        )
+        # 每次砍完立即强制复检：先重读全量，再查血量/敌怪/时间。
+        fresh = self._observe(force=True)
+        if isinstance(fresh, dict) and fresh:
+            obs = self._merge_obs(obs, fresh)
+        self._note_chop_drop(obs, result)
+        scene = obs.get("scene_kind")
+        if (scene and scene != "sandbox") or obs.get("in_world") is False:
+            # 被撤离/回城/掉线加载：立刻收摊，不在家园或加载界面动火。
+            return True
+        if self._sync_night_phase(obs) == "day":
+            # 天亮了：收斧结束守夜，下一夜重新允许点营火。
+            self._night_campfire_no_build = False
+            self._sheath_torch_at_dawn(obs)
+            return True
+        if self._check_r0_only(obs) is not None:
+            # R0 已经自己跑完撤离/反杀/停手，别再举一次火把打断它。
+            return True
+        if self._night_campfire_risk(obs):
+            # 掉血/低血：先把火把举回来；举不回来就立刻撤离保命。
+            self._night_relight_or_escape(obs, night_skill)
+            return True
+        if not self._campfire_alive(obs, fire_xyz):
+            # 营火没了：本夜不再重复生火，反正火把已经举起来。
+            self._night_campfire_no_build = True
+            self._night_relight_or_escape(obs, night_skill)
+            return False
+        trees = self._campfire_trees(obs, fire_xyz, _CAMPFIRE_LIGHT_DIST)
+        free = _free_slots(obs)
+        if not trees or (free is not None and free < 1):
+            # 圈内砍空或背包塞满：收斧举火把，原地守到天亮。
+            self._night_relight_or_escape(obs, night_skill)
+            return False
+        return False
+
+    def _place_night_campfire(self, obs):
+        """就地生营火。place_building 成功后必须全量重读确认真的在 6 格内。"""
+        skill = _skill(self.registry, "place_building")
+        if skill is None:
+            return False
+        got = _call(
+            skill, "execute", snap=obs,
+            prefab="campfire", allow_sandbox=True,
+        )
+        if not _ok(got):
+            return False
+        fresh = self._observe(force=True)
+        if isinstance(fresh, dict) and fresh:
+            self._merge_obs(obs, fresh)
+        return self._campfire_anchor(obs) is not None
+
+    def _night_relight_or_escape(self, obs, night_skill):
+        """收斧后立刻把火把举回来。举不回来就立刻撤离，绝不摸黑站着。"""
+        got = _call(night_skill, "execute", snap=obs)
+        if got is None or not _ok(got):
+            self._escape(obs)
+            return False
+        self._adopt(obs, force=True)
+        return True
+
+    def _note_chop_drop(self, obs, result):
+        """把 WoodcutSkill 的掉血补进观测：被啃一口要立刻反应，不等下一份快照。"""
+        if not isinstance(obs, dict):
+            return
+        delta = _delta(result)
+        hp = _num(delta.get("hp"))
+        drop = _num(delta.get("hp_drop"))
+        if hp is not None:
+            now = _num(obs.get("hp", obs.get("health")))
+            if now is None or hp < now:
+                obs["hp"] = hp
+        if drop is not None and drop > 0:
+            obs["hp_drop"] = drop
+
+    def _sync_night_phase(self, obs):
+        """本机轮盘相位写回 obs。读不到轮盘就退回 obs 里已有的 time_phase。"""
+        clock = self._clock_only()
+        if isinstance(clock, dict):
+            if isinstance(obs, dict):
+                obs["clock"] = clock
+                phase = clock.get("phase")
+                if phase:
+                    obs["time_phase"] = phase
+            return str(clock.get("phase") or "")
+        return _phase_of(obs)
+
+    def _night_campfire_risk(self, obs):
+        """砍完复检的掉血风险。R0（敌怪/死亡）由调用方先单独跑，避免重复动作。"""
+        if not isinstance(obs, dict):
+            return True
+        hp = _num(obs.get("hp", obs.get("health")))
+        if hp is not None and hp <= _NIGHT_HP:
+            return True
+        # 砍树期间峰值也要跟着刷新：进夜以后一直砍、没走守夜轮询时，峰值就停在
+        # 进夜那帧，累计掉血才有个不动的锚。
+        if hp is not None:
+            if self._night_peak_hp is None:
+                self._night_peak_hp = (
+                    self._night_prev_hp
+                    if self._night_prev_hp is not None else hp
+                )
+            if hp > self._night_peak_hp:
+                self._night_peak_hp = hp
+        base = self._night_prev_hp
+        drop = _num(obs.get("hp_drop"))
+        if drop is None and hp is not None and base is not None:
+            drop = base - hp
+        if drop is not None and drop >= _NIGHT_DROP_ABORT:
+            return True
+        if (
+            hp is not None
+            and self._night_peak_hp is not None
+            and (self._night_peak_hp - hp) >= _NIGHT_CUMULATIVE_DROP_ABORT
+        ):
+            # 穿木甲挨两口猎犬累计 8 血：滚动基准每口只看到 4，这里兜住。
+            return True
+        return False
 
     def _can_night_roam(self, obs):
         """夜探前置全过才出门：手里真举着健康火把、有余量、血厚、没有 R0。
@@ -1203,9 +2568,8 @@ class Cerebellum(object):
             if scene and scene != "sandbox":
                 # 一刷发现已经不在沙盒（被撤离或回城），别再捡也别再记。
                 return True
-            # 开雾顺手记树林。黑夜只登记，绝不砍树。
-            trees = obs.get("choppable_trees") or []
-            n_trees = len(trees) if isinstance(trees, list) else 0
+            # 开雾顺手记安全树林。黑夜只登记，绝不砍树；危险树一片也不记。
+            n_trees = self._safe_tree_count(obs)
             if self.hippocampus is not None and hasattr(self.hippocampus, "record_forest"):
                 self.hippocampus.record_forest(obs.get("position"), n_trees, now=self._now())
             if self.explorer is not None:
@@ -1264,9 +2628,10 @@ class Cerebellum(object):
         return self._relight_night_torch(obs, skill)
 
     def _relight_night_torch(self, obs, skill):
-        """夜探途中火把见底：现场续造/换把。没料就撤。True 表示该收摊。"""
+        """夜探途中火把见底：现场续造/换把。没料或没核验成功就撤。True 表示该收摊。"""
         got = _call(skill, "execute", snap=obs)
-        if _code(got) == "NO_TORCH_MATERIAL":
+        # 换把没核验（EQUIP_UNVERIFIED 等）等于手里没火把，继续走就是熄火等死。
+        if got is not None and not _ok(got):
             self._escape(obs)
             return True
         self._adopt(obs, force=True)
@@ -1277,22 +2642,73 @@ class Cerebellum(object):
 
         贴脸被咬时直接读条回家，读条那几秒还在蜘蛛网里挨咬。先朝威胁合斥力
         反方向拉开约 15 格，脱离蛛网与仇恨，再走 escape_home。
-        act=None 的旧调用方行为不变，只在视野里真有近敌时才多跑一段。
+        act=None 的旧调用方行为不变，只在视野里真有近敌或这一帧刚被拍掉血时多跑一段。
+
+        例外：低血 / 12 格内高速猎犬/高脚鸟 —— 跑不过就别跑，直接读条回家。视野
+        全盲的突发掉血也直接读条（中轻伤不知道谁咬的，盲跑 15 格容易撞进怪怀里）；
+        只有掉血 ≥40 才按树精重拍特征先拉开 15 格，防连拍。
         """
+        # 撤离等于这一夜结束：下一夜重新评估能不能原地生营火。
+        self._night_campfire_no_build = False
         params = _reflex_params(act)
-        if params.get("flee") or _danger_near(obs, _FLEE_NEAR_RADIUS):
+        urgent = self._urgent_escape_now(obs, act)
+        fled = False
+        if not urgent and (params.get("flee")
+                           or _danger_near(obs, _FLEE_NEAR_RADIUS)
+                           or _acute_drop(obs, act)):
             self._flee_from_danger(obs, act)
+            fled = True
+        escape_snap = obs
+        if fled:
+            # 逃跑已经推进了坐标：把最新快读并进快照，别让 escape_home 拿逃跑前的
+            # 旧坐标当 before，否则 _wait_home 会把「沙盒里跑了 15 格」误判成到家。
+            escape_snap = self._escape_snap(obs)
         skill = _skill(self.registry, "escape_home")
         if skill is not None and hasattr(skill, "escape_home"):
-            _call(skill, "escape_home", snap=obs)
+            _call(skill, "escape_home", snap=escape_snap)
         else:
-            _call(skill, "execute", snap=obs)
+            _call(skill, "execute", snap=escape_snap)
         if self.hippocampus is not None and hasattr(self.hippocampus, "add_stat"):
             self.hippocampus.add_stat("escapes", 1)
         self._invalidate()
 
+    def _escape_snap(self, obs):
+        """逃跑后交给 escape_home 的快照：有带坐标的快读就合并最新位置。
+
+        快读拿不到 position 时就退回原快照（_land 已把落点写回 obs），绝不编坐标。
+        """
+        base = dict(obs) if isinstance(obs, dict) else {}
+        fast = self._read_fast()
+        if not isinstance(fast, dict) or not fast:
+            return base
+        if skill_pack._xyz_pos(fast.get("position")) is None:
+            return base
+        for key, val in fast.items():
+            # 快读里没扫到的字段是 None，别拿它覆盖 obs 已有的值。
+            if val is None and key in base:
+                continue
+            base[key] = val
+        return base
+
+    def _urgent_escape_now(self, obs, act=None):
+        """跑不过就别跑：血 ≤60、12 格内高速追击怪、或盲掉血不重，直接读条回家。
+
+        判断的唯一事实来源是 combat.should_urgent_escape。视野全盲却突然掉血时：
+        单次 <40 不知道是谁咬的，盲挑方向走 15 格容易撞进看不见的高脚鸟/猎犬怀里，
+        原地读条最稳；只有 ≥40（树精无甲重拍特征）才返回 False，由 _escape 先反向
+        拉开 15 格再回城。
+        """
+        return combat.should_urgent_escape(
+            obs if isinstance(obs, dict) else {}, act,
+            urgent_hp=_URGENT_HP, fast_radius=_URGENT_FAST_RADIUS,
+        )
+
     def _flee_from_danger(self, obs, act=None):
-        """朝威胁合斥力反方向拉开 ~15 格。绝不传 abort_fn，别被同一条 R0 自我打断。"""
+        """朝威胁合斥力反方向拉开 ~15 格。绝不传 abort_fn，别被同一条 R0 自我打断。
+
+        视野里还没刷新出树精坐标、但这一帧确实被拍掉血（突发掉血）时，也照样挑一个
+        不撞墙的 8 方向开放方向先跑 15 格；绝不站在树精面前原地读条。
+        """
         if self.move_skill is None or not isinstance(obs, dict):
             return None
         if obs.get("scene_kind") != "sandbox":
@@ -1304,7 +2720,7 @@ class Cerebellum(object):
         if cur is None:
             return None
         threats = self._threat_points(obs, act)
-        if not threats:
+        if not threats and not _acute_drop(obs, act):
             return None
         rx = 0.0
         rz = 0.0
@@ -1347,7 +2763,11 @@ class Cerebellum(object):
         return pts
 
     def _flee_spread_dest(self, cur, threats):
-        """合斥力为 0 时的兜底：8 个方向里选离最近威胁最远、且不撞墙的 15 格落点。"""
+        """合斥力为 0 时的兜底：8 个方向里选离最近威胁最远、且不撞墙的 15 格落点。
+
+        没有威胁坐标（树精拍完一掌但 nearby 还没刷新）时，任何一个不撞墙的开放方向
+        都行：按 45° 顺序取第一个可走的，先离开原地再说。
+        """
         now = self._now()
         best = None
         best_score = None
@@ -1359,7 +2779,10 @@ class Cerebellum(object):
             ]
             if _wall_blocked(self.walls, cur, dest, now):
                 continue
-            near = min(math.hypot(dest[0] - tx, dest[2] - tz) for tx, tz in threats)
+            if threats:
+                near = min(math.hypot(dest[0] - tx, dest[2] - tz) for tx, tz in threats)
+            else:
+                near = 0.0
             if best_score is None or near > best_score + 1e-9:
                 best_score = near
                 best = dest
@@ -1452,9 +2875,12 @@ class Cerebellum(object):
             obs["hp_drop"] = drop
         return obs
 
+    def _safe_tree_count(self, obs):
+        """刨掉敌怪/巢穴 10 格禁区后还能砍的活树数。0 就是没有安全林。"""
+        return len(skill_pack.safe_choppable_trees(obs))
+
     def _explore_done(self, obs, mode, focus):
-        trees = obs.get("choppable_trees") or []
-        n_trees = len(trees) if isinstance(trees, list) else 0
+        n_trees = self._safe_tree_count(obs)
         if mode == "forest" and n_trees >= 2:
             if self.hippocampus is not None:
                 self.hippocampus.record_forest(obs.get("position"), n_trees, now=self._now())
@@ -1630,16 +3056,18 @@ class Cerebellum(object):
         if act is None or _reflex_rule(act) != "R0":
             return None
         action = _reflex_action(act)
-        if action not in ("player_dead", "escape_home"):
+        if action not in ("player_dead", "escape_home", "fight_hostile"):
             return None
         return _reflex_text(act) or action
 
     def _walk_abort_reflex(self, obs):
+        """走路中断本来就只由 R0 触发，这里只补 R0。
+
+        以前走这里会带 clock_only 再读一次轮盘（约 1 秒截屏），被猎犬追时
+        这一秒正好白送。摇杆已经停了，直接按 R0 收尾。
+        """
         try:
-            if getattr(self, "_night_roam_active", False):
-                # 夜探中断只补 R0。血/痛觉一次性标记清掉后不能再评估成 R1 守夜。
-                return self._check_r0_only(obs)
-            return self._check_reflex(obs, clock_only=True)
+            return self._check_r0_only(obs)
         except Exception:
             return None
 
@@ -1708,21 +3136,68 @@ class Cerebellum(object):
         if hasattr(self.hippocampus, "sync_from_explorer"):
             self.hippocampus.sync_from_explorer(self.explorer)
 
-    def _night_poll_abort(self, obs, skill, poll_idx=0):
-        """守夜中途复查。离开沙盒就停；血低逃跑；火把熄了或耐久见底就再举一次。
+    def _night_poll_abort(self, obs, skill, poll_idx=0, prev_hp=None):
+        """守夜中途复查。离开沙盒就停；死亡/突发掉血/血低逃跑；火把熄了或耐久见底就再举一次。
 
         真机 read_fast 不扫背包，equipped 固定 None。那种帧不要每 2 秒全量扫堆，
         只在 poll_idx % 4 == 3（约 8 秒）force observe 一次，残血再交给 NightHold 换装。
         快读真的给了装备（离线 mock）时仍立即判断。
+
+        穿木甲被鱼人/蜘蛛/触手拍一下只掉 6~12 血，等 hp<=60 才反应往往已经护甲
+        碎裂、血线直接见底。这里用滚动基准 prev_hp 抓单次掉血，再用只升不降的
+        本夜峰值抓累计掉血（穿木甲挨猎犬一口只有 4 血），并给全量轮询补上
+        R0 敌怪检查：黑夜里有 merm/spider/hound/leif 走近就立刻撤。
         """
         fast = self._read_fast()
         if not isinstance(fast, dict) or not fast:
             return False
         scene = fast.get("scene_kind")
+        hp = _num(fast.get("hp", fast.get("health")))
+        if hp is not None and hp <= 0:
+            # 幽灵界面没有回家按钮：同步写回真实血量后直接收摊，绝不空点 escape_home。
+            if isinstance(obs, dict):
+                obs["hp"] = hp
+            return True
         if (scene and scene != "sandbox") or fast.get("in_world") is False:
             return True
-        hp = _num(fast.get("hp", fast.get("health")))
+        base = _num(prev_hp)
+        if base is None:
+            base = self._night_prev_hp
+        if base is None and isinstance(obs, dict):
+            base = _num(obs.get("hp", obs.get("health")))
+        if hp is not None:
+            self._night_prev_hp = hp
+        # 峰值只升不降：滚动基准被当前低血覆盖后，穿木甲挨猎犬一口 4 血就再也
+        # 凑不满单次阈值。这里记住本夜最高血量，用累计掉血兜底。
+        if self._night_peak_hp is None:
+            self._night_peak_hp = base if base is not None else hp
+        if hp is not None and hp > self._night_peak_hp:
+            self._night_peak_hp = hp
+        drop = None
+        if hp is not None and base is not None:
+            drop = base - hp
+        cumulative = None
+        if hp is not None and self._night_peak_hp is not None:
+            cumulative = self._night_peak_hp - hp
+        if (
+            (drop is not None and drop >= _NIGHT_DROP_ABORT)
+            or (cumulative is not None
+                and cumulative >= _NIGHT_CUMULATIVE_DROP_ABORT)
+        ):
+            # 单次突发和本夜累计哪个先到都算被拍中，报大的那个数给复盘用。
+            hit = max(drop or 0, cumulative or 0)
+            hold = obs if isinstance(obs, dict) else {}
+            hold["hp"] = hp
+            hold["hp_drop"] = hit
+            self._escape(hold, act={
+                "rule_id": "R0", "action": "escape_home",
+                "params": {"hp_drop": hit},
+                "reason": "黑夜守夜突发掉血 -%s" % hit,
+            })
+            return True
         if hp is not None and hp <= _NIGHT_HP:
+            if isinstance(obs, dict):
+                obs["hp"] = hp
             self._escape(obs)
             return True
         if fast.get("equipped") is None:
@@ -1736,10 +3211,15 @@ class Cerebellum(object):
             hold = obs
             if isinstance(fresh, dict) and fresh:
                 hold = self._merge_obs(obs, fresh)
+            if not isinstance(hold, dict):
+                hold = {}
+            # 黑夜里有鱼人/蜘蛛/猎犬/树精走近：_check_r0_only 内部已执行撤离。
+            if self._check_r0_only(hold) is not None:
+                return True
             if not _torch_fading(fresh if isinstance(fresh, dict) else {}):
                 return False
             got = _call(skill, "execute", snap=hold)
-            if _code(got) == "NO_TORCH_MATERIAL":
+            if got is not None and not _ok(got):
                 self._escape(hold if isinstance(hold, dict) else obs)
                 return True
             return False
@@ -1749,8 +3229,12 @@ class Cerebellum(object):
         hold = obs
         if isinstance(fresh, dict) and fresh:
             hold = self._merge_obs(obs, fresh)
+        if not isinstance(hold, dict):
+            hold = {}
+        if self._check_r0_only(hold) is not None:
+            return True
         got = _call(skill, "execute", snap=hold)
-        if _code(got) == "NO_TORCH_MATERIAL":
+        if got is not None and not _ok(got):
             self._escape(hold if isinstance(hold, dict) else obs)
             return True
         return False
@@ -2027,6 +3511,55 @@ def _has_live_bag(snap):
     if isinstance(snap.get("inventory"), dict):
         return True
     return isinstance(snap.get("inventory_items"), list)
+
+
+def _body_armor_prefab(snap):
+    """身上穿着的护甲 prefab。真机在 body_armor，旧快照从 equipped_items 兜底。"""
+    if not isinstance(snap, dict):
+        return ""
+    body = snap.get("body_armor")
+    if isinstance(body, dict):
+        return str(body.get("prefab") or body.get("name") or "")
+    if isinstance(body, str):
+        return body
+    rows = snap.get("equipped_items")
+    if isinstance(rows, list):
+        for it in rows:
+            if not isinstance(it, dict):
+                continue
+            try:
+                slot = int(it.get("equip_slot"))
+            except (TypeError, ValueError):
+                continue
+            if slot == 2:
+                return str(it.get("prefab") or it.get("name") or "")
+    return ""
+
+
+def _bag_looks_lazy(snap):
+    """家园背包疑似懒加载：有格子明细，但主背包那 9 格（bag_type 1 / slot 0..9）一格都没读到。"""
+    if not isinstance(snap, dict):
+        return False
+    items = snap.get("inventory_items")
+    if not isinstance(items, list) or not items:
+        return False
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        bt = it.get("bag_type", it.get("bag_key"))
+        if bt is not None:
+            try:
+                if int(bt) != 1:
+                    continue
+            except (TypeError, ValueError):
+                continue
+        try:
+            slot = int(it.get("slot"))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= slot <= 9:
+            return False
+    return True
 
 
 def _equipped_prefab(snap):

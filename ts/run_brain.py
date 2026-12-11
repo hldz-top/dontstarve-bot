@@ -7,7 +7,9 @@ HUD 状态给后续 macOS 透明悬浮窗读。密钥不进日志、不进状态
 import argparse
 import copy
 import json
+import math
 import os
+import re
 import sys
 import time
 
@@ -19,19 +21,44 @@ DEFAULT_HUD_EVENTS = os.path.join(_ROOT, "config", "hud_events.jsonl")
 DEFAULT_ESCALATION_V2 = os.path.join(_ROOT, "config", "escalation_v2.json")
 
 _FAIL_STOPS = {"BLOCKED", "NO_TARGET", "NO_TOOL", "WATERLINE_LOW", "WRONG_SCENE"}
-_BAG_KEYS = ("log", "axe", "goldenaxe", "torch", "shovel", "cutgrass", "twigs", "flint")
+_BAG_KEYS = ("log", "axe", "goldenaxe", "torch", "shovel", "cutgrass", "twigs", "flint",
+             "pickaxe", "rocks", "goldnugget", "spear", "armorwood")
 # 小脑每次快读都回调，HUD 最多 1.5 秒落一次盘。
 _LIVE_SYNC_S = 1.5
 # 沙盒一帧掉这么多血就记进海马体，交给皮层判断要不要休整。
 _HP_DROP_NOTE = 10
+# 连续这么多轮 R2 clear_panel 还没清掉面板就停手。地图/背包的红 X 打偏或者面板
+# 被反复重开时，反射会每轮都命中，干跑到 MAX_CYCLES 只是空耗（实机卡过 143 轮）。
+CLEAR_PANEL_STREAK_LIMIT = 5
+# 加载黑屏的 scene="unknown" 最多补读几次再交给皮层。
+UNKNOWN_SCENE_RETRIES = 4
 _GOALS = {
     "wood_2_stacks": (40, 40),
     "wood_20_stacks": (400, 140),
+    # 满仓目标：先挖金矿/石头 → 家园造科学机器提科技 → 砍木头把剩余空位塞满。
+    "fill_warehouse": (640, 140),
+    "tech_and_fill_warehouse": (640, 140),
+    # 1 万原木等价：仓库原木 + 木板×4。60~80 格仓库装不下，全靠家园压板（2 倍压缩）。
+    "wood_10k": (10000, 80),
+}
+# 目标名 → (海马体 goal mode, require_science)。表外旧目标仍是 logs 口径，行为不变。
+_GOAL_MODE_META = {
+    "fill_warehouse": ("fill_warehouse", False),
+    "tech_and_fill_warehouse": ("tech_and_fill_warehouse", True),
+    # 木板走精炼，不需要科学机器前置。
+    "wood_10k": ("wood_10k", False),
 }
 
 
+def resolve_goal_meta(name):
+    """给 run_brain 装配用的 (mode, require_science)。旧目标返回 ("logs", False)。"""
+    name = str(name or "wood_2_stacks")
+    mode, require = _GOAL_MODE_META.get(name, ("logs", False))
+    return mode, bool(require)
+
+
 def resolve_goal(name, target_logs=None, batch_logs=None):
-    """wood_2_stacks=40，wood_20_stacks=400。显式参数覆盖预设。"""
+    """wood_2_stacks=40，wood_20_stacks=400，满仓目标 640。显式参数覆盖预设。"""
     name = str(name or "wood_2_stacks")
     if name in _GOALS:
         target, batch = _GOALS[name]
@@ -82,6 +109,92 @@ def _pos_list(pos):
     return out
 
 
+# HUD 计划摘要只留工具名与脱敏参数。密钥/环境变量绝不落进 hud_state.json。
+_HUD_ARG_LIMIT = 8
+_HUD_SECRET_HINTS = (
+    "key", "token", "secret", "password", "passwd",
+    "authorization", "cookie", "credential",
+)
+_SECRET_RE = re.compile(r"(?:oc_sk_[A-Za-z0-9_\-]+|ghp_[A-Za-z0-9_\-]+)")
+
+
+def _scrub_secret(value, limit=64):
+    """过滤密钥形态并截断，避免长文本把 HUD 撑爆。"""
+    text = _SECRET_RE.sub("[REDACTED]", str(value if value is not None else ""))
+    return text[:limit]
+
+
+def _hud_arg_value(value, depth=0):
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        # NaN/Infinity 不是合法 JSON，别让它们混进 HUD。
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return _scrub_secret(value)
+    if isinstance(value, (list, tuple)):
+        if depth >= 1:
+            return None
+        return [_hud_arg_value(item, depth + 1) for item in list(value)[:6]]
+    if isinstance(value, dict):
+        if depth >= 1:
+            return None
+        return _hud_args(value, depth + 1)
+    return None
+
+
+def _hud_args(args, depth=0):
+    """计划步骤的脱敏参数摘要。带 key/token/secret 字样的参数整条丢掉。"""
+    if not isinstance(args, dict) or depth > 1:
+        return {}
+    out = {}
+    for idx, key in enumerate(args):
+        if idx >= _HUD_ARG_LIMIT:
+            break
+        text_key = str(key)[:40]
+        low = text_key.lower()
+        if any(hint in low for hint in _HUD_SECRET_HINTS):
+            continue
+        value = _hud_arg_value(args.get(key), depth)
+        if value is not None:
+            out[text_key] = value
+    return out
+
+
+def _safe_arg_value(value, depth=0):
+    """事件/宏参数保留原貌，只削掉密钥字段与密钥形态字符串。"""
+    if value is None or isinstance(value, bool) or isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return _SECRET_RE.sub("[REDACTED]", value)
+    if isinstance(value, (list, tuple)):
+        if depth >= 3:
+            return []
+        return [_safe_arg_value(item, depth + 1) for item in value]
+    if isinstance(value, dict):
+        if depth >= 3:
+            return {}
+        return _safe_args(value, depth + 1)
+    return _scrub_secret(value, 240)
+
+
+def _safe_args(args, depth=0):
+    """事件流用的参数副本。非密钥字段原样保留，避免改掉既有行为。"""
+    if not isinstance(args, dict) or depth > 3:
+        return {}
+    out = {}
+    for key, value in args.items():
+        text_key = str(key)
+        if any(hint in text_key.lower() for hint in _HUD_SECRET_HINTS):
+            continue
+        out[text_key] = _safe_arg_value(value, depth)
+    return out
+
+
 def _hud_live_skeleton(now):
     """第一次快读早于首轮 _publish 时的骨架，字段与 _state 对齐。"""
     return {
@@ -106,6 +219,8 @@ def _hud_live_skeleton(now):
         "warehouse_log": None,
         "free_slots": None,
         "stats": {},
+        "speed_ups": None,
+        "plan": [],
     }
 
 
@@ -271,7 +386,9 @@ def _deferrable_travel(results):
 class NervousRunner(object):
     def __init__(self, sensory, reflex_shield, hippocampus, cerebellum, cortex,
                  hud_state_path=None, hud_events_path=None, escalation_path=None,
-                 max_cycles=120, max_stalls=6, logger=None):
+                 max_cycles=120, max_stalls=6, logger=None,
+                 max_clear_panel_streak=CLEAR_PANEL_STREAK_LIMIT,
+                 unknown_retry_sleep_s=3.0):
         self.sensory = sensory
         self.reflex_shield = reflex_shield
         self.hippocampus = hippocampus
@@ -288,21 +405,41 @@ class NervousRunner(object):
             self.max_stalls = max(1, int(max_stalls))
         except (TypeError, ValueError):
             self.max_stalls = 6
+        try:
+            self.max_clear_panel_streak = max(1, int(max_clear_panel_streak))
+        except (TypeError, ValueError):
+            self.max_clear_panel_streak = CLEAR_PANEL_STREAK_LIMIT
+        try:
+            self.unknown_retry_sleep_s = max(0.0, float(unknown_retry_sleep_s))
+        except (TypeError, ValueError):
+            self.unknown_retry_sleep_s = 3.0
+        # 家园懒背包只在一次连续停留里唤醒一次；离开 home 清零。
+        self._home_bag_woke_streak = 0
         self.logger = logger
         self._live_ts = 0.0
         self._last_hp = None
+        # 本轮 _note_cycle_hp 已记过的跨轮掉血 (from, to)。用来和小脑的同一次
+        # hp_drop 急性事件去重，避免同一口海马体记两遍。
+        self._cycle_hp_note = None
         self._dead_flag = False
+        # 当前计划步骤快照。只在 _act 里推进，_state 只读地附到 HUD。
+        self._active_plan = {"steps": [], "active_idx": -1}
 
     def run(self):
         last_result = None
         last_decision = None
         stalls = 0
+        clear_panel_streak = 0
         cycles = 0
         deferred = []
         try:
             while cycles < self.max_cycles:
                 cycles += 1
                 obs = self._observe()
+                # 回城/进沙盒的加载黑屏只给出 scene="unknown"：先等它落定，
+                # 别把瞬态当成「场景不明」丢给皮层触发 CORTEX_ESCALATE。
+                obs = self._settle_unknown_scene(obs)
+                self._sync_goal_truth(obs)
                 self._note_cycle_hp(obs)
                 # 沙盒 hp<=0 是幽灵界面，任何宏都没有意义。先停手再谈目标。
                 if self._dead_guard(obs):
@@ -314,10 +451,28 @@ class NervousRunner(object):
                     )
                     return self._summary(True, "GOAL_DONE", cycles)
                 reflex = self._reflex(obs)
+                # 面板关不掉的止损：R2 clear_panel 每轮都会重新命中，主循环却没有任何
+                # 进展。连续 max_clear_panel_streak 轮还挡着就直接升级停手，别空转。
+                # 任何一轮不是 clear_panel（皮层接管 / 面板清掉了）就立刻清零。
+                if _reflex_action_name(reflex) == "clear_panel":
+                    clear_panel_streak += 1
+                else:
+                    clear_panel_streak = 0
                 if reflex is not None:
                     self._note_step(obs, reflex=reflex)
                     if self._dead_guard(obs, reflex):
                         return self._halt_dead(obs, cycles, last_decision, last_result)
+                    if clear_panel_streak >= self.max_clear_panel_streak:
+                        self._write_escalation(
+                            "STALLED", cycles, obs, last_decision, last_result,
+                        )
+                        self._publish(
+                            obs, cycles, kind="escalate",
+                            thought="连续 %d 轮关面板失败，止损" % clear_panel_streak,
+                            decision=last_decision, result=last_result,
+                            reflex=reflex,
+                        )
+                        return self._summary(False, "STALLED", cycles)
                     # 黄昏末段备火把：走小脑 _run_reflex，不算逃跑、不计入死循环。
                     if _reflex_action_name(reflex) == "prep_torch":
                         cb = self.cerebellum
@@ -363,6 +518,9 @@ class NervousRunner(object):
                         )
                         return self._summary(False, "STALL_ESCALATE", cycles)
                     continue
+                # 家园主背包启动/回城是懒加载的：皮层规划前开合一次唤醒，
+                # 但同一次家园停留只做一次，空包也不会每轮空点。
+                obs = self._maybe_wake_home_bag(obs)
                 decision = self._think(obs, last_result)
                 last_decision = decision
                 status = str(decision.get("status") or "continue")
@@ -430,6 +588,133 @@ class NervousRunner(object):
             return {}
         return snap if isinstance(snap, dict) else {}
 
+    def _sync_goal_truth(self, obs):
+        """把感知到的硬事实写回海马体：科学机器已建 / 仓库格数快照。
+
+        满仓目标的 goal_done 全靠这两个；读不到就保持旧值，绝不落 0 冒充仓满。
+        仓库格数只认家园场景：沙盒/unknown 的 HomeResource 只是半份懒加载读数，
+        盲目写回会把水合过的 30/60 倒退成 19/60，破坏 free<=6 防杂物保护。
+        """
+        hip = self.hippocampus
+        if hip is None or not isinstance(obs, dict):
+            return
+        scene = obs.get("scene_kind")
+        if scene == "home" and obs.get("has_science_machine"):
+            mark = getattr(hip, "mark_science_built", None)
+            if callable(mark) and not getattr(hip, "science_machine_built", False):
+                try:
+                    mark(True)
+                except Exception:
+                    pass
+        if scene != "home":
+            return
+        free = obs.get("warehouse_free_slots")
+        if free is None:
+            return
+        update = getattr(hip, "update_warehouse_state", None)
+        if not callable(update):
+            return
+        args = (obs.get("warehouse_used"), obs.get("warehouse_capacity"), free)
+        kwargs = {"log_partial": obs.get("warehouse_log_partial")}
+        # wood_10k 的口径：仓库原木 + 木板×4。木板数量在仓库字典里，读到才透传，
+        # 读不到就保持旧值，不把 None 写成 0 冒充「仓里没板」。
+        house = obs.get("warehouse")
+        if isinstance(house, dict):
+            if house.get("log") is not None:
+                kwargs["warehouse_log"] = house.get("log")
+            if house.get("boards") is not None:
+                kwargs["warehouse_boards"] = house.get("boards")
+        try:
+            # 被动观察不做水合：家园没开仓库面板前的读数常是半份，只许不降。
+            update(*args, allow_decrease=False, **kwargs)
+        except TypeError:
+            # 旧签名 mock 不认 allow_decrease / 木板字段，逐级退回原签名。
+            for key in ("warehouse_boards", "warehouse_log"):
+                kwargs.pop(key, None)
+            try:
+                update(*args, allow_decrease=False, **kwargs)
+            except TypeError:
+                try:
+                    update(*args, **kwargs)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    @staticmethod
+    def _scene_of(obs):
+        if not isinstance(obs, dict):
+            return ""
+        return str(obs.get("scene_kind") or obs.get("scene") or "")
+
+    @classmethod
+    def _scene_is_unknown(cls, obs):
+        return cls._scene_of(obs) == "unknown"
+
+    @staticmethod
+    def _obs_dead(obs):
+        if not isinstance(obs, dict):
+            return False
+        hp = _num_or_none(obs.get("hp", obs.get("health")))
+        return hp is not None and hp <= 0
+
+    def _live_unknown_settle(self):
+        """加载瞬态的补读只有在真机装配下才值得 sleep，离线秒过。
+
+        真机有 tap_fn；DS_COORDS_NO_PROBE 是离线/干跑标记，两种都别拖慢单测。
+        """
+        if os.environ.get("DS_COORDS_NO_PROBE"):
+            return False
+        cb = self.cerebellum
+        return getattr(cb, "tap_fn", None) is not None
+
+    def _settle_unknown_scene(self, obs):
+        """加载瞬态 scene="unknown" 先补读，最多 4 次，等它落成 home/sandbox。
+
+        场景不明会把离线皮层逼进 CORTEX_ESCALATE。回城黑屏那一两帧不该停手；
+        但如果持续 unknown（或玩家已死），原样返回，后续行为与既有路径一致。
+        """
+        if not self._scene_is_unknown(obs):
+            return obs
+        for _ in range(UNKNOWN_SCENE_RETRIES):
+            if self._obs_dead(obs):
+                return obs
+            if self.unknown_retry_sleep_s > 0 and self._live_unknown_settle():
+                time.sleep(self.unknown_retry_sleep_s)
+            fresh = self._observe()
+            if not isinstance(fresh, dict) or not fresh:
+                continue
+            obs = fresh
+            if not self._scene_is_unknown(obs) or self._obs_dead(obs):
+                break
+        return obs
+
+    def _maybe_wake_home_bag(self, obs):
+        """家园主背包懒加载：一次家园停留只开合一次，离开 home 就清零。
+
+        小脑内部自己判断 _bag_looks_lazy / tap_fn，离线无副作用；这里只管
+        别在真·空包上每轮重复开合。
+        """
+        if self._scene_of(obs) != "home":
+            self._home_bag_woke_streak = 0
+            return obs
+        if self._home_bag_woke_streak > 0:
+            return obs
+        cb = self.cerebellum
+        fn = getattr(cb, "_wake_home_bag", None) if cb is not None else None
+        if not callable(fn):
+            return obs
+        self._home_bag_woke_streak = 1
+        try:
+            woke = fn(obs)
+        except Exception:
+            return obs
+        if isinstance(woke, dict) and woke:
+            return woke
+        return obs
+
     def _goal_done(self):
         hip = self.hippocampus
         if hip is None or not hasattr(hip, "goal_done"):
@@ -472,13 +757,16 @@ class NervousRunner(object):
     def _act(self, obs, cycles, decision, last_result):
         plan = decision.get("plan") if isinstance(decision, dict) else None
         if not isinstance(plan, list) or not plan:
+            # 新一轮没有计划，就别让上一轮的面包屑继续亮着。
+            self._active_plan = {"steps": [], "active_idx": -1}
             return []
+        steps = [step for step in plan if isinstance(step, dict)]
+        self._begin_plan(steps)
         results = []
-        for step in plan:
-            if not isinstance(step, dict):
-                continue
+        for idx, step in enumerate(steps):
             tool = str(step.get("tool") or "")
             args = step.get("args") if isinstance(step.get("args"), dict) else {}
+            self._mark_plan(idx, "active")
             try:
                 res = self.cerebellum.run_macro(tool, args)
             except Exception as exc:
@@ -490,17 +778,56 @@ class NervousRunner(object):
             view["args"] = dict(args)
             results.append(view)
             fresh = self._observe() or obs
+            # 这里先发布：HUD 上能同时看到前几步 ✓ 和当前步 ▶。
             self._publish(
                 fresh, cycles, kind="macro", tool=tool, args=args,
                 result=view, thought=(decision or {}).get("thought"),
                 decision=decision, reflex=view.get("reflex"),
             )
+            done = bool(view.get("ok")) and str(view.get("stop_reason") or "") == "DONE"
+            self._mark_plan(idx, "done" if done else "failed")
             # 每个宏之后立刻把快读攒下的急性变化交给海马体，不攒到下一轮。
             self._note_step(fresh, reflex=view.get("reflex"), result=view)
             # 死了或宏没做完都不再派下一步，主循环统一收尾。
             if self._dead_flag or view["stop_reason"] != "DONE":
                 break
         return results
+
+    def _begin_plan(self, steps):
+        """开一轮新计划：全部 pending，执行到哪一步再点哪一步的灯。"""
+        rows = []
+        for step in steps or []:
+            if not isinstance(step, dict):
+                continue
+            rows.append({
+                "tool": str(step.get("tool") or "")[:40],
+                "args": _hud_args(step.get("args")),
+                "status": "pending",
+            })
+        self._active_plan = {"steps": rows, "active_idx": -1}
+        return self._active_plan
+
+    def _mark_plan(self, idx, status):
+        ap = self._active_plan if isinstance(getattr(self, "_active_plan", None), dict) else None
+        if ap is None:
+            return
+        steps = ap.get("steps")
+        if not isinstance(steps, list) or not (0 <= idx < len(steps)):
+            return
+        if status not in ("active", "done", "failed", "pending"):
+            status = "pending"
+        steps[idx]["status"] = status
+        ap["active_idx"] = idx if status == "active" else -1
+
+    def _finish_plan(self, kind):
+        """done/escalate 是终态，别让 HUD 一直亮着 ▶。"""
+        ap = self._active_plan if isinstance(getattr(self, "_active_plan", None), dict) else None
+        if ap is None:
+            return
+        for row in ap.get("steps") or []:
+            if isinstance(row, dict) and row.get("status") == "active":
+                row["status"] = "done" if kind == "done" else "failed"
+        ap["active_idx"] = -1
 
     def _stall_cycle(self, results):
         if not results:
@@ -512,6 +839,8 @@ class NervousRunner(object):
 
     def _publish(self, obs, cycle, kind, thought=None, decision=None,
                  tool=None, args=None, result=None, reflex=None):
+        if kind in ("done", "escalate"):
+            self._finish_plan(kind)
         state = self._state(
             obs, cycle, kind, thought, decision, tool, args, result, reflex,
         )
@@ -555,6 +884,9 @@ class NervousRunner(object):
             scene = obs.get("scene_kind") or obs.get("scene")
             if scene:
                 state["scene"] = scene
+            # 计划与移速也随快读刷新，长宏执行中 HUD 不会停在旧步骤上。
+            state["plan"] = self._hud_plan_rows()
+            state["speed_ups"] = self._hud_speed_ups()
             state["live_ts"] = now
             _dump_atomic(path, state)
             return True
@@ -593,6 +925,12 @@ class NervousRunner(object):
                 if to is not None:
                     # 事件已经记过这次掉血，下一轮别再重复记一遍。
                     self._last_hp = to
+                note = getattr(self, "_cycle_hp_note", None)
+                if note is not None:
+                    sig = (_num_or_none(event.get("from")), to)
+                    if sig == note:
+                        # 同一口跨轮掉血，_note_cycle_hp 已经记过，别再记一遍。
+                        continue
             self._record_event(event)
             out.append(event)
         return out
@@ -630,20 +968,33 @@ class NervousRunner(object):
         return events
 
     def _note_cycle_hp(self, obs):
-        """宏与宏之间的掉血也要记账。走路里的 hp_drop 事件会用 to 回填 _last_hp 去重。"""
+        """宏与宏之间的掉血也要记账。走路里的 hp_drop 事件会用 to 回填 _last_hp 去重。
+
+        跨轮掉血必须当轮就写进 obs["hp_drop"]：上一轮结束到这一轮开局之间挨的
+        一口（Run #9c 第 4→5 轮 140→100）只记海马体的话，紧跟着的 _reflex 看不到
+        痛觉，hp=100>60 又没有 hp_drop，就会放行给皮层继续探图/砍树，等于把保命
+        脊髓短路。写进去之后同轮 R0 立刻接手。
+        """
         if not isinstance(obs, dict):
             return
+        self._cycle_hp_note = None
         hp = _num_or_none(obs.get("hp", obs.get("health")))
         if hp is None:
             return
         prev = self._last_hp
         if obs.get("scene_kind") == "sandbox" and prev is not None and hp < prev:
             drop = prev - hp
-            if drop >= _HP_DROP_NOTE:
+            if drop >= _HP_DROP_NOTE and hp > 0:
                 self._record_event({
                     "type": "hp_drop", "from": prev, "to": hp, "delta": -drop,
                     "scene": "sandbox",
                 })
+                # 已有更大的 hp_drop 就保留较大值，别把同轮更重的痛觉改小。
+                have = _num_or_none(obs.get("hp_drop"))
+                if have is None or drop > have:
+                    obs["hp_drop"] = float(drop)
+                # 小脑可能同时攒了同一次掉血的急性事件，用 (from,to) 去重。
+                self._cycle_hp_note = (float(prev), float(hp))
         self._last_hp = hp
 
     @staticmethod
@@ -679,6 +1030,38 @@ class NervousRunner(object):
             decision=decision, result=last_result,
         )
         return self._summary(False, "PLAYER_DEAD", cycles)
+
+    def _hud_plan_rows(self):
+        """只读副本。HUD 拿到的永远不是内部列表的引用。"""
+        rows = []
+        active_plan = getattr(self, "_active_plan", None)
+        if isinstance(active_plan, dict):
+            for row in active_plan.get("steps") or []:
+                if not isinstance(row, dict):
+                    continue
+                status = str(row.get("status") or "pending")
+                if status not in ("done", "active", "pending", "failed"):
+                    status = "pending"
+                args = row.get("args")
+                rows.append({
+                    "tool": str(row.get("tool") or ""),
+                    "args": dict(args) if isinstance(args, dict) else {},
+                    "status": status,
+                })
+        return rows
+
+    def _hud_speed_ups(self):
+        """移速只读，取不到就是 None，绝不因为 HUD 抛异常。"""
+        pace = getattr(getattr(self.cerebellum, "move_skill", None), "speed_ups", None)
+        if pace is None or isinstance(pace, bool):
+            return None
+        try:
+            value = float(pace)
+        except (TypeError, ValueError):
+            return None
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        return round(value, 2)
 
     def _state(self, obs, cycle, kind, thought, decision, tool, args, result, reflex):
         obs = obs if isinstance(obs, dict) else {}
@@ -720,16 +1103,21 @@ class NervousRunner(object):
         except (TypeError, ValueError):
             warehouse_log = None
         reflex_view = _reflex_view(reflex if reflex is not None else (result or {}).get("reflex"))
+        if reflex_view:
+            reflex_view = dict(reflex_view)
+            reflex_view["reason"] = _scrub_secret(reflex_view.get("reason"), 240)
         macro = None
         if tool or result:
             macro = {
                 "tool": tool or (result or {}).get("tool"),
-                "args": dict(args or {}),
+                "args": _safe_args(args),
                 "stop_reason": None if not result else result.get("stop_reason"),
                 "ok": None if not result else result.get("ok"),
-                "summary": None if not result else result.get("summary"),
+                "summary": None if not result else _scrub_secret(result.get("summary"), 240),
             }
         decision = decision if isinstance(decision, dict) else {}
+        plan_rows = self._hud_plan_rows()
+        speed_ups = self._hud_speed_ups()
         return {
             "version": 2,
             "ts": time.time(),
@@ -757,7 +1145,7 @@ class NervousRunner(object):
             },
             "waterline": brief,
             "waterlines": wl if isinstance(wl, dict) else {},
-            "thought": str(thought or decision.get("thought") or "")[:240],
+            "thought": _scrub_secret(thought or decision.get("thought") or "", 240),
             "status": decision.get("status"),
             "source": decision.get("source"),
             "stage": tool or (reflex_view or {}).get("action") or kind,
@@ -767,23 +1155,28 @@ class NervousRunner(object):
             "warehouse_log": warehouse_log,
             "free_slots": obs.get("bag_free_slots", obs.get("free_slots")),
             "stats": stats,
+            "speed_ups": speed_ups,
+            "plan": plan_rows,
         }
 
     def _event(self, state, kind, tool, args, result, reflex):
         goal = state.get("goal") or {}
         clock = state.get("clock") or {}
         reflex_view = state.get("reflex")
+        summary = (None if not result else result.get("summary")) or (
+            (reflex_view or {}).get("reason")
+        )
+        if summary is not None:
+            summary = _scrub_secret(summary, 240)
         return {
             "ts": state.get("ts"),
             "cycle": state.get("cycle"),
             "kind": kind,
             "tool": tool,
-            "args": dict(args or {}),
+            "args": _safe_args(args),
             "stop_reason": None if not result else result.get("stop_reason"),
             "ok": None if not result else result.get("ok"),
-            "summary": (None if not result else result.get("summary")) or (
-                (reflex_view or {}).get("reason")
-            ),
+            "summary": summary,
             "thought": state.get("thought"),
             "status": state.get("status"),
             "source": state.get("source"),
@@ -963,7 +1356,9 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
         hip.recent_events = []
         hip.stats = hip_mod._empty_stats()
         hip.waterline_audit = hip_mod._empty_audit()
-    hip.set_goal(name, target, batch_logs=batch)
+    mode, require_science = resolve_goal_meta(name)
+    hip.set_goal(name, target, batch_logs=batch,
+                 mode=mode, require_science=require_science)
 
     log = actions.LogTail(state.EVENT_PATTERNS)
     _acts, run = actions.build_actions(coords, log)
@@ -986,7 +1381,8 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
     )
 
     def craft_fn(item, snap=None):
-        cn = {"axe": "斧子", "torch": "火把", "shovel": "铲子"}.get(item, item)
+        cn = {"axe": "斧子", "torch": "火把", "shovel": "铲子",
+              "spear": "长矛", "armorwood": "木甲"}.get(item, item)
         src = snap if isinstance(snap, dict) else getattr(perc, "_full", None)
         scene = None
         if isinstance(src, dict):
@@ -1017,18 +1413,34 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
         tap_fn=tap_fn,
         read_fast_fn=perc.read_fast,
         read_full_fn=lambda: perc.read_full(force=True),
+        # 轻量读：换装核验只要背包（~0.55s），找树/找桩只要单位（~1.9s）。
+        read_inv_fn=perc.read_inventory,
+        read_nearby_fn=perc.read_nearby,
         move_skill=move,
         craft_skill=craft,
         craft_fn=craft_fn,
         coords=coords,
         run_fn=run,
         settle_s=1.2,
+        equip_settle_s=1.0,
         enter_settle_s=1.2,
-        escape_settle_s=1.2,
+        escape_settle_s=0.6,
+        # 真机 EquipSkill 靠这一帧动态定位物品菜单的「装备」按钮：
+        # slot=0 长矛的按钮在 (2004, 261)，静态 bag_menu_equip 会点空。
+        grab_fn=hud_locator._screencap,
         has_close_x_fn=lambda: clock.has_close_x(hud_locator._screencap()),
+        # 04:00 每日签到弹窗《探险启程》：清面板和 R2 都要认这个红叉。
+        has_daily_popup_fn=lambda: clock.has_daily_popup_close_x(hud_locator._screencap()),
+        # 自卫清怪的入夜熔断要能在砍怪间隙极速复查轮盘（只读像素，不进皮层）。
+        clock_fn=sens.check_clock_only,
     )
     # 真机没标定开背包吃食物。家园 ≤5 级回城约 5 秒免费回满，关掉进食避免空点卡死。
-    shield = reflex_shield.ReflexShield(can_eat=False)
+    # 传 coords：btn_attack 未验证时脊髓绝不放行自卫反杀。
+    shield = reflex_shield.ReflexShield(can_eat=False, coords=coords)
+    # 遮挡面板只有 overlay 一档；给脊髓挂一个独立的 04:00 签到弹窗探测器，
+    # 免得感知层没给 panel 时签到弹窗一直盖着屏幕空转。
+    shield.daily_popup_fn = lambda: clock.has_daily_popup_close_x(
+        hud_locator._screencap())
     cb = muscle_memory.Cerebellum(
         sens, shield, hip, reg,
         move_skill=move, tap_fn=tap_fn, coords=coords,
@@ -1057,7 +1469,9 @@ def _dry_run(args):
     world = _DryWorld()
     sens = _DrySens(world)
     hip = hip_mod.Hippocampus(path=False)
-    hip.set_goal(name, target, batch_logs=batch)
+    mode, require_science = resolve_goal_meta(name)
+    hip.set_goal(name, target, batch_logs=batch,
+                 mode=mode, require_science=require_science)
     reg = _DryReg(world)
     shield = reflex_shield.ReflexShield()
     cb = muscle_memory.Cerebellum(
@@ -1104,6 +1518,7 @@ class _DryWorld(object):
             "inventory": {
                 "cutgrass": 0, "twigs": 0, "flint": 0,
                 "axe": 0, "torch": 0, "shovel": 0, "log": 0,
+                "pickaxe": 1,
             },
             "bag_free_slots": 10,
             "equipped": None,
@@ -1196,6 +1611,14 @@ class _DryReg(object):
             world.snap["choppable_trees"] = [
                 {"id": 9, "prefab": "evergreen", "actions": [5], "dist": 3.0, "x": 4, "z": 0},
             ]
+            # 矿区：金矿石 rock2。tech_and_fill_warehouse 的前半段就要挖它。
+            world.snap["nearby"].append(
+                {"id": 4, "prefab": "rock2", "actions": [10],
+                 "dist": 5.0, "x": 5, "z": 5},
+            )
+            # 干跑世界里随身带 8 根原木：够造科学机器的 4 根，好看清两段通路。
+            inv = world.snap.setdefault("inventory", {})
+            inv["log"] = max(int(inv.get("log") or 0), 8)
             return {"ok": True, "code": "OK", "reason": "进沙盒", "delta": {}}
 
         def home(snap=None, **kwargs):
@@ -1216,12 +1639,27 @@ class _DryReg(object):
                 return {"ok": True, "code": "OK", "reason": "造%s" % item, "delta": {item: 1}}
             return fn
 
+        def mine(snap=None, **kwargs):
+            # 干跑只演示通路：每趟稳定吐 2 金块 + 3 石头，不模拟碎矿动画。
+            src = snap if isinstance(snap, dict) else world.snap
+            inv = src.setdefault("inventory", {})
+            inv["goldnugget"] = int(inv.get("goldnugget") or 0) + 2
+            inv["rocks"] = int(inv.get("rocks") or 0) + 3
+            return {"ok": True, "code": "OK", "reason": "挖矿", "delta": {}}
+
+        def build(snap=None, **kwargs):
+            return {"ok": True, "code": "OK", "reason": "科学机器已放置",
+                    "delta": {"researchlab": 1}}
+
         self._skills = {
             "enter_sandbox": _DrySkill(enter),
             "escape_home": _DrySkill(home),
             "craft_axe": _DrySkill(craft("axe", {"twigs": 1, "flint": 1})),
             "craft_torch": _DrySkill(craft("torch", {"cutgrass": 2, "twigs": 2})),
             "craft_shovel": _DrySkill(craft("shovel", {"twigs": 2, "flint": 2})),
+            "craft_pickaxe": _DrySkill(craft("pickaxe", {"twigs": 2, "flint": 2})),
+            "mine_rock": _DrySkill(mine),
+            "place_building": _DrySkill(build),
             "night_hold": _DrySkill(None),
             "clear_panel": _DrySkill(None),
             "eat_recovery": _DrySkill(None),

@@ -15,16 +15,29 @@ _FAST_DROP = (
 )
 _SUMMARY_KEYS = (
     "trees", "stumps", "cutgrass", "twigs", "flint", "log", "food",
-    "hostiles", "nests",
+    "hostiles", "nests", "rocks", "gold_rocks",
 )
 _GATHER_KEYS = ("cutgrass", "twigs", "flint", "log")
+# 轻量视野读回退时从全量快照里挑出来的子集。不含背包/装备/时钟。
+_VIEW_KEYS = (
+    "nearby", "choppable_trees", "diggable_stumps", "hostiles", "hostile_nests",
+    "position", "hp", "hunger", "sanity", "in_world", "scene_kind", "zone_id",
+)
 _FOOD_MARKS = ("berries", "berrybush", "carrot")
-_TOOLS = ("axe", "goldenaxe", "torch", "shovel", "goldenshovel", "pickaxe")
+_TOOLS = ("axe", "goldenaxe", "torch", "shovel", "goldenshovel", "pickaxe",
+          "spear", "armorwood", "armorgrass")
 _DUR_KEYS = ("dur", "durability", "left", "useLeft", "uses")
 _BAG_KEYS = (
     "cutgrass", "twigs", "flint", "log", "torch",
-    "axe", "goldenaxe", "shovel", "goldenshovel",
+    "axe", "goldenaxe", "shovel", "goldenshovel", "pickaxe",
+    "spear", "armorwood", "armorgrass",
+    "rocks", "goldnugget", "gold_nugget",
     "green_cap_cooked", "taffy", "meatballs", "carrot", "berries",
+)
+# 仓库容量四项。没展开仓库面板时都是 None，不能当 0 / 仓满。
+_WAREHOUSE_KEYS = (
+    "warehouse_used", "warehouse_capacity",
+    "warehouse_free_slots", "warehouse_log_partial",
 )
 _CLOCK_PHASES = ("day", "dusk", "imminent_night", "night")
 
@@ -47,6 +60,32 @@ class Sensory:
             snap.pop(key, None)
         return snap
 
+    def read_nearby(self):
+        """只扫单位的视野快照。有轻量读就直连，没有就退回全量读的视野子集。"""
+        perc = self.perception
+        fn = getattr(perc, "read_nearby", None) if perc is not None else None
+        if callable(fn):
+            try:
+                got = fn()
+            except Exception:
+                got = None
+            if isinstance(got, dict):
+                return got
+        snap = self._read_full(force=True, ttl=0)
+        return dict((key, snap.get(key)) for key in _VIEW_KEYS)
+
+    def read_inventory(self):
+        """只扫背包/装备的轻量快照。没有轻量读就不编一份，直接 None。"""
+        perc = self.perception
+        fn = getattr(perc, "read_inventory", None) if perc is not None else None
+        if not callable(fn):
+            return None
+        try:
+            got = fn()
+        except Exception:
+            return None
+        return got if isinstance(got, dict) else None
+
     def observe(self, force=False, ttl=8.0, check_clock=True):
         snap = self._read_full(force=force, ttl=ttl)
         scene = snap.get("scene_kind")
@@ -68,6 +107,11 @@ class Sensory:
         else:
             snap.setdefault("clock", None)
         self._note_overlay_panel(snap, dial_covered)
+        # 仓库容量快照：没读到就保持 None，别让家园懒加载的 None 冒充「仓是空的」。
+        for key in _WAREHOUSE_KEYS:
+            if key not in snap:
+                snap[key] = None
+        snap["has_science_machine"] = has_science_machine(snap)
         snap["waterlines"] = waterline.evaluate_waterlines(snap)
         snap["sweep_prefabs"] = sorted(waterline.sweep_targets(snap))
         snap["low_prefabs"] = waterline.low_targets(snap)
@@ -88,6 +132,14 @@ class Sensory:
             equipped = eq.get("prefab") or eq.get("name")
         else:
             equipped = eq
+        body = obs.get("body_armor")
+        if isinstance(body, dict):
+            body_armor = body.get("prefab") or body.get("name")
+        elif isinstance(body, str):
+            body_armor = body or None
+        else:
+            body_armor = None
+        rock_n, gold_n = rock_counts(obs)
         brief = {
             "scene": obs.get("scene_kind"),
             "in_world": obs.get("in_world"),
@@ -103,9 +155,17 @@ class Sensory:
                 "est_secs_to_night": clock.get("est_secs_to_night"),
             },
             "equipped": equipped,
+            "body_armor": body_armor,
             "tool_dur": tool_durability(obs),
             "free_slots": obs.get("bag_free_slots"),
             "warehouse_log": warehouse_log(obs),
+            "warehouse_used": obs.get("warehouse_used"),
+            "warehouse_capacity": obs.get("warehouse_capacity"),
+            "warehouse_free_slots": obs.get("warehouse_free_slots"),
+            "warehouse_log_partial": obs.get("warehouse_log_partial"),
+            "has_science_machine": obs.get("has_science_machine"),
+            "rocks": rock_n,
+            "gold_rocks": gold_n,
             "waterline": waterline.format_brief(obs.get("waterlines") or {}),
             "sweep": list(obs.get("sweep_prefabs") or []),
             "low": list(obs.get("low_prefabs") or []),
@@ -352,6 +412,52 @@ def warehouse_log(obs):
         return 0
 
 
+def safe_rock_units(obs):
+    """视野里能安全挖的矿石清单。和小脑 MineRockSkill 同一个口径（金矿优先）。"""
+    if not isinstance(obs, dict):
+        return []
+    try:
+        import skill_pack as SP
+        return list(SP.safe_mineable_rocks(obs))
+    except Exception:
+        return []
+
+
+def _is_gold_rock(unit):
+    try:
+        import domain_kb as D
+        return bool(D.is_gold_rock(unit))
+    except Exception:
+        return False
+
+
+def gold_rock_units(obs):
+    """其中金矿石（rock2）的那部分。没金矿皮层就该先挖石头凑材料。"""
+    if not isinstance(obs, dict):
+        return []
+    return [unit for unit in safe_rock_units(obs) if _is_gold_rock(unit)]
+
+
+def rock_counts(obs):
+    """(安全可挖矿石数, 其中金矿数)。一次扫完，简报里不用算两遍。"""
+    rows = safe_rock_units(obs)
+    return len(rows), sum(1 for unit in rows if _is_gold_rock(unit))
+
+
+def has_science_machine(obs):
+    """家园视野里有没有科学机器 / 炼金引擎。造过一台就不再造第二台。"""
+    if not isinstance(obs, dict):
+        return False
+    try:
+        import domain_kb as D
+    except Exception:
+        return False
+    for unit in obs.get("nearby") or []:
+        if isinstance(unit, dict) and D.is_science_machine(unit):
+            return True
+    return False
+
+
 def _put_max_dur(out, pref, val):
     try:
         num = float(val)
@@ -387,6 +493,10 @@ def tool_durability(obs):
         take(eq)
     elif isinstance(eq, str) and obs.get("equipped_dur") is not None:
         _put_max_dur(out, eq, obs.get("equipped_dur"))
+    # 身体护甲槽：armorwood/armorgrass 的耐久也要能读到。
+    body = obs.get("body_armor")
+    if isinstance(body, dict):
+        take(body)
     for key in ("equipped_items", "inventory_items", "hotbar_items"):
         rows = obs.get(key)
         if not isinstance(rows, list):
@@ -399,12 +509,24 @@ def tool_durability(obs):
 
 
 def nearby_summary(snap):
-    """视野分类计数 + 最近距离。同一单位只计一次。"""
+    """视野分类计数 + 最近距离。同一单位只计一次。
+
+    有 choppable_trees 时，树按小脑同一个口径（skill_pack.safe_choppable_trees）
+    剔除敌怪/巢穴 10 格禁区里的危险树：皮层就不会看到「5 棵可砍」被骗去砍一片
+    砍不得的蜘蛛林。没有这个字段的老快照仍走原逻辑。
+    """
     import domain_kb as D
     import skill_pack as SP
     buckets = {key: {"count": 0, "nearest_dist": None} for key in _SUMMARY_KEYS}
     if not isinstance(snap, dict):
         return buckets
+    safe_tree_keys = None
+    if isinstance(snap.get("choppable_trees"), list):
+        safe_tree_keys = {
+            _unit_key(unit)
+            for unit in SP.safe_choppable_trees(snap)
+            if isinstance(unit, dict)
+        }
     seen = set()
     for source in (
         "nearby", "choppable_trees", "diggable_stumps", "hostiles",
@@ -423,7 +545,14 @@ def nearby_summary(snap):
             kind = _classify(unit, source, D, SP)
             if not kind:
                 continue
+            if kind == "trees" and safe_tree_keys is not None and key not in safe_tree_keys:
+                continue
             _bump(buckets[kind], _dist(unit))
+    # 矿石单独按小脑口径统计：禁区里的矿不算「能挖」，金矿再单列一份。
+    for unit in safe_rock_units(snap):
+        _bump(buckets["rocks"], _dist(unit))
+        if _is_gold_rock(unit):
+            _bump(buckets["gold_rocks"], _dist(unit))
     return buckets
 
 

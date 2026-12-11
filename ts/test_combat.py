@@ -1,0 +1,1113 @@
+#!/usr/bin/env python3
+"""独立战斗模块 combat.py 的离线单测。
+
+覆盖：反杀白名单（只猎犬系）、五重门槛、脱战分级（树精一掌不能站桩读条）、
+护甲补给判断、EquipSkill 动态「装备」按钮、CraftNamedSkill 建造动画等待、
+CombatSkill 完整战斗与熔断。全部不碰 adb、不调模型。
+"""
+import math
+import os
+import unittest
+from unittest import mock
+
+import combat
+import cortex
+import domain_kb
+import hippocampus
+import muscle_memory
+import nightwatch
+import reflex_shield
+import run_brain
+import skill_base as SB
+import skill_pack
+
+
+def _res(ok=True, code="OK", reason="", delta=None):
+    return SB.SkillResult(ok=ok, code=code, reason=reason, delta=delta or {})
+
+
+def _unit(prefab, dist, x=None, z=None, uid=None):
+    row = {"prefab": prefab, "dist": dist}
+    if uid is not None:
+        row["id"] = uid
+    if x is not None:
+        row["x"] = x
+    if z is not None:
+        row["z"] = z
+    return row
+
+
+def _combat_obs(**over):
+    snap = {
+        "scene_kind": "sandbox",
+        "time_phase": "day",
+        "hp": 140,
+        "position": [0.0, 0.0, 0.0],
+        "hostiles": [_unit("hound", 10.0, 8.0, 6.0, uid=1)],
+        "nearby": [],
+        "inventory": {"spear": 1, "cutgrass": 12, "twigs": 12, "flint": 6, "torch": 1},
+        "equipped": {"prefab": "spear", "dur": 80},
+        "equipped_items": [
+            {"prefab": "spear", "equip_slot": 1},
+            {"prefab": "armorwood", "equip_slot": 2},
+        ],
+        "body_armor": {"prefab": "armorwood", "dur": 90, "equip_slot": 2},
+        "bag_free_slots": 8,
+    }
+    snap.update(over)
+    return snap
+
+
+class CombatConstantsTests(unittest.TestCase):
+    def test_strategy_constants(self):
+        self.assertEqual(combat.ENGAGE_HOSTILES,
+                         ("hound", "firehound", "icehound"))
+        self.assertEqual(combat.FIGHT_HP_MIN, 85)
+        self.assertEqual(combat.FIGHT_FLEE_HP, 65.0)
+        self.assertEqual(combat.FIGHT_MAX_HOSTILES, 2)
+        self.assertEqual(combat.FIGHT_RADIUS, 12.0)
+        self.assertEqual(combat.FIGHT_MAX_SWINGS, 30)
+        self.assertEqual(combat.FIGHT_SWING_SLEEP, 0.45)
+        self.assertEqual(combat.FIGHT_CHECK_EVERY, 3)
+        self.assertEqual(combat.FIGHT_MELEE_DIST, 2.5)
+        self.assertEqual(combat.SAFE_DAY_DEG, 45.0)
+        self.assertEqual(combat.ATTACK_BTN, (2107, 693))
+        self.assertEqual(combat.FIGHT_ARMOR_PREFABS, ("armorwood", "armorgrass"))
+        self.assertEqual(combat.ARMOR_REPLENISH_DUR, 50.0)
+        self.assertEqual(combat.URGENT_ESCAPE_HP, 60.0)
+        self.assertEqual(combat.URGENT_FAST_RADIUS, 12.0)
+        self.assertEqual(combat.BLIND_TREEGUARD_DROP, 40.0)
+        self.assertEqual(muscle_memory._URGENT_FAST_RADIUS,
+                         combat.URGENT_FAST_RADIUS)
+        for prefab in ("leif", "leif_sparse", "treeguard", "frog", "spider",
+                       "spider_warrior", "tentacle", "deerclops", "bearger",
+                       "dragonfly", "crawlinghorror", "terrorbeak"):
+            self.assertIn(prefab, combat.AVOID_ONLY_HOSTILES, prefab)
+
+
+class EngageableHostileTests(unittest.TestCase):
+    """平时躲怪不打：只有猎犬系在自卫场景可以反杀。"""
+
+    def test_hound_family_is_engageable(self):
+        for prefab in ("hound", "hound_build", "firehound", "firehound_build",
+                       "icehound", "ICEHOUND"):
+            self.assertTrue(combat.is_engageable_hostile(_unit(prefab, 5.0)), prefab)
+
+    def test_everything_else_is_avoid_only(self):
+        for prefab in ("leif", "leif_build", "treeguard", "frog_build",
+                       "spider", "spider_warrior_build", "tentacle",
+                       "deerclops", "crawlinghorror", "terrorbeak", "krampus",
+                       "bearger", "dragonfly", "moose"):
+            self.assertFalse(combat.is_engageable_hostile(_unit(prefab, 5.0)), prefab)
+
+    def test_nest_and_non_hostile_are_never_engageable(self):
+        self.assertFalse(combat.is_engageable_hostile(
+            {"prefab": "houndmound", "cls": "UnitCampItem", "actions": [6], "dist": 4.0}))
+        self.assertFalse(combat.is_engageable_hostile({"prefab": "flint", "dist": 2.0}))
+        self.assertFalse(combat.is_engageable_hostile(None))
+
+    def test_domain_kb_whitelist_matches_combat(self):
+        self.assertEqual(domain_kb.FIGHTABLE_HOSTILES, ("hound", "firehound", "icehound"))
+        self.assertFalse(domain_kb.is_fightable_hostile(_unit("spider", 5.0)))
+        self.assertFalse(domain_kb.is_fightable_hostile(_unit("frog_build", 5.0)))
+        self.assertTrue(domain_kb.is_fightable_hostile(_unit("hound", 5.0)))
+
+
+class ActiveHostilesTests(unittest.TestCase):
+    def test_collects_dedupes_and_sorts(self):
+        obs = _combat_obs(
+            hostiles=[
+                _unit("hound", 9.0, uid=1),
+                _unit("spider", 6.0, uid=9),
+            ],
+            nearby=[
+                _unit("hound", 9.0, uid=1),           # 同一只，别算两次
+                _unit("firehound", 4.0, uid=2),
+                _unit("houndmound", 3.0, uid=3),      # 巢穴不是活怪
+            ],
+        )
+        active = combat.active_hostiles(obs)
+        self.assertEqual([u.get("id") for u in active], [2, 9, 1])
+        # 半径外的不进战场。
+        self.assertEqual(
+            [u.get("id") for u in combat.active_hostiles(obs, radius=5.0)], [2],
+        )
+
+
+class EvaluateCombatGateTests(unittest.TestCase):
+    def test_hound_pair_passes_with_spear_and_armor(self):
+        active, why = combat.evaluate_combat_gate(_combat_obs(), 140)
+        self.assertEqual(len(active), 1)
+        self.assertIn("满装持矛", why)
+        self.assertIn("day", why)
+
+    def test_attack_ready_hp_spear_armor_phase_gates(self):
+        obs = _combat_obs()
+        self.assertIsNone(combat.evaluate_combat_gate(obs, 140, attack_ready=False))
+        self.assertIsNone(combat.evaluate_combat_gate(obs, None))
+        self.assertIsNone(combat.evaluate_combat_gate(obs, 84.9))
+        self.assertIsNotNone(combat.evaluate_combat_gate(obs, 85))
+        self.assertIsNone(combat.evaluate_combat_gate(
+            _combat_obs(inventory={"cutgrass": 12}, equipped={"prefab": "axe"},
+                        equipped_items=[{"prefab": "armorwood", "equip_slot": 2}]),
+            140))
+        self.assertIsNone(combat.evaluate_combat_gate(
+            _combat_obs(body_armor=None,
+                        equipped_items=[{"prefab": "spear", "equip_slot": 1}],
+                        inventory={"spear": 1, "cutgrass": 12}), 140))
+        for phase in ("night", "imminent_night", None, "unknown"):
+            self.assertIsNone(combat.evaluate_combat_gate(
+                _combat_obs(time_phase=phase, clock=None), 140), phase)
+        for phase in ("day", "dusk"):
+            self.assertIsNotNone(combat.evaluate_combat_gate(
+                _combat_obs(time_phase=phase), 140), phase)
+
+    def test_armor_carried_in_bag_counts(self):
+        obs = _combat_obs(
+            body_armor=None,
+            equipped_items=[{"prefab": "spear", "equip_slot": 1}],
+            inventory={"spear": 1, "armorwood": 1, "cutgrass": 12},
+        )
+        self.assertIsNotNone(combat.evaluate_combat_gate(obs, 140))
+
+    def test_three_hostiles_or_mixed_avoid_only_never_fights(self):
+        three = _combat_obs(hostiles=[_unit("hound", 6.0, uid=i) for i in (1, 2, 3)])
+        self.assertIsNone(combat.evaluate_combat_gate(three, 140))
+        for prefab in ("leif", "treeguard", "frog", "spider", "spider_warrior",
+                       "tentacle", "deerclops", "crawlinghorror"):
+            mixed = _combat_obs(hostiles=[
+                _unit("hound", 6.0, uid=1),
+                _unit(prefab, 7.0, uid=2),
+            ])
+            self.assertIsNone(combat.evaluate_combat_gate(mixed, 140), prefab)
+            solo = _combat_obs(hostiles=[_unit(prefab, 6.0, uid=1)])
+            self.assertIsNone(combat.evaluate_combat_gate(solo, 140), prefab)
+
+    def test_tallbird_never_triggers_fight(self):
+        # Run #11：高脚鸟只躲不打，即使满血满装、时间在白天也不开打。
+        solo = _combat_obs(hostiles=[_unit("ds_tallbird_basic", 6.0, uid=1)])
+        self.assertIsNone(combat.evaluate_combat_gate(solo, 140))
+        mixed = _combat_obs(hostiles=[
+            _unit("hound", 6.0, uid=1),
+            _unit("ds_tallbird_basic", 7.0, uid=2),
+        ])
+        self.assertIsNone(combat.evaluate_combat_gate(mixed, 140))
+
+    def test_reflex_delegates_to_combat_gate(self):
+        shield = reflex_shield.ReflexShield()
+        hound = shield.evaluate(_combat_obs())
+        self.assertEqual(hound.action, "fight_hostile")
+        # 蜘蛛 7.5 格触发 R0，但只躲不打 → 撤离。
+        spider = shield.evaluate(_combat_obs(
+            hostiles=[_unit("spider", 7.5, 6.0, 4.0, uid=1)]))
+        self.assertEqual(spider.action, "escape_home")
+
+
+class HoundmoundGateTests(unittest.TestCase):
+    """猎犬冢旁边不许站桩反杀：巢穴会刷增援，站旁边打一只会被围死。"""
+
+    def test_single_hound_next_to_houndmound_is_refused(self):
+        obs = _combat_obs(
+            hostiles=[_unit("hound", 6.0, 4.0, 3.0, uid=1)],
+            nearby=[{"prefab": "houndmound", "cls": "UnitCampItem",
+                     "actions": [6], "dist": 15.0}],
+        )
+        self.assertIsNone(combat.evaluate_combat_gate(obs, 140))
+
+    def test_houndmound_at_radius_edge_is_refused(self):
+        for dist in (0.0, 15.0, combat.HOUNDMOUND_SAFE_RADIUS):
+            obs = _combat_obs(
+                nearby=[_unit("houndmound", dist, uid=3)],
+            )
+            self.assertIsNone(combat.evaluate_combat_gate(obs, 140), dist)
+
+    def test_far_houndmound_still_allows_self_defense(self):
+        obs = _combat_obs(
+            nearby=[_unit("houndmound", combat.HOUNDMOUND_SAFE_RADIUS + 10.0, uid=3)],
+        )
+        self.assertIsNotNone(combat.evaluate_combat_gate(obs, 140))
+
+    def test_engine_suffix_and_underscore_names_are_recognized(self):
+        for prefab in ("ds_hound_mound_build", "HOUND_MOUND", "houndmound"):
+            obs = _combat_obs(nearby=[_unit(prefab, 12.0, uid=3)])
+            self.assertIsNone(combat.evaluate_combat_gate(obs, 140), prefab)
+
+    def test_no_dist_uses_xz_and_blind_entry_counts_as_danger(self):
+        obs = _combat_obs(
+            position=[0.0, 0.0, 0.0],
+            nearby=[{"prefab": "houndmound", "x": 20.0, "z": 0.0}],
+        )
+        self.assertIsNone(combat.evaluate_combat_gate(obs, 140))
+        far = _combat_obs(
+            position=[0.0, 0.0, 0.0],
+            nearby=[{"prefab": "houndmound", "x": 40.0, "z": 0.0}],
+        )
+        self.assertIsNotNone(combat.evaluate_combat_gate(far, 140))
+        # dist 和坐标都读不到：出现在 nearby 里就按危险处理。
+        blind = _combat_obs(nearby=[{"prefab": "houndmound"}])
+        self.assertIsNone(combat.evaluate_combat_gate(blind, 140))
+
+
+class ShouldUrgentEscapeTests(unittest.TestCase):
+    """逃跑分级：12 格内高速怪绝不徒步赛跑；盲掉血中轻伤原地读条，重击才先跑 15 格。"""
+
+    def test_treeguard_hit_at_91_hp_is_not_urgent(self):
+        obs = _combat_obs(
+            hp=91, hp_drop=49,
+            hostiles=[_unit("treeguard", 6.0, 5.0, 3.0, uid=1)],
+        )
+        # 慢怪有坐标：先反向跑 15 格，别站桩读条挨第二掌。
+        self.assertFalse(combat.should_urgent_escape(obs))
+
+    def test_blind_light_drop_goes_home_without_running(self):
+        # 视野全盲、只掉 20（不知道谁咬的）：不盲挑方向跑，原地读条回家。
+        self.assertTrue(combat.should_urgent_escape(
+            _combat_obs(hp=140, hp_drop=20, hostiles=[], nearby=[])))
+        # act params 里的单次掉血同样算数。
+        self.assertTrue(combat.should_urgent_escape(
+            _combat_obs(hp=140, hostiles=[], nearby=[]),
+            {"action": "escape_home", "params": {"hp_drop": 20}}))
+        # 真机路径传的是 ReflexAction 而不是 dict，也要读到 params.hp_drop。
+        self.assertTrue(combat.should_urgent_escape(
+            _combat_obs(hp=140, hostiles=[], nearby=[]),
+            reflex_shield.ReflexAction(
+                "R0", "escape_home", {"hp_drop": 20}, "沙盒保命：突发掉血 -20")))
+        # 快照 5 / params 49 取较大值：按重击处理，先跑 15 格。
+        self.assertFalse(combat.should_urgent_escape(
+            _combat_obs(hp=91, hp_drop=5, hostiles=[], nearby=[]),
+            {"params": {"hp_drop": 49}}))
+
+    def test_blind_heavy_hit_still_pulls_back_first(self):
+        # 树精无甲重拍特征（≥40）且视野还没刷新：先反向拉开 15 格防连拍。
+        self.assertFalse(combat.should_urgent_escape(
+            _combat_obs(hp=91, hp_drop=49, hostiles=[], nearby=[])))
+
+    def test_slow_hostile_with_coords_still_flees_first(self):
+        # 视野里明确有慢速树精/蜘蛛、12 格内无高速怪、hp>60：先反向拉开 15 格。
+        self.assertFalse(combat.should_urgent_escape(_combat_obs(
+            hp=140, hostiles=[_unit("spider", 7.0, 7.0, 0.0, uid=1)])))
+        self.assertFalse(combat.should_urgent_escape(_combat_obs(
+            hp=91, hp_drop=20,
+            hostiles=[_unit("treeguard", 6.0, 5.0, 3.0, uid=1)])))
+
+    def test_low_hp_is_urgent(self):
+        self.assertTrue(combat.should_urgent_escape(_combat_obs(hp=55)))
+        self.assertTrue(combat.should_urgent_escape(_combat_obs(hp=60)))
+        self.assertFalse(combat.should_urgent_escape(
+            _combat_obs(hp=61, hostiles=[], nearby=[])))
+
+    def test_close_hound_is_urgent_far_hound_is_not(self):
+        # 12 格内猎犬跑不过：直接读条回家，别边跑边挨咬。
+        close = _combat_obs(hp=140, hostiles=[_unit("hound", 7.0, 7.0, 0.0, uid=1)])
+        self.assertTrue(combat.should_urgent_escape(close))
+        edge = _combat_obs(hp=140, hostiles=[_unit("hound", 12.0, 12.0, 0.0, uid=1)])
+        self.assertTrue(combat.should_urgent_escape(edge))
+        far = _combat_obs(hp=140, hostiles=[_unit("hound", 14.0, 14.0, 0.0, uid=1)])
+        self.assertFalse(combat.should_urgent_escape(far))
+
+    def test_fast_hostile_without_dist_uses_position(self):
+        obs = _combat_obs(hp=140, hostiles=[{"prefab": "icehound", "x": 2.0, "z": 2.0}])
+        self.assertTrue(combat.should_urgent_escape(obs))
+
+    def test_close_tallbird_is_urgent_no_foot_race(self):
+        # Run #11b：高脚鸟实测跑得比人快、单口 50 伤。12 格内直接读条回家，别徒步赛跑。
+        close = _combat_obs(hp=110, hostiles=[_unit("ds_tallbird_basic", 7.0, 7.0, 0.0, uid=1)])
+        self.assertTrue(combat.should_urgent_escape(close))
+        # 14 格已超出 12 格警戒圈，且满血：先反向拉开距离。
+        far = _combat_obs(hp=140, hostiles=[_unit("ds_tallbird_basic", 14.0, 14.0, 0.0, uid=1)])
+        self.assertFalse(combat.should_urgent_escape(far))
+
+
+class NeedsArmorReplenishTests(unittest.TestCase):
+    def test_no_armorwood_anywhere_needs_craft(self):
+        self.assertTrue(combat.needs_armor_replenish(_combat_obs(
+            body_armor=None,
+            equipped_items=[{"prefab": "spear", "equip_slot": 1}],
+            inventory={"spear": 1},
+        )))
+        self.assertTrue(combat.needs_armor_replenish({}))
+        self.assertTrue(combat.needs_armor_replenish(None))
+
+    def test_grass_armor_does_not_count_as_wooden(self):
+        self.assertTrue(combat.needs_armor_replenish(_combat_obs(
+            body_armor={"prefab": "armorgrass", "dur": 100, "equip_slot": 2},
+            equipped_items=[{"prefab": "armorgrass", "equip_slot": 2}],
+        )))
+
+    def test_low_durability_wooden_armor_needs_craft(self):
+        obs = _combat_obs(
+            body_armor={"prefab": "armorwood", "dur": 44, "equip_slot": 2},
+            equipped_items=[{"prefab": "armorwood", "dur": 44, "equip_slot": 2}],
+        )
+        self.assertTrue(combat.needs_armor_replenish(obs))
+
+    def test_healthy_wooden_armor_is_fine(self):
+        obs = _combat_obs(
+            body_armor={"prefab": "armorwood", "dur": 80, "equip_slot": 2},
+            equipped_items=[{"prefab": "armorwood", "dur": 80, "equip_slot": 2}],
+        )
+        self.assertFalse(combat.needs_armor_replenish(obs))
+        # 最高耐久 ≥50 就够，残甲和满甲同时存在时按最高算。
+        self.assertFalse(combat.needs_armor_replenish(_combat_obs(
+            body_armor={"prefab": "armorwood", "dur": 44, "equip_slot": 2},
+            inventory_items=[
+                {"prefab": "armorwood", "dur": 44, "slot": 0},
+                {"prefab": "armorwood", "dur": 80, "slot": 1},
+            ],
+        )))
+
+    def test_offline_mock_without_dur_does_not_craft(self):
+        obs = _combat_obs(
+            body_armor=None,
+            equipped_items=[{"prefab": "armorwood", "equip_slot": 2}],
+            inventory={"armorwood": 1},
+        )
+        self.assertFalse(combat.needs_armor_replenish(obs))
+        # inventory 只有计数、inventory_items 没写耐久：同样不补。
+        self.assertFalse(combat.needs_armor_replenish({
+            "inventory": {"armorwood": 1},
+            "inventory_items": [{"prefab": "armorwood", "num": 1}],
+        }))
+        # 明确写了残甲耐久才补。
+        self.assertTrue(combat.needs_armor_replenish({
+            "inventory": {"armorwood": 1},
+            "inventory_items": [{"prefab": "armorwood", "num": 1, "useLeft": 30}],
+        }))
+
+    def test_cortex_home_fight_gear_uses_replenish(self):
+        import cortex
+        base = _combat_obs(
+            scene_kind="home",
+            body_armor={"prefab": "armorwood", "dur": 40, "equip_slot": 2},
+            equipped_items=[{"prefab": "armorwood", "dur": 40, "equip_slot": 2}],
+            inventory={"spear": 1, "cutgrass": 10, "log": 10},
+            equipped={"prefab": "axe"},
+        )
+        self.assertIn("armorwood", cortex._home_fight_gear(base))
+        healthy = dict(base)
+        healthy["body_armor"] = {"prefab": "armorwood", "dur": 90, "equip_slot": 2}
+        healthy["equipped_items"] = [
+            {"prefab": "armorwood", "dur": 90, "equip_slot": 2},
+        ]
+        self.assertNotIn("armorwood", cortex._home_fight_gear(healthy))
+
+
+class _Sens(object):
+    def __init__(self, snap):
+        self.snap = snap
+
+    def observe(self, force=False, ttl=8.0, check_clock=True):
+        return self.snap
+
+    def check_clock_only(self):
+        return None
+
+
+class _Reg(object):
+    def __init__(self, **skills):
+        self._skills = skills
+
+    def get(self, name):
+        return self._skills.get(name)
+
+
+class _EscapeSkill(object):
+    name = "escape_home"
+
+    def __init__(self):
+        self.calls = 0
+
+    def escape_home(self, snap=None, **kwargs):
+        self.calls += 1
+        return _res(reason="回家")
+
+    def execute(self, snap=None, **kwargs):
+        self.calls += 1
+        return _res(reason="回家")
+
+
+class _Move(object):
+    def __init__(self, world):
+        self.world = world
+        self.calls = []
+
+    def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+        z = target[2] if len(target) > 2 else target[1]
+        point = [float(target[0]), 0.0, float(z)]
+        self.calls.append(point)
+        self.world.snap["position"] = point
+        return {"ok": True, "arrived": True, "dist": 0.4}
+
+
+class _World(object):
+    def __init__(self, snap):
+        self.snap = snap
+
+    def observe(self, force=False, ttl=8.0, check_clock=True):
+        return self.snap
+
+    def check_clock_only(self):
+        return None
+
+    def invalidate(self):
+        pass
+
+
+def _sandbox(**over):
+    snap = {
+        "scene_kind": "sandbox",
+        "hp": 140,
+        "hunger": 160,
+        "sanity": 140,
+        "position": [0.0, 0.0, 0.0],
+        "time_phase": "day",
+        "panel": None,
+        "hostiles": [],
+        "nearby": [],
+        "inventory": {"cutgrass": 20, "twigs": 20, "flint": 20, "axe": 1},
+        "bag_free_slots": 8,
+        "equipped": {"prefab": "axe"},
+    }
+    snap.update(over)
+    return snap
+
+
+def _cerebellum(snap, move, skills=None):
+    world = _World(snap)
+    reg = _Reg(escape_home=_EscapeSkill(), **(skills or {}))
+    cb = muscle_memory.Cerebellum(
+        _Sens(world), reflex_shield.ReflexShield(),
+        hippocampus.Hippocampus(path=False), reg,
+        move_skill=move, now_fn=lambda: 5000.0,
+        night_poll_s=0.0, rest_poll_s=0.0, sweep_settle_s=0.0,
+    )
+    return cb, world
+
+
+class FleeFromDangerTests(unittest.TestCase):
+    """突发掉血但 nearby 还没刷新出树精坐标，也要先拉开 15 格。"""
+
+    def test_acute_bleed_without_threats_still_jumps_15(self):
+        snap = _sandbox(hp=91, hp_drop=49, nearby=[], hostiles=[])
+        move = _Move(_World(snap))
+        cb, world = _cerebellum(snap, move)
+        dest = cb._flee_from_danger(snap, act={
+            "action": "escape_home", "reason": "沙盒保命：突发掉血 -49",
+            "params": {"hp_drop": 49},
+        })
+        self.assertIsNotNone(dest)
+        self.assertEqual(len(move.calls), 1)
+        self.assertAlmostEqual(
+            math.hypot(dest[0] - 0.0, dest[2] - 0.0), 15.0, places=3)
+        self.assertEqual(world.snap["position"], dest)
+
+    def test_no_threat_no_bleed_does_not_blindly_walk(self):
+        snap = _sandbox(hp=140, nearby=[])
+        move = _Move(_World(snap))
+        cb, _world = _cerebellum(snap, move)
+        self.assertIsNone(cb._flee_from_danger(snap))
+        self.assertEqual(move.calls, [])
+
+    def test_walls_force_another_open_direction(self):
+        snap = _sandbox(hp=91, hp_drop=49, nearby=[])
+        move = _Move(_World(snap))
+
+        class _EastWall(object):
+            def is_blocked(self, cur, dest, now):
+                # 东、东南、东北都封死，逼它换方向。
+                return dest[0] > 1.0 and abs(dest[2]) < 8.0
+
+        cb, _world = _cerebellum(snap, move)
+        cb.walls = _EastWall()
+        dest = cb._flee_from_danger(snap, act={
+            "action": "escape_home", "reason": "突发掉血",
+            "params": {"hp_drop": 49},
+        })
+        self.assertIsNotNone(dest)
+        self.assertFalse(dest[0] > 1.0 and abs(dest[2]) < 8.0)
+        self.assertAlmostEqual(
+            math.hypot(dest[0], dest[2]), 15.0, places=3)
+
+    def test_blind_light_bleed_goes_home_without_walking(self):
+        # 视野全盲 + 掉 20：不知道谁咬的，不盲跑 15 格，直接原地读条回家。
+        snap = _sandbox(hp=140, hp_drop=20, nearby=[])
+        move = _Move(_World(snap))
+        cb, _world = _cerebellum(snap, move)
+        cb._escape(snap, act={
+            "rule_id": "R0", "action": "escape_home",
+            "reason": "沙盒保命：突发掉血 -20",
+            "params": {"hp_drop": 20},
+        })
+        self.assertEqual(move.calls, [])
+        self.assertEqual(cb.registry.get("escape_home").calls, 1)
+
+    def test_escape_runs_before_going_home_on_treeguard_hit(self):
+        snap = _sandbox(hp=91, hp_drop=49, nearby=[])
+        move = _Move(_World(snap))
+        cb, world = _cerebellum(snap, move)
+        escape = cb.registry.get("escape_home")
+        cb._escape(snap, act={
+            "rule_id": "R0", "action": "escape_home",
+            "reason": "沙盒保命：突发掉血 -49",
+            "params": {"hp_drop": 49},
+        })
+        # 先拉开 15 格，再读条回家；绝不站在树精面前原地读条。
+        self.assertEqual(len(move.calls), 1)
+        self.assertEqual(escape.calls, 1)
+
+    def test_hound_close_still_skips_the_slow_flee(self):
+        snap = _sandbox(hp=140, nearby=[_unit("hound", 4.0, 4.0, 0.0, uid=1)])
+        move = _Move(_World(snap))
+        cb, _world = _cerebellum(snap, move)
+        cb._escape(snap)
+        self.assertEqual(move.calls, [])
+        self.assertEqual(cb.registry.get("escape_home").calls, 1)
+
+    def test_urgent_escape_delegates_to_combat(self):
+        cb, _world = _cerebellum(_sandbox(hp=140), _Move(_World(_sandbox())))
+        with mock.patch.object(combat, "should_urgent_escape",
+                               return_value=True) as fn:
+            self.assertTrue(cb._urgent_escape_now(_sandbox(hp=140), None))
+        self.assertTrue(fn.called)
+        self.assertEqual(fn.call_args.kwargs.get("urgent_hp"),
+                         muscle_memory._URGENT_HP)
+        self.assertEqual(fn.call_args.kwargs.get("fast_radius"),
+                         muscle_memory._URGENT_FAST_RADIUS)
+
+
+class _Coords(object):
+    def __init__(self, rows):
+        self.rows = rows
+
+    def verified(self, key):
+        ent = self.rows.get(key)
+        return isinstance(ent, dict) and bool(ent.get("verified"))
+
+    def get(self, key):
+        ent = self.rows.get(key)
+        if not isinstance(ent, dict):
+            return None
+        if "x" in ent and "y" in ent:
+            return (ent["x"], ent["y"])
+        return None
+
+
+def _equip_coords():
+    """bag_menu_equip 用真实静态落点 (2005,61)，别的按钮随便给个已验证点。"""
+    return _Coords({
+        "btn_bag": {"x": 2112, "y": 347, "verified": True},
+        "bag_menu_equip": {"x": 2005, "y": 61, "verified": True},
+        "panel_close": {"x": 2207, "y": 57, "verified": True},
+    })
+
+
+class EquipMenuPointTests(unittest.TestCase):
+    """真机 slot=0 长矛的「装备」按钮在 (2004,261)，静态 (2005,61) 会点空。"""
+
+    def _skill(self, grab_fn=None):
+        return skill_pack.EquipSkill(
+            tap_fn=lambda x, y: None,
+            read_fast_fn=lambda: {"equipped": None},
+            read_inv_fn=lambda: {"equipped": "spear"},
+            coords=_equip_coords(),
+            grab_fn=grab_fn, settle_s=0.0,
+        )
+
+    def test_dynamic_button_wins_over_static_coords(self):
+        skill = self._skill(grab_fn=lambda: "frame")
+        with mock.patch.object(nightwatch, "_menu_button",
+                               return_value=(2004, 261)) as fn:
+            self.assertEqual(skill._menu_point(), (2004, 261))
+        self.assertEqual(fn.call_args.kwargs.get("index"), 0)
+        self.assertEqual(fn.call_args.kwargs.get("roi"), (1850, 20, 2300, 700))
+
+    def test_execute_taps_dynamic_equip_button(self):
+        taps = []
+        skill = skill_pack.EquipSkill(
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_fast_fn=lambda: {"equipped": None},
+            read_inv_fn=lambda: {"equipped": "spear"},
+            coords=_equip_coords(),
+            grab_fn=lambda: "frame", settle_s=0.0,
+        )
+        snap = {
+            "inventory": {"spear": 1},
+            "inventory_items": [{"prefab": "spear", "num": 1, "slot": 0}],
+        }
+        with mock.patch.object(nightwatch, "_menu_button",
+                               return_value=(2004, 261)):
+            got = skill.execute("spear", snap=snap)
+        self.assertTrue(got.ok, got)
+        self.assertIn((2004, 261), taps)
+        self.assertNotIn((2005, 61), taps)
+
+    def test_falls_back_to_static_coords_without_grab_or_when_not_found(self):
+        self.assertEqual(self._skill()._menu_point(), (2005, 61))
+        skill = self._skill(grab_fn=lambda: "frame")
+        with mock.patch.object(nightwatch, "_menu_button", return_value=None):
+            self.assertEqual(skill._menu_point(), (2005, 61))
+
+    def test_grab_failure_falls_back(self):
+        def boom():
+            raise RuntimeError("adb 掉线")
+
+        skill = self._skill(grab_fn=boom)
+        self.assertEqual(skill._menu_point(), (2005, 61))
+
+    def test_explicit_menu_xy_has_top_priority(self):
+        skill = self._skill(grab_fn=lambda: "frame")
+        skill.menu_xy = (2001, 300)
+        with mock.patch.object(nightwatch, "_menu_button",
+                               return_value=(2004, 261)) as fn:
+            self.assertEqual(skill._menu_point(), (2001, 300))
+        self.assertFalse(fn.called)
+
+
+class CraftConfirmSleepTests(unittest.TestCase):
+    """真机点完建造先等 1.2s 落袋，别把造成功的木甲误报成失败。"""
+
+    def _rig(self):
+        events = []
+        state = {"armed": False}
+
+        def craft_fn(prefab, snap=None):
+            events.append("craft")
+            state["armed"] = True
+            return {"ok": True, "reason": "造 %s" % prefab}
+
+        def read_full():
+            events.append("read")
+            inv = {"armorwood": 1} if state["armed"] else {}
+            return {"inventory": inv}
+
+        skill = skill_pack.CraftNamedSkill(
+            "craft_armorwood", "armorwood", craft_fn=craft_fn,
+            tap_fn=lambda x, y: None, read_full_fn=read_full,
+        )
+        snap = {
+            "scene_kind": "home",
+            "inventory": {"cutgrass": 10, "log": 10},
+            "owned": {},
+        }
+        return skill, snap, events
+
+    def test_waits_1_2s_before_first_recount_in_live_path(self):
+        skill, snap, events = self._rig()
+        sleeps = []
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            events.append("sleep")
+
+        with mock.patch.dict(os.environ):
+            os.environ.pop("DS_COORDS_NO_PROBE", None)
+            with mock.patch.object(skill_pack.time, "sleep", fake_sleep):
+                got = skill.execute(snap=snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(sleeps, [1.2])
+        self.assertEqual(events[:3], ["craft", "sleep", "read"])
+
+    def test_offline_probe_path_does_not_sleep(self):
+        skill, snap, events = self._rig()
+        sleeps = []
+        with mock.patch.dict(os.environ, {"DS_COORDS_NO_PROBE": "1"}):
+            with mock.patch.object(skill_pack.time, "sleep",
+                                   lambda sec: sleeps.append(sec)):
+                got = skill.execute(snap=snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(events[:2], ["craft", "read"])
+
+    def test_no_tap_fn_does_not_sleep(self):
+        skill, snap, events = self._rig()
+        skill.tap_fn = None
+        sleeps = []
+        with mock.patch.dict(os.environ):
+            os.environ.pop("DS_COORDS_NO_PROBE", None)
+            with mock.patch.object(skill_pack.time, "sleep",
+                                   lambda sec: sleeps.append(sec)):
+                got = skill.execute(snap=snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(sleeps, [])
+
+
+class _EquipRecorder(object):
+    name = "equip"
+
+    def __init__(self, fail=()):
+        self.calls = []
+        self.fail = set(fail)
+
+    def execute(self, prefab, snap=None, **kwargs):
+        self.calls.append(prefab)
+        ok = prefab not in self.fail
+        return SB.SkillResult(ok=ok, code="OK" if ok else "EQUIP_UNVERIFIED",
+                              reason="equip %s" % prefab, delta={})
+
+
+def _fight_snap(**over):
+    snap = {
+        "scene_kind": "sandbox",
+        "hp": 140,
+        "time_phase": "day",
+        "position": [0.0, 0.0, 0.0],
+        "inventory": {"spear": 1, "armorwood": 1, "axe": 1},
+        "equipped": {"prefab": "axe", "dur": 60},
+        "hostiles": [{"id": 1, "prefab": "hound", "dist": 6.0, "x": 4.0, "z": 3.0}],
+        "nearby": [],
+    }
+    snap.update(over)
+    return snap
+
+
+class CombatSkillTests(unittest.TestCase):
+    """清怪主循环：正常清零切回斧头，四条熔断都要立刻收手。"""
+
+    def test_alias_is_the_same_class(self):
+        self.assertIs(skill_pack.FightHostileSkill, combat.CombatSkill)
+        self.assertIs(combat.FightHostileSkill, combat.CombatSkill)
+
+    def test_clear_hounds_and_re_equip_axe(self):
+        taps = []
+        equip = _EquipRecorder()
+        skill = combat.CombatSkill(
+            tap_fn=lambda x, y: taps.append((x, y)),
+            read_fast_fn=lambda: {"hp": 140, "time_phase": "day"},
+            read_nearby_fn=lambda: {"hostiles": [], "nearby": []},
+            equip_skill=equip, swing_sleep=0.0,
+        )
+        got = skill.execute(snap=_fight_snap())
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertTrue(got.delta.get("cleared"))
+        self.assertEqual(got.delta.get("swings"), combat.FIGHT_CHECK_EVERY)
+        self.assertEqual(equip.calls[:2], ["armorwood", "spear"])
+        self.assertEqual(equip.calls[-1], "axe")
+        self.assertEqual(taps, [combat.ATTACK_BTN] * combat.FIGHT_CHECK_EVERY)
+
+    def test_treeguard_spawn_aborts_at_once(self):
+        skill = combat.CombatSkill(
+            tap_fn=lambda x, y: None,
+            read_fast_fn=lambda: {"hp": 140},
+            read_nearby_fn=lambda: {
+                "hostiles": [{"id": 9, "prefab": "treeguard", "dist": 5.0}],
+                "nearby": [],
+            },
+            equip_skill=_EquipRecorder(), swing_sleep=0.0,
+        )
+        got = skill.execute(snap=_fight_snap())
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "FLEE_ABORT")
+        self.assertIn("增援或强敌", got.reason)
+
+    def test_houndmound_in_range_aborts_midfight(self):
+        # Run #19 实机：在猎犬冢旁打一只猎犬，巢穴刷增援连咬 -60 暴毙。
+        skill = combat.CombatSkill(
+            tap_fn=lambda x, y: None,
+            read_fast_fn=lambda: {"hp": 140, "time_phase": "day"},
+            read_nearby_fn=lambda: {
+                "position": [0.0, 0.0, 0.0],
+                "hostiles": [{"id": 1, "prefab": "hound", "dist": 5.0}],
+                "nearby": [{"prefab": "houndmound", "dist": 15.0}],
+            },
+            equip_skill=_EquipRecorder(), swing_sleep=0.0,
+        )
+        got = skill.execute(snap=_fight_snap())
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "FLEE_ABORT")
+        self.assertIn("猎犬冢", got.reason)
+        self.assertEqual(got.delta.get("swings"), combat.FIGHT_CHECK_EVERY)
+
+    def test_spider_reinforcement_aborts(self):
+        skill = combat.CombatSkill(
+            tap_fn=lambda x, y: None,
+            read_fast_fn=lambda: {"hp": 140},
+            read_nearby_fn=lambda: {
+                "hostiles": [
+                    {"id": 1, "prefab": "hound", "dist": 5.0},
+                    {"id": 2, "prefab": "spider", "dist": 6.0},
+                ],
+                "nearby": [],
+            },
+            equip_skill=_EquipRecorder(), swing_sleep=0.0,
+        )
+        got = skill.execute(snap=_fight_snap())
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "FLEE_ABORT")
+        self.assertIn("增援或强敌", got.reason)
+
+    def test_hp_cutoff_flees(self):
+        skill = combat.CombatSkill(
+            tap_fn=lambda x, y: None,
+            read_fast_fn=lambda: {"hp": 60},
+            read_nearby_fn=lambda: {"hostiles": [], "nearby": []},
+            equip_skill=_EquipRecorder(), swing_sleep=0.0,
+        )
+        got = skill.execute(snap=_fight_snap())
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "FLEE_ABORT")
+        self.assertIn("血量熔断", got.reason)
+        self.assertEqual(got.delta.get("hp"), 60.0)
+
+    def test_night_cutoff_flees(self):
+        skill = combat.CombatSkill(
+            tap_fn=lambda x, y: None,
+            read_fast_fn=lambda: {"hp": 140, "time_phase": "dusk"},
+            read_nearby_fn=lambda: {"hostiles": [], "nearby": []},
+            equip_skill=_EquipRecorder(), swing_sleep=0.0,
+            clock_fn=lambda: {"dial": True, "phase": "night"},
+        )
+        got = skill.execute(snap=_fight_snap())
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "FLEE_ABORT")
+        self.assertIn("临夜", got.reason)
+
+    def test_max_swings_timeout_flees(self):
+        skill = combat.CombatSkill(
+            tap_fn=lambda x, y: None,
+            read_fast_fn=lambda: {"hp": 140},
+            read_nearby_fn=lambda: {
+                "hostiles": [{"id": 1, "prefab": "hound", "dist": 5.0}], "nearby": [],
+            },
+            equip_skill=_EquipRecorder(), swing_sleep=0.0,
+        )
+        got = skill.execute(snap=_fight_snap())
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "FLEE_ABORT")
+        self.assertIn("最大攻击次数", got.reason)
+        self.assertEqual(got.delta.get("swings"), combat.FIGHT_MAX_SWINGS)
+
+    def test_missing_armor_or_spear_aborts_before_swinging(self):
+        taps = []
+        no_armor = combat.CombatSkill(
+            tap_fn=lambda x, y: taps.append((x, y)),
+            equip_skill=_EquipRecorder(), swing_sleep=0.0,
+        )
+        got = no_armor.execute(snap=_fight_snap(inventory={"spear": 1}))
+        self.assertEqual(got.code, "FLEE_ABORT")
+        self.assertIn("没有护甲", got.reason)
+        self.assertEqual(taps, [])
+
+        spear_fail = combat.CombatSkill(
+            tap_fn=lambda x, y: taps.append((x, y)),
+            equip_skill=_EquipRecorder(fail={"spear"}), swing_sleep=0.0,
+        )
+        got = spear_fail.execute(snap=_fight_snap(
+            body_armor={"prefab": "armorwood", "equip_slot": 2},
+        ))
+        self.assertEqual(got.code, "FLEE_ABORT")
+        self.assertIn("换长矛失败", got.reason)
+        self.assertEqual(taps, [])
+
+    def test_unverified_attack_coords_refuse(self):
+        skill = combat.CombatSkill(
+            tap_fn=lambda x, y: None,
+            coords={"btn_attack": {"verified": False}},
+        )
+        got = skill.execute(snap=_fight_snap())
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "UNVERIFIED_COORDS")
+        self.assertIn("攻击键", got.reason)
+
+    def test_unreadable_view_is_not_treated_as_cleared(self):
+        for view in (None, {"hostiles": None, "nearby": None}):
+            skill = combat.CombatSkill(
+                tap_fn=lambda x, y: None,
+                read_fast_fn=lambda: {"hp": 140},
+                read_nearby_fn=lambda v=view: v,
+                equip_skill=_EquipRecorder(), swing_sleep=0.0,
+            )
+            got = skill.execute(snap=_fight_snap())
+            self.assertFalse(got.ok, view)
+            self.assertEqual(got.code, "FLEE_ABORT", view)
+            self.assertIn("最大攻击次数", got.reason, view)
+
+    def test_build_registry_still_registers_combat_skill(self):
+        reg = skill_pack.build_registry()
+        self.assertIsInstance(reg.get("fight_hostile"), combat.CombatSkill)
+        self.assertEqual(reg.get("fight_hostile").swing_sleep, 0.0)
+        live = skill_pack.build_registry(tap_fn=lambda *a: None,
+                                         grab_fn=lambda: "frame")
+        self.assertEqual(live.get("fight_hostile").swing_sleep,
+                         combat.FIGHT_SWING_SLEEP)
+        self.assertIsNotNone(live.get("equip").grab_fn)
+
+
+def _safe_sandbox(hp=140):
+    """没有威胁、三维正常的沙盒快照。脊髓不该在这上面出手。"""
+    return {
+        "scene_kind": "sandbox",
+        "hp": hp,
+        "hunger": 160,
+        "sanity": 140,
+        "time_phase": "day",
+        "panel": None,
+        "hostiles": [],
+        "nearby": [],
+        "position": [0.0, 0.0, 0.0],
+        "inventory": {"spear": 1, "armorwood": 1, "axe": 1, "log": 0},
+        "equipped": {"prefab": "axe", "dur": 60},
+        "bag_free_slots": 8,
+    }
+
+
+class _ScriptedSens(object):
+    def __init__(self, snaps):
+        self.snaps = [dict(snap) for snap in snaps]
+        self.calls = 0
+
+    def observe(self, force=False, ttl=8.0, check_clock=True):
+        idx = min(self.calls, len(self.snaps) - 1)
+        self.calls += 1
+        # 每轮给一份新的 dict，回写的 hp_drop 不泄漏到下一轮。
+        return dict(self.snaps[idx])
+
+
+class _ShieldOnlyCerebellum(object):
+    """只保留脊髓检查：证明跑者把痛觉写进 obs 后才交班，不碰其它宏。"""
+
+    def __init__(self, shield):
+        self.shield = shield
+        self.seen = []
+        self.actions = []
+
+    def _check_reflex(self, obs):
+        self.seen.append(dict(obs))
+        act = self.shield.evaluate(obs)
+        if act is not None:
+            self.actions.append(act)
+        return act
+
+    def drain_live_events(self):
+        return []
+
+
+class _CountingCortex(object):
+    def __init__(self):
+        self.calls = 0
+
+    def think(self, obs, hippocampus, sensory=None, last_result=None):
+        self.calls += 1
+        return {"thought": "探图", "status": "continue", "plan": [], "source": "fake"}
+
+
+class CrossCycleHpDropTests(unittest.TestCase):
+    """Run #9c 复盘：第 4 轮结束到第 5 轮开局之间被咬掉 40 血，不能放给皮层。"""
+
+    def _run(self, hp_a, hp_b):
+        shield = reflex_shield.ReflexShield()
+        cb = _ShieldOnlyCerebellum(shield)
+        brain = _CountingCortex()
+        hip = hippocampus.Hippocampus(path=False)
+        runner = run_brain.NervousRunner(
+            _ScriptedSens([_safe_sandbox(hp_a), _safe_sandbox(hp_b)]),
+            shield, hip, cb, brain,
+            hud_state_path=False, hud_events_path=False, escalation_path=False,
+            max_cycles=2, max_stalls=6, logger=lambda line: None,
+        )
+        return runner, cb, brain, hip, runner.run()
+
+    def test_cross_cycle_drop_140_to_100_is_injected_and_reflexed(self):
+        runner, cb, brain, hip, result = self._run(140, 100)
+        self.assertEqual(result["reason"], "MAX_CYCLES")
+        # 第 2 轮开局立刻看到本轮 hp_drop，脊髓 R0 接管。
+        self.assertEqual(cb.seen[1].get("hp_drop"), 40.0)
+        self.assertTrue(cb.actions)
+        act = cb.actions[0]
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+        self.assertEqual(act.params.get("hp_drop"), 40)
+        # 掉血那一轮没走到皮层；只有上一轮（140）正常慢思考了一次。
+        self.assertEqual(brain.calls, 1)
+        self.assertEqual(runner._last_hp, 100.0)
+        types = [row.get("type") for row in hip.recent_events]
+        self.assertEqual(types.count("hp_drop"), 1)
+
+    def test_small_drop_below_note_threshold_still_reaches_cortex(self):
+        runner, cb, brain, hip, result = self._run(140, 132)
+        self.assertEqual(result["reason"], "MAX_CYCLES")
+        self.assertNotIn("hp_drop", cb.seen[1])
+        self.assertEqual(cb.actions, [])
+        self.assertEqual(brain.calls, 2)
+
+
+class HomeArmorwoodLazyWarehouseTests(unittest.TestCase):
+    """刚回城还没展开仓库时 warehouse=None，不能当成 0 根木头提前拦死木甲。"""
+
+    def test_home_unknown_warehouse_does_not_block_armorwood(self):
+        snap = {
+            "scene_kind": "home",
+            "inventory": {"log": 0, "cutgrass": 6},
+            "warehouse": None,
+        }
+        skill = skill_pack.CraftNamedSkill("craft_armorwood", "armorwood")
+        self.assertIsNone(skill._short_material(snap))
+        got = skill.execute(snap=snap)
+        # 没接制造技能必然 NO_TOOL，但绝不能是「缺木头」。
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "NO_TOOL")
+
+    def test_home_known_warehouse_below_recipe_still_blocks(self):
+        snap = {
+            "scene_kind": "home",
+            "inventory": {"log": 0, "cutgrass": 6},
+            "warehouse": {"log": 2},
+        }
+        skill = skill_pack.CraftNamedSkill("craft_armorwood", "armorwood")
+        self.assertEqual(skill._short_material(snap), ("log", 2, 8))
+        got = skill.execute(snap=snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "NO_MATERIAL")
+
+
+def _home_for_gear(**over):
+    snap = {
+        "scene_kind": "home",
+        "hp": 140,
+        "hunger": 160,
+        "sanity": 140,
+        "time_phase": None,
+        "clock": None,
+        "position": [0.0, 0.0, 0.0],
+        "panel": None,
+        "hostiles": [],
+        "nearby": [],
+        "inventory": {
+            "axe": 1, "torch": 1, "spear": 1, "log": 0,
+            "cutgrass": 10, "twigs": 0, "flint": 0,
+        },
+        "equipped": {"prefab": "axe", "dur": 60},
+        "body_armor": None,
+        "warehouse": None,
+        "bag_free_slots": 10,
+        "home_level": 4,
+    }
+    snap.update(over)
+    return snap
+
+
+class HomeDepositedLogsArmorPlanTests(unittest.TestCase):
+    """仓库懒加载未知，但海马体明确记过已入库 ≥8 根时，出门前必须先补木甲。"""
+
+    def _hip(self, deposited):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_20_stacks", 400, batch_logs=140)
+        if deposited:
+            hip.record_deposit(deposited)
+        return hip
+
+    def test_plans_armorwood_first_when_deposited_logs_prove_stock(self):
+        plan = cortex.fallback_plan(_home_for_gear(), self._hip(107))
+        self.assertEqual([step["tool"] for step in plan["plan"]],
+                         ["craft_gear", "travel"])
+        self.assertEqual(plan["plan"][0]["args"]["items"], ["armorwood"])
+        self.assertEqual(plan["plan"][1]["args"]["dest"], "sandbox")
+
+    def test_no_armorwood_when_never_deposited_keeps_old_path(self):
+        plan = cortex.fallback_plan(_home_for_gear(), self._hip(0))
+        self.assertEqual([step["tool"] for step in plan["plan"]], ["travel"])
+        self.assertEqual(plan["plan"][0]["args"]["dest"], "sandbox")
+
+
+if __name__ == "__main__":
+    unittest.main()

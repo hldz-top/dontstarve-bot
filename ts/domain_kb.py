@@ -343,10 +343,22 @@ def estimate_wood_campaign(target_stacks=20, have_inventory=None, home_level=4):
 # 5 = CHOP 砍伐。11 = DIG。活树不挖，只挖砍倒后留下的树类树桩。
 CHOP_ACTION = 5
 DIG_ACTION = 11
+# 10 = MINE 采矿。手持鹤嘴锄时右侧动作键对矿石发的就是这个码。
+MINE_ACTION = 10
 TREE_PREFAB_KEYS = (
     "evergreen", "deciduous", "twiggy", "marsh_tree", "tree_marsh",
     "mushtree", "livingtree", "palm",
 )
+# 可挖矿石。rock2 是饥荒金矿石（实机详情金块1+木头4+石头4）；rock1/rock_flintless 是普通石矿。
+# boulder 是手游的大石堆。表外带 rock_ 前缀的也算，漏了不至于空手。
+ROCK_PREFAB_KEYS = (
+    "rock1", "rock2", "rock_flintless", "rock_moon", "rock_petrified_tree", "boulder",
+)
+GOLD_ROCK_KEYS = ("rock2", "rock_gold")
+# 科学机器。researchlab 是 1 级，researchlab2 是炼金引擎。造过一台就不再造第二台。
+SCIENCE_MACHINE_PREFABS = ("researchlab", "researchlab2")
+# 名字带这些词的不是矿石：大理石/树桩/墙/地上的燧石散落物。
+ROCK_FORBID_KEYS = ("marble", "stump", "wall", "flint")
 # 这些词出现在 prefab 里就绝不能当树桩挖。树苗/草/浆果/坟墓/大理石都在这里。
 STUMP_FORBID_KEYS = (
     "sapling", "grass", "berry", "grave", "mound", "marble", "flower", "reeds",
@@ -389,42 +401,106 @@ def is_diggable_stump(unit):
     return False
 
 
+def is_mineable_rock(unit):
+    """带 MINE 动作的可采矿。rock2 是金矿，rock1/rock_flintless 是普通矿。
+
+    大理石/树桩/墙/地上的燧石散落物一律不是矿：名字里带 marble/stump/wall/flint
+    的排除（rock_flintless 这种已知矿石在排除前先按表命中）。
+    """
+    if not isinstance(unit, dict):
+        return False
+    if MINE_ACTION not in _unit_actions(unit):
+        return False
+    low = engine_prefab(unit.get("prefab") or unit.get("name"))
+    if not low:
+        return False
+    if low in ROCK_PREFAB_KEYS:
+        return True
+    if any(k in low for k in ROCK_FORBID_KEYS):
+        return False
+    return low.startswith("rock_")
+
+
+def is_gold_rock(unit):
+    """金矿石。手游 rock2 就是饥荒金矿石，优先挖它；rock1/rock_flintless 只是普通石头。"""
+    if not is_mineable_rock(unit):
+        return False
+    low = engine_prefab(unit.get("prefab") or unit.get("name"))
+    return bool(low) and any(k in low for k in GOLD_ROCK_KEYS)
+
+
+def is_science_machine(unit):
+    """科学机器/炼金引擎。引擎前缀 ds_ 和后缀 _build 先剥掉再比。
+
+    放置预览幽灵不是建成的建筑：实机截获的 researchlab 预览是
+    {'id': 110000002, 'cls': 'UnitVirtualHome', 'actions': []}，而真落地后是
+    {'id': 546, 'cls': 'UnitHome', 'actions': [54]}。cls 含 virtual 一律先排掉，
+    否则感知层会把放置态预览当成 has_science_machine=True。
+    """
+    if not isinstance(unit, dict):
+        return False
+    cls = str(unit.get("cls") or "").lower()
+    if "virtual" in cls:
+        return False
+    stem = engine_prefab(unit.get("prefab") or unit.get("name"))
+    return bool(stem) and stem in SCIENCE_MACHINE_PREFABS
+
+
 # 真机 threats 表里出现过的等级。表外等级不当敌怪。
 _THREAT_LEVELS = ("critical", "high", "boss", "medium", "listed")
 # 手游 prefab 带引擎后缀：spider_build、hound_build、firehound_build。
 # 精确匹配漏判，去掉后缀再查一次表。
 ENGINE_SUFFIXES = ("_build", "_basic", "_mob", "_monster", "_enemy", "_npc")
+# 手游实机 prefab 还带引擎前缀：ds_tallbird_basic、ds_merm_basic、ds_hound_build。
+# Run #11 抓到高脚鸟真名 ds_tallbird_basic，只剥后缀会留成 ds_tallbird 漏识别。
+ENGINE_PREFIXES = ("ds_",)
 # 名字里带这些词就不是移动怪：掉落物 / 静态巢穴 / 装饰。路过不回家。
 HOSTILE_FORBID_KEYS = (
     "spiderden", "spider_cocoon", "spidergland", "spidereggsack", "spiderhat",
     "houndstooth", "houndmound",
     "tentaclespike", "tentaclespots",
     "mermhouse",
-    "tallbirdegg", "tallbirdnest",
+    # 高脚鸟蛋两种写法都收：实机记忆读到过 tallbird_egg UnitItem，别把蛋当怪。
+    "tallbird_egg", "tallbirdegg", "tallbirdnest",
+    # 角蛙的掉落物/食谱/特效/宠物：名字都带 frog，但绝不咬人。
+    "froglegs", "frogglebunwich", "frogsplash", "critter_frog",
+    # 无花果炖蛙腿，是口粮不是怪。掉在地上也不能吓得回家。
+    "frognewton",
 )
 # 手游敌怪前缀。鸟/兔/蝴蝶/花/地上资源都不在这里。
 HOSTILE_PREFIXES = (
     "spider", "hound", "firehound", "icehound", "crawlinghorror", "terrorbeak",
     "leif", "treeguard", "tentacle", "merm", "tallbird", "killerbee", "walrus",
     "bishop", "knight", "rook", "krampus", "deerclops", "bearger", "dragonfly",
-    "moose",
+    "moose", "frog",
 )
 # 前缀对上之后再看尾巴：战利品、装备、蓝图、建筑不是活怪。
 # 没有这一层，walrus_tusk / bearger_fur / houndwhistle 躺在地上也会被当成怪。
+# "_house" 收的是静态巢屋：秋季空海象巢 walrus_house 不咬人，别把房子当活体敌怪。
+# 活体 walrus / little_walrus / icehound 不带 house，仍按活怪处理。
 LOOT_TAIL_KEYS = (
     "_bait", "_fur", "_tusk", "_eyeball", "_hat", "_head", "_tooth", "whistle",
     "sack", "vest", "hard", "chest", "furnace", "_health", "hole", "whip",
-    "blueprint", "gem", "_silk", "_meat", "_gland", "_horn",
+    "blueprint", "gem", "_silk", "_meat", "_gland", "_horn", "_house",
 )
 # 高速追击怪。实测约 10 单位/秒，预警线和禁区半径都要比普通怪提前。
 # 唯一事实来源：脊髓的逃跑距离和小脑的禁区半径都查这一份。
+# 高脚鸟（tallbird）实测移速快、单口 50 伤且穷追不舍，跑不掉，必须按高速怪提前预警。
 FAST_HOSTILE_PREFABS = (
     "hound", "firehound", "icehound", "crawlinghorror", "terrorbeak",
+    "tallbird",
 )
+# 唯一允许自卫反杀的敌人：猎犬系（强制追击、堵门、跑得比人快，不打就甩不掉）。
+# 平时躲怪不打：树精（leif/treeguard）、蜘蛛（spider/spider_warrior）、角蛙（frog）、
+# 高脚鸟（tallbird）、Boss/触手/暗影怪一律只躲不打 —— 蜘蛛会带增援、角蛙成群、
+# 树精慢速高伤、高脚鸟高速高伤（单口约 50），原地硬拼只会被磨死。表外一律撤离，绝不主动开打。
+FIGHTABLE_HOSTILES = ("hound", "firehound", "icehound")
 # 敌怪巢穴/危险刷新点。认识它们是为了绕开，不是为了逃跑。
 NEST_KEYS = (
     "spider_cocoon", "spiderden", "wasphive", "houndmound", "mermhouse",
     "tallbirdnest",
+    # 青蛙池塘是角蛙刷新点：pond_mos 带后缀，单独列；裸 pond 在 is_hostile_nest 里精确匹配。
+    "pond_mos",
 )
 # 引擎通用攻击动作码。UnitCreature 带这个码就是能咬人的活怪，
 # UnitCampItem 带这个码就是会刷怪的巢穴，不用等人工补 prefab 白名单。
@@ -433,8 +509,16 @@ ATTACK_ACTION_ID = 6
 PASSIVE_CREATURES = frozenset({
     "crow", "robin", "robin_winter", "canary", "puffin", "butterfly", "rabbit",
     "beefalo", "babybeefalo", "pigman", "bunnyman", "chester", "hutch", "perd",
-    "catcoon", "mole", "koalefant_summer", "koalefant_winter", "glommer",
+    "catcoon", "catcooman", "mole", "koalefant_summer", "koalefant_winter",
+    "glommer",
     "mandrake", "smallbird", "teenbird", "lightninggoat", "penguin", "bee",
+})
+# 纯视觉暗影特效：饥荒里不攻击玩家，贴脸也只是画面抖动，绝不触发逃跑。
+# 实机 Cycle 4 曾把 shadow_skittish@7.06 误判成贴脸怪逃回家。
+# 真暗影怪（crawlinghorror / terrorbeak / crawlingnightmare / nightmarebeak）
+# 不在这里，仍严格按敌怪处理。
+HARMLESS_SHADOW_PREFABS = frozenset({
+    "shadow_skittish", "shadowwatcher",
 })
 # 地上资源/可采集物的引擎 cls 也可能是 UnitCreature 且带 action 6。
 PASSIVE_RESOURCES = frozenset({
@@ -451,11 +535,19 @@ FRIENDLY_CAMP_PREFIXES = (
 
 
 def engine_prefab(prefab):
-    """小写并剥掉手游引擎后缀：spider_build → spider，SPIDERDEN_BUILD → spiderden。"""
+    """小写并剥掉手游引擎前后缀。
+
+    ds_tallbird_basic → tallbird；ds_merm_basic → merm；ds_hound_build → hound；
+    SPIDERDEN_BUILD → spiderden。前后缀都要剥：只剥后缀会留成 ds_tallbird 漏识别。
+    """
     low = str(prefab or "").strip().lower()
     changed = True
     while changed:
         changed = False
+        for prefix in ENGINE_PREFIXES:
+            if low.startswith(prefix) and len(low) > len(prefix):
+                low = low[len(prefix):]
+                changed = True
         for suffix in ENGINE_SUFFIXES:
             if low.endswith(suffix) and len(low) > len(suffix):
                 low = low[: -len(suffix)]
@@ -483,10 +575,13 @@ def is_hostile(prefab):
     """真怪物。地上资源、鸟、兔、蝴蝶、花、静态巢穴一律 False。"""
     if not prefab:
         return False
+    low = engine_prefab(prefab)
+    # 视觉暗影特效会带攻击动作码混进 threats 表，必须先在表前面豁免掉。
+    if low in HARMLESS_SHADOW_PREFABS:
+        return False
     row = _threat_row(prefab)
     if row is not None:
         return row.get("level") in _THREAT_LEVELS
-    low = engine_prefab(prefab)
     if not low:
         return False
     # 前后缀都去掉下划线再比，spider_cocoon 和 spidercocoon 两种写法都认。
@@ -500,13 +595,16 @@ def is_hostile(prefab):
 
 
 def is_hostile_nest(prefab):
-    """敌怪巢穴/刷新点：蜘蛛巢、黄蜂巢、猎犬丘、鱼人屋、高鸟窝。
+    """敌怪巢穴/刷新点：蜘蛛巢、黄蜂巢、猎犬丘、鱼人屋、高鸟窝、青蛙池塘。
 
     大小写不敏感，_build 后缀也一并去掉。认识它们是为了绕开，不是为了逃跑。
+    池塘按引擎名精确判：pond / pond_build 认，pond_algae 这类地上杂物不认。
     """
     low = engine_prefab(prefab)
     if not low:
         return False
+    if low == "pond":
+        return True
     return any(key in low for key in NEST_KEYS)
 
 
@@ -540,10 +638,13 @@ _PASSIVE_PREFIXES = tuple(
 
 
 def _is_passive_stem(stem):
-    """stem 精确命中被动表，或带被动名字的下划线变体前缀。"""
+    """stem 命中被动表 / 无害暗影表，或带被动名字的下划线变体前缀。"""
     if not stem:
         return False
     if stem in PASSIVE_CREATURES or stem in PASSIVE_RESOURCES:
+        return True
+    # 无害暗影特效即使带 UnitCreature + 攻击动作码也不是活体敌怪。
+    if stem in HARMLESS_SHADOW_PREFABS:
         return True
     return any(stem.startswith(prefix) for prefix in _PASSIVE_PREFIXES)
 
@@ -596,6 +697,20 @@ def is_hostile_nest_unit(unit):
         # 先按巢穴绕开，宁可多绕 10 格也不站上去。
         return True
     return not any(stem.startswith(prefix) for prefix in FRIENDLY_CAMP_PREFIXES)
+
+
+def is_fightable_hostile(unit):
+    """能安全反杀的唯一敌人类：活体敌怪（非巢穴）且去引擎后缀后在 FIGHTABLE_HOSTILES 内。
+
+    只有猎犬/火猎犬/冰猎犬。树精、蜘蛛、蜘蛛战士、角蛙、Boss、触手、暗影怪都不算：
+    它们只躲不打。策略的唯一事实来源是 combat.is_engageable_hostile。
+    """
+    if not isinstance(unit, dict):
+        return False
+    if not is_hostile_unit(unit) or is_hostile_nest_unit(unit):
+        return False
+    stem = engine_prefab(unit.get("prefab") or unit.get("name"))
+    return bool(stem) and stem in FIGHTABLE_HOSTILES
 
 
 def _nm(opt):

@@ -15,6 +15,33 @@ HOME_UNIT_MARKERS = (
     "homenew_", "survivorpost", "ros_daar_", "home_warehouse",
 )
 
+# 身体护甲槽（Starve.EquipType.Body）。实机 armorwood 穿戴后 equip_slot=2。
+BODY_EQUIP_SLOT = 2
+
+
+def _body_armor(src):
+    """身体护甲槽条目。st 没直接给 body_armor 就从 equipped_items 里找 equip_slot==2。"""
+    if not isinstance(src, dict):
+        return None
+    ba = src.get("body_armor")
+    if isinstance(ba, dict):
+        return ba
+    if isinstance(ba, str) and ba:
+        return {"prefab": ba, "equip_slot": BODY_EQUIP_SLOT}
+    rows = src.get("equipped_items")
+    if not isinstance(rows, list):
+        return None
+    for it in rows:
+        if not isinstance(it, dict) or not it.get("prefab"):
+            continue
+        try:
+            slot = int(it.get("equip_slot"))
+        except (TypeError, ValueError):
+            continue
+        if slot == BODY_EQUIP_SLOT:
+            return it
+    return None
+
 
 class Perception:
     def __init__(self, gs_mod=None, clock_fn=None, home_level=4, bag_capacity=20):
@@ -63,6 +90,123 @@ class Perception:
         snap["location_label"] = self._fast_location_label(scene)
         return snap
 
+    def read_nearby(self):
+        """轻量视野读：扫单位，不扫背包。真机 ~1.9s 而不是 3.6s。
+
+        真机 read_full 一次要 3.6s（units=True, inventory=True）。批砍/批挖只需要
+        「周围有什么、人站哪」，不该每次都为背包和装备付全价。
+        """
+        st = self._call_gs(units=True, inventory=False)
+        if not isinstance(st, dict):
+            return self._empty_view()
+        nearby = st["nearby"] if "nearby" in st else None
+        if not isinstance(nearby, list):
+            nearby = None
+        choppable, hostiles, nests = self._split_nearby(nearby)
+        scene = self._scene_kind(st)
+        snap = {
+            "nearby": nearby,
+            "choppable_trees": choppable,
+            "diggable_stumps": self._diggable_stumps(nearby),
+            "hostiles": hostiles,
+            "hostile_nests": nests,
+            "position": st.get("position"),
+            "hp": st.get("health", st.get("hp")),
+            "hunger": st.get("hunger"),
+            "sanity": st.get("sanity"),
+            "in_world": st.get("in_world"),
+            "scene_kind": scene or "unknown",
+            "zone_id": st.get("zone_id"),
+        }
+        self._merge_full(snap)
+        return snap
+
+    def read_inventory(self):
+        """轻量背包读：扫背包/装备，不扫单位。真机 ~0.55s 而不是 3.6s。
+
+        只透传内存真给了的值。没给 equipped 也保留 None 键，方便调用方区分
+        「内存不支持」和「核验失败」。
+        """
+        st = self._call_gs(units=False, inventory=True)
+        if not isinstance(st, dict):
+            return self._empty_inv()
+        inv = st["inventory"] if "inventory" in st else None
+        items = st["inventory_items"] if "inventory_items" in st else None
+        snap = {
+            "inventory": inv if (inv is None or isinstance(inv, dict)) else None,
+            "inventory_items": items if (items is None or isinstance(items, list)) else None,
+            "equipped": st["equipped"] if "equipped" in st else None,
+            "equipped_items": st.get("equipped_items"),
+            "body_armor": _body_armor(st),
+            "hotbar_items": st.get("hotbar_items"),
+            "warehouse": st.get("warehouse"),
+            "warehouse_used": st.get("warehouse_used"),
+            "warehouse_capacity": st.get("warehouse_capacity"),
+            "warehouse_free_slots": st.get("warehouse_free_slots"),
+            "warehouse_log_partial": st.get("warehouse_log_partial"),
+            "bag_unlock_size": st.get("bag_unlock_size"),
+            "bag_free_slots": self._free_slots(inv, items, st.get("bag_unlock_size")),
+            "hp": st.get("health", st.get("hp")),
+            "hunger": st.get("hunger"),
+            "sanity": st.get("sanity"),
+            "position": st.get("position"),
+        }
+        self._merge_full(snap)
+        return snap
+
+    def _merge_full(self, light):
+        """全量快照已存在时原地刷新对应字段，下一次 read_full 不会拿旧树林/旧背包。
+
+        轻读取不到（None）的字段不覆盖旧值：读失败和「真的空了」不是一回事。
+        """
+        if not isinstance(self._full, dict) or not isinstance(light, dict):
+            return False
+        for key, val in light.items():
+            if val is None and self._full.get(key) is not None:
+                continue
+            if key == "scene_kind" and val in (None, "", "unknown"):
+                if self._full.get(key) not in (None, "", "unknown"):
+                    continue
+            self._full[key] = val
+        return True
+
+    def _empty_view(self):
+        return {
+            "nearby": None,
+            "choppable_trees": None,
+            "diggable_stumps": None,
+            "hostiles": None,
+            "hostile_nests": None,
+            "position": None,
+            "hp": None,
+            "hunger": None,
+            "sanity": None,
+            "in_world": None,
+            "scene_kind": "unknown",
+            "zone_id": None,
+        }
+
+    def _empty_inv(self):
+        return {
+            "inventory": None,
+            "inventory_items": None,
+            "equipped": None,
+            "equipped_items": None,
+            "body_armor": None,
+            "hotbar_items": None,
+            "warehouse": None,
+            "warehouse_used": None,
+            "warehouse_capacity": None,
+            "warehouse_free_slots": None,
+            "warehouse_log_partial": None,
+            "bag_unlock_size": None,
+            "bag_free_slots": None,
+            "hp": None,
+            "hunger": None,
+            "sanity": None,
+            "position": None,
+        }
+
     def read_full(self, force=False, ttl=12.0):
         now = time.time()
         if (not force) and self._full is not None and (now - self._full_ts) < float(ttl or 0):
@@ -97,6 +241,8 @@ class Perception:
             "position": st.get("position", fast.get("position")),
             "in_world": st.get("in_world", fast.get("in_world")),
             "equipped": equipped,
+            "equipped_items": st.get("equipped_items"),
+            "body_armor": _body_armor(st) or _body_armor(fast),
             "scene_kind": scene or "unknown",
             "zone_id": zone_id,
             "home_level": st.get("home_level", fast.get("home_level", self.home_level)),
@@ -129,8 +275,13 @@ class Perception:
             "in_world": None,
             "equipped": None,
             "equipped_items": None,
+            "body_armor": None,
             "hotbar_items": None,
             "warehouse": None,
+            "warehouse_used": None,
+            "warehouse_capacity": None,
+            "warehouse_free_slots": None,
+            "warehouse_log_partial": None,
             "bag_unlock_size": None,
             "scene_kind": "unknown",
             "zone_id": None,
@@ -141,13 +292,16 @@ class Perception:
     def _pass_bag(self, snap, st, fallback=None):
         """内存真给了才透传。没给就保持 None，不编一份空仓库或空装备。"""
         fallback = fallback if isinstance(fallback, dict) else {}
-        for key in ("equipped_items", "warehouse", "bag_unlock_size", "hotbar_items"):
+        for key in ("equipped_items", "warehouse", "bag_unlock_size", "hotbar_items",
+                    "warehouse_used", "warehouse_capacity",
+                    "warehouse_free_slots", "warehouse_log_partial"):
             if isinstance(st, dict) and key in st:
                 snap[key] = st.get(key)
             elif key in fallback:
                 snap[key] = fallback.get(key)
             else:
                 snap[key] = None
+        snap["body_armor"] = _body_armor(st) or _body_armor(fallback)
         return snap
 
     def _call_gs(self, units, inventory):

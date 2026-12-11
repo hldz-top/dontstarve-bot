@@ -1,0 +1,935 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>饥荒 v2 · 宿主机 HUD</title>
+<style>
+  :root {
+    --hud-alpha: 0.82;
+    --gold: #d4af6a;
+    --gold-bright: #f3d493;
+    --ink: #e7e2d6;
+    --muted: #a8a294;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  html { height: 100%; }
+  body {
+    height: 100%;
+    font-family: "-apple-system", "PingFang SC", "Microsoft YaHei", sans-serif;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 浏览器预览：铺暗黑游戏底纹，居中 780px 卡片，方便肉眼对比透明度。 */
+  body.web-mode {
+    min-height: 100vh;
+    height: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    box-sizing: border-box;
+    background-color: #0f1216;
+    background-image:
+      radial-gradient(1100px 520px at 18% -10%, rgba(212, 175, 106, 0.10), transparent 62%),
+      radial-gradient(900px 460px at 88% 112%, rgba(63, 120, 191, 0.10), transparent 60%),
+      repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.018) 0 1px, transparent 1px 3px);
+    overflow: auto;
+  }
+
+  body.web-mode .hud-card {
+    width: 780px;
+    height: 228px;
+    max-width: calc(100vw - 48px);
+    flex: 0 0 auto;
+  }
+
+  .hud-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    box-sizing: border-box;
+    width: 100%;
+    height: 100%;
+    max-height: 235px;
+    padding: 9px 14px 8px;
+    background: rgba(16, 19, 24, var(--hud-alpha, 0.82));
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    border: 1px solid rgba(212, 175, 106, 0.32);
+    border-radius: 12px;
+    box-shadow: 0 8px 28px rgba(0,0,0,0.48);
+    overflow: hidden;
+  }
+
+  /* ---------- 顶栏：战役 + 进度 + 昼夜 + 状态 ---------- */
+  .hud-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex: 0 0 auto;
+  }
+
+  .goal-block {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .goal-line {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .goal-title {
+    font-size: 14px;
+    line-height: 18px;
+    font-weight: 600;
+    letter-spacing: 0.3px;
+    color: #f0dcae;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  }
+
+  .goal-count {
+    font-size: 11.5px;
+    color: #d8d2c4;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .goal-count b {
+    color: var(--gold-bright);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .bag-badge {
+    font-size: 9.5px;
+    line-height: 15px;
+    padding: 0 5px;
+    border-radius: 8px;
+    color: #9fd0a6;
+    background: rgba(80, 160, 100, 0.16);
+    border: 1px solid rgba(120, 200, 140, 0.26);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .progress-wrap {
+    position: relative;
+    height: 8px;
+    margin-top: 4px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(212, 175, 106, 0.14);
+    overflow: hidden;
+  }
+
+  .progress-fill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 0%;
+    border-radius: 4px;
+    background: linear-gradient(90deg, #7a5a25, var(--gold) 58%, var(--gold-bright));
+    box-shadow: 0 0 10px rgba(212, 175, 106, 0.38);
+    transition: width 0.32s ease;
+  }
+
+  /* 百分比不再压在亮金进度条上，改成 goal-line 里的亮金徽标。 */
+  .progress-pct {
+    font-size: 10px;
+    line-height: 16px;
+    padding: 0 6px;
+    border-radius: 6px;
+    color: var(--gold-bright);
+    background: rgba(212, 175, 106, 0.14);
+    border: 1px solid rgba(212, 175, 106, 0.34);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    text-shadow: 0 0 6px rgba(243, 212, 147, 0.28);
+  }
+
+  .top-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .pill {
+    font-size: 10px;
+    line-height: 18px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .scene-pill.phase-day { color: #1b1608; background: #d4af6a; border-color: rgba(243, 212, 147, 0.6); }
+  .scene-pill.phase-dusk { color: #211006; background: #f0913f; border-color: rgba(255, 190, 130, 0.6); }
+  .scene-pill.phase-imminent { color: #ffffff; background: #e4573d; border-color: rgba(255, 150, 130, 0.7); }
+  .scene-pill.phase-night { color: #f2f5ff; background: #4a66b3; border-color: rgba(140, 165, 235, 0.6); }
+  .scene-pill.phase-home { color: #04120c; background: #3fbf8f; border-color: rgba(140, 235, 195, 0.6); }
+
+  .night-pill {
+    color: #d8cfae;
+    background: rgba(212, 175, 106, 0.10);
+    border-color: rgba(212, 175, 106, 0.24);
+  }
+
+  .status {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10px;
+    color: #cfc8b8;
+  }
+
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #8a8577;
+    flex: 0 0 auto;
+  }
+
+  .status.running .status-dot {
+    background: #57e389;
+    animation: breathe 1.8s ease-in-out infinite;
+  }
+  .status.stale .status-dot { background: #c9a227; }
+  .status.done .status-dot { background: #6aa9ff; }
+  .status.error .status-dot { background: #ff6b5e; box-shadow: 0 0 6px rgba(255, 107, 94, 0.7); }
+
+  /* ---------- 指标条 ---------- */
+  .hud-vitals {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex: 0 0 auto;
+    font-size: 11.5px;
+    line-height: 19px;
+  }
+
+  .vitals-left,
+  .vitals-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .vital {
+    padding: 0 6px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.055);
+    color: #e5e0d5;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .vital.warn {
+    background: rgba(220, 70, 70, 0.24);
+    color: #ffb4a8;
+    animation: warnPulse 1.5s ease-in-out infinite;
+  }
+
+  .meta { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .meta b { color: #e7dfc9; font-weight: 600; }
+
+  #waterlines {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .waterline {
+    font-size: 10px;
+    line-height: 17px;
+    padding: 0 7px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .waterline.status-full {
+    color: #7ee2a4;
+    background: rgba(63, 191, 143, 0.14);
+    border-color: rgba(63, 191, 143, 0.30);
+  }
+  .waterline.status-sweep {
+    color: #8fd0ff;
+    background: rgba(80, 150, 220, 0.14);
+    border-color: rgba(80, 150, 220, 0.30);
+  }
+  .waterline.status-low {
+    color: #ff9a8c;
+    background: rgba(228, 87, 61, 0.18);
+    border-color: rgba(228, 87, 61, 0.38);
+    animation: warnPulse 1.8s ease-in-out infinite;
+  }
+
+  .stat { font-size: 10px; color: #948e80; font-variant-numeric: tabular-nums; }
+  .stat b { color: #cfc6b2; font-weight: 600; }
+
+  /* ---------- 大脑 + 计划 ---------- */
+  .hud-brain {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex: 0 0 auto;
+    min-width: 0;
+  }
+
+  .brain-line {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    height: 17px;
+  }
+
+  .src-badge {
+    flex: 0 0 auto;
+    font-size: 9.5px;
+    line-height: 15px;
+    padding: 0 6px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+  }
+
+  .src-badge.src-brain {
+    color: #ffd98a;
+    background: rgba(212, 175, 106, 0.14);
+    border-color: rgba(212, 175, 106, 0.32);
+  }
+  .src-badge.src-reflex {
+    color: #ff9a8c;
+    background: rgba(228, 87, 61, 0.14);
+    border-color: rgba(228, 87, 61, 0.32);
+  }
+  .src-badge.src-fallback {
+    color: #b9c3cf;
+    background: rgba(160, 180, 200, 0.12);
+    border-color: rgba(160, 180, 200, 0.25);
+  }
+
+  .thought {
+    font-size: 11.5px;
+    color: #ded7c6;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .plan-line {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    height: 14px;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .plan-step {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    font-size: 10px;
+    line-height: 13px;
+    flex: 0 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .plan-step.done { color: #7ee2a4; }
+  .plan-step.active { color: var(--gold-bright); font-weight: 600; }
+  .plan-step.pending { color: #7c776b; }
+  .plan-step.failed { color: #ff8a7a; }
+  .plan-sep { color: #4d4a42; font-size: 9px; flex: 0 0 auto; }
+
+  /* ---------- 事件流水 ---------- */
+  .hud-events {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .event-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .event-list li {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 16px;
+    line-height: 16px;
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .event-time {
+    flex: 0 0 auto;
+    color: #777264;
+    font-family: "SFMono-Regular", Menlo, Consolas, monospace;
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .event-badge {
+    flex: 0 0 auto;
+    min-width: 30px;
+    padding: 0 4px;
+    text-align: center;
+    font-size: 9.5px;
+    line-height: 13px;
+    border-radius: 4px;
+    color: #9fd8b2;
+    background: rgba(80, 160, 110, 0.16);
+  }
+
+  .tone-warn .event-badge { color: #f0c47a; background: rgba(212, 175, 106, 0.14); }
+  .tone-reflex .event-badge { color: #ff9a8c; background: rgba(228, 87, 61, 0.16); }
+  .tone-done .event-badge { color: #8fc0ff; background: rgba(90, 140, 220, 0.16); }
+  .tone-err .event-badge { color: #ff8a7a; background: rgba(220, 70, 70, 0.18); }
+
+  .event-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: #c9c2b2;
+  }
+
+  .hud-events::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    /* 16px 行高下最后一条正好贴底，淡出压到 4px，别把字压暗。 */
+    height: 4px;
+    pointer-events: none;
+    background: linear-gradient(to bottom, rgba(16, 19, 24, 0), rgba(16, 19, 24, var(--hud-alpha, 0.82)));
+  }
+
+  @keyframes breathe {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(87, 227, 137, 0.45); }
+    50% { box-shadow: 0 0 0 5px rgba(87, 227, 137, 0); }
+  }
+
+  @keyframes warnPulse {
+    0%, 100% { opacity: 0.72; }
+    50% { opacity: 1; }
+  }
+</style>
+</head>
+<body>
+  <div class="hud-card" id="hud">
+    <header class="hud-top">
+      <div class="goal-block">
+        <div class="goal-line">
+          <span class="goal-title" id="goal-title">待命</span>
+          <span class="goal-count"><b id="goal-deposited">0</b><span> / </span><span id="goal-target">0</span></span>
+          <span class="progress-pct" id="progress-pct">0%</span>
+          <span class="bag-badge" id="bag-badge" style="display: none;">+0</span>
+        </div>
+        <div class="progress-wrap">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+      </div>
+      <div class="top-right">
+        <span class="pill scene-pill phase-day" id="scene-pill">未知 · 未知</span>
+        <span class="pill night-pill" id="night-pill">距夜 --</span>
+        <span class="status stale" id="status">
+          <span class="status-dot"></span>
+          <span id="status-label">引擎待命中</span>
+        </span>
+      </div>
+    </header>
+
+    <section class="hud-vitals">
+      <div class="vitals-left">
+        <span class="vital" id="v-hp">❤️ --</span>
+        <span class="vital" id="v-hunger">🍖 --</span>
+        <span class="vital" id="v-sanity">🧠 --</span>
+        <span class="meta">⚡ <b id="v-speed">--</b> u/s</span>
+        <span class="meta">🎒 <b id="v-free">--</b></span>
+      </div>
+      <div class="vitals-right">
+        <span id="waterlines"></span>
+        <span class="stat">🌲 <b id="s-trees">0</b></span>
+        <span class="stat">🪵 <b id="s-stumps">0</b></span>
+        <span class="stat">🤖 <b id="s-cortex">0</b></span>
+      </div>
+    </section>
+
+    <section class="hud-brain">
+      <div class="brain-line">
+        <span class="src-badge src-reflex" id="brain-source">脊髓</span>
+        <span class="thought" id="brain-thought">等待引擎输出…</span>
+      </div>
+      <div class="plan-line" id="plan-line"></div>
+    </section>
+
+    <section class="hud-events">
+      <ul class="event-list" id="event-list"></ul>
+    </section>
+  </div>
+
+<script>
+(function () {
+  "use strict";
+
+  var params = new URLSearchParams(window.location.search || "");
+  var alpha = parseFloat(params.get("alpha"));
+  if (!isFinite(alpha)) {
+    alpha = 0.82;
+  }
+  alpha = Math.max(0.3, Math.min(1, alpha));
+  document.documentElement.style.setProperty("--hud-alpha", String(alpha));
+  if (params.get("mode") === "web") {
+    document.body.classList.add("web-mode");
+  }
+
+  var HUD = {
+    card: document.getElementById("hud"),
+    goalTitle: document.getElementById("goal-title"),
+    goalDeposited: document.getElementById("goal-deposited"),
+    goalTarget: document.getElementById("goal-target"),
+    bagBadge: document.getElementById("bag-badge"),
+    progressFill: document.getElementById("progress-fill"),
+    progressPct: document.getElementById("progress-pct"),
+    scenePill: document.getElementById("scene-pill"),
+    nightPill: document.getElementById("night-pill"),
+    status: document.getElementById("status"),
+    statusLabel: document.getElementById("status-label"),
+    hp: document.getElementById("v-hp"),
+    hunger: document.getElementById("v-hunger"),
+    sanity: document.getElementById("v-sanity"),
+    speed: document.getElementById("v-speed"),
+    free: document.getElementById("v-free"),
+    waterlines: document.getElementById("waterlines"),
+    trees: document.getElementById("s-trees"),
+    stumps: document.getElementById("s-stumps"),
+    cortex: document.getElementById("s-cortex"),
+    brainSource: document.getElementById("brain-source"),
+    thought: document.getElementById("brain-thought"),
+    plan: document.getElementById("plan-line"),
+    events: document.getElementById("event-list")
+  };
+
+  var PHASE_CLASSES = ["phase-day", "phase-dusk", "phase-imminent", "phase-night", "phase-home"];
+  var PHASE_BY_TONE = {
+    day: "phase-day",
+    dusk: "phase-dusk",
+    imminent: "phase-imminent",
+    night: "phase-night",
+    home: "phase-home"
+  };
+  var TONES = { ok: true, warn: true, reflex: true, done: true, err: true };
+  var WARN_KEYS = {
+    hp: "hp_warn",
+    hunger: "hunger_warn",
+    sanity: "sanity_warn"
+  };
+
+  function asText(value, fallback) {
+    if (value === null || value === undefined || value === "") {
+      return fallback === undefined ? "" : fallback;
+    }
+    return String(value);
+  }
+
+  function setText(node, value) {
+    if (node) {
+      node.textContent = asText(value, "");
+    }
+  }
+
+  function digits(value, places) {
+    var num = Number(value);
+    if (!isFinite(num)) {
+      return "--";
+    }
+    return places > 0 ? num.toFixed(places) : String(Math.round(num));
+  }
+
+  function setWarn(node, on) {
+    if (!node) {
+      return;
+    }
+    if (on) {
+      node.classList.add("warn");
+    } else {
+      node.classList.remove("warn");
+    }
+  }
+
+  function setPhase(node, tone) {
+    if (!node) {
+      return;
+    }
+    for (var i = 0; i < PHASE_CLASSES.length; i += 1) {
+      node.classList.remove(PHASE_CLASSES[i]);
+    }
+    node.classList.add(PHASE_BY_TONE[tone] || "phase-day");
+  }
+
+  function clear(node) {
+    if (!node) {
+      return;
+    }
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function renderGoal(goal) {
+    goal = goal || {};
+    setText(HUD.goalTitle, goal.title_cn || goal.name || "待命");
+    setText(HUD.goalDeposited, digits(goal.deposited, 0));
+    setText(HUD.goalTarget, digits(goal.target, 0));
+    var bagLogs = Number(goal.bag_logs);
+    if (!isFinite(bagLogs)) {
+      bagLogs = 0;
+    }
+    if (HUD.bagBadge) {
+      if (bagLogs > 0) {
+        setText(HUD.bagBadge, "+" + digits(bagLogs, 0));
+        HUD.bagBadge.style.display = "";
+      } else {
+        HUD.bagBadge.style.display = "none";
+      }
+    }
+    var pct = Number(goal.pct);
+    if (!isFinite(pct)) {
+      pct = 0;
+    }
+    pct = Math.max(0, Math.min(100, pct));
+    if (HUD.progressFill) {
+      HUD.progressFill.style.width = pct.toFixed(1) + "%";
+    }
+    setText(HUD.progressPct, Math.round(pct) + "%");
+  }
+
+  function renderScene(scene) {
+    scene = scene || {};
+    var tone = asText(scene.phase_tone, "day");
+    setPhase(HUD.scenePill, tone);
+    var sceneText = asText(scene.label, "未知");
+    if (scene.kind === "home") {
+      sceneText = "家园 · 无昼夜";
+    } else {
+      sceneText += " · " + asText(scene.phase_cn, "未知");
+    }
+    setText(HUD.scenePill, sceneText);
+    if (scene.kind === "home") {
+      // scene pill 已经写了「家园 · 无昼夜」，不要再重复一个夜间胶囊。
+      if (HUD.nightPill) {
+        HUD.nightPill.style.display = "none";
+      }
+      return;
+    }
+    if (HUD.nightPill) {
+      HUD.nightPill.style.display = "";
+    }
+    if (scene.est_secs_to_night !== null && scene.est_secs_to_night !== undefined && isFinite(Number(scene.est_secs_to_night))) {
+      setText(HUD.nightPill, "距夜 " + Math.round(Number(scene.est_secs_to_night)) + "s");
+    } else {
+      setText(HUD.nightPill, "距夜 --");
+    }
+  }
+
+  function renderStatus(vm) {
+    var label = asText(vm.status_label, "引擎待命中");
+    setText(HUD.statusLabel, label);
+    if (HUD.status) {
+      var cls = "status stale";
+      if (vm.active) {
+        cls = "status running";
+      }
+      if (label === "已完成") {
+        cls = "status done";
+      }
+      if (label.indexOf("异常") >= 0) {
+        cls = "status error";
+      }
+      HUD.status.className = cls;
+    }
+  }
+
+  function renderVitals(vitals) {
+    vitals = vitals || {};
+    setText(HUD.hp, "\u2764\uFE0F " + digits(vitals.hp, 0));
+    setText(HUD.hunger, "🍖 " + digits(vitals.hunger, 0));
+    setText(HUD.sanity, "🧠 " + digits(vitals.sanity, 0));
+    setWarn(HUD.hp, !!vitals[WARN_KEYS.hp]);
+    setWarn(HUD.hunger, !!vitals[WARN_KEYS.hunger]);
+    setWarn(HUD.sanity, !!vitals[WARN_KEYS.sanity]);
+    setText(HUD.speed, digits(vitals.speed_ups, 1));
+    setText(HUD.free, vitals.free_slots === null || vitals.free_slots === undefined ? "--" : digits(vitals.free_slots, 0));
+  }
+
+  function renderWaterlines(rows) {
+    clear(HUD.waterlines);
+    rows = Array.isArray(rows) ? rows : [];
+    var count = Math.min(rows.length, 4);
+    for (var i = 0; i < count; i += 1) {
+      var row = rows[i] || {};
+      var status = asText(row.status, "").toUpperCase();
+      var cls = "status-low";
+      if (status === "FULL") {
+        cls = "status-full";
+      } else if (status === "SWEEP") {
+        cls = "status-sweep";
+      }
+      var pill = document.createElement("span");
+      pill.className = "waterline " + cls;
+      pill.textContent = asText(row.cn, "") + asText(row.have, "0") + "·" + asText(row.mark, "?");
+      HUD.waterlines.appendChild(pill);
+    }
+  }
+
+  function renderStats(stats) {
+    stats = stats || {};
+    setText(HUD.trees, digits(stats.trees_chopped, 0));
+    setText(HUD.stumps, digits(stats.stumps_dug, 0));
+    setText(HUD.cortex, digits(stats.cortex_calls, 0));
+  }
+
+  function renderBrain(brain) {
+    brain = brain || {};
+    var sourceCn = asText(brain.source_cn, "本地兜底");
+    var badge = "兜底";
+    var cls = "src-badge src-fallback";
+    if (sourceCn === "大脑 OpenCode Go") {
+      badge = "大脑";
+      cls = "src-badge src-brain";
+    } else if (sourceCn === "脊髓反射") {
+      badge = "脊髓";
+      cls = "src-badge src-reflex";
+    }
+    if (HUD.brainSource) {
+      HUD.brainSource.className = cls;
+      HUD.brainSource.textContent = badge;
+    }
+    setText(HUD.thought, brain.thought || "等待引擎输出…");
+  }
+
+  function renderPlan(rows) {
+    clear(HUD.plan);
+    rows = Array.isArray(rows) ? rows : [];
+    if (!rows.length) {
+      var idle = document.createElement("span");
+      idle.className = "plan-step pending";
+      idle.textContent = "○ 暂无任务";
+      HUD.plan.appendChild(idle);
+      return;
+    }
+    for (var i = 0; i < rows.length; i += 1) {
+      if (i > 0) {
+        var sep = document.createElement("span");
+        sep.className = "plan-sep";
+        sep.textContent = "›";
+        HUD.plan.appendChild(sep);
+      }
+      var row = rows[i] || {};
+      var status = asText(row.status, "pending");
+      var mark = "○";
+      var cls = "pending";
+      if (status === "done") {
+        mark = "✓";
+        cls = "done";
+      } else if (status === "active") {
+        mark = "▶";
+        cls = "active";
+      } else if (status === "failed") {
+        mark = "✕";
+        cls = "failed";
+      }
+      var step = document.createElement("span");
+      step.className = "plan-step " + cls;
+      step.textContent = mark + " " + asText(row.label || row.tool, "步骤");
+      HUD.plan.appendChild(step);
+    }
+  }
+
+  function renderEvents(rows) {
+    clear(HUD.events);
+    rows = Array.isArray(rows) ? rows : [];
+    var count = Math.min(rows.length, 6);
+    for (var i = 0; i < count; i += 1) {
+      var row = rows[i] || {};
+      var tone = asText(row.tone, "ok");
+      if (!TONES[tone]) {
+        tone = "ok";
+      }
+      var li = document.createElement("li");
+      li.className = "tone-" + tone;
+
+      var time = document.createElement("span");
+      time.className = "event-time";
+      time.textContent = asText(row.time, "--:--:--");
+
+      var badge = document.createElement("span");
+      badge.className = "event-badge";
+      badge.textContent = asText(row.badge, "事件");
+
+      var message = document.createElement("span");
+      message.className = "event-text";
+      message.textContent = asText(row.text, "");
+
+      li.appendChild(time);
+      li.appendChild(badge);
+      li.appendChild(message);
+      HUD.events.appendChild(li);
+    }
+    if (!count) {
+      var empty = document.createElement("li");
+      empty.className = "tone-ok";
+      var tip = document.createElement("span");
+      tip.className = "event-text";
+      tip.textContent = "等待第一条事件…";
+      empty.appendChild(tip);
+      HUD.events.appendChild(empty);
+    }
+  }
+
+  function render(vm) {
+    if (!vm || typeof vm !== "object") {
+      return;
+    }
+    renderGoal(vm.goal);
+    renderScene(vm.scene);
+    renderStatus(vm);
+    renderVitals(vm.vitals);
+    renderWaterlines(vm.waterlines);
+    renderStats(vm.stats);
+    renderBrain(vm.brain);
+    renderPlan(vm.plan);
+    renderEvents(vm.events);
+  }
+
+  // macOS WKWebView 可直接 window.updateHud(vm) 推送，不依赖轮询。
+  window.updateHud = function (vm) {
+    render(vm);
+  };
+
+  var stopped = false;
+  var inFlight = false;
+  var controller = null;
+  var timer = null;
+
+  function finish() {
+    inFlight = false;
+    controller = null;
+  }
+
+  function poll() {
+    if (stopped || inFlight || typeof fetch !== "function") {
+      return;
+    }
+    inFlight = true;
+    var ctrl = null;
+    if (typeof AbortController !== "undefined") {
+      ctrl = new AbortController();
+      controller = ctrl;
+    }
+    var timeoutId = null;
+    if (ctrl) {
+      timeoutId = setTimeout(function () {
+        try {
+          ctrl.abort();
+        } catch (err) {
+          /* 已经结束的请求，忽略 */
+        }
+      }, 1500);
+    }
+    var options = { cache: "no-store", credentials: "same-origin" };
+    if (ctrl) {
+      options.signal = ctrl.signal;
+    }
+    try {
+      fetch("/api/hud", options).then(function (res) {
+        if (!res || !res.ok) {
+          throw new Error("hud api " + (res ? res.status : 0));
+        }
+        return res.json();
+      }).then(function (vm) {
+        if (!stopped) {
+          render(vm);
+        }
+      }).catch(function () {
+        // 主循环还没落盘、服务正在关闭、页面正在切走：都静默。
+      }).then(function () {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+        }
+        finish();
+      });
+    } catch (err) {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
+      finish();
+    }
+  }
+
+  function stop() {
+    stopped = true;
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+    if (controller) {
+      try {
+        controller.abort();
+      } catch (err) {
+        /* noop */
+      }
+      controller = null;
+    }
+  }
+
+  function boot() {
+    poll();
+    timer = setInterval(poll, 400);
+    window.addEventListener("pagehide", stop);
+    window.addEventListener("beforeunload", stop);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
+})();
+</script>
+</body>
+</html>

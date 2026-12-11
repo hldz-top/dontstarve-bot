@@ -606,6 +606,8 @@ CARRY_BAG_TYPES = (BAG_INVENTORY, BAG_ACTIVE, BAG_EXTRA, BAG_EQUIP)
 # 6 在内存里也有，但装的是没有 prefab 的占位。仓库计数三者都算，随身背包一律不含。
 WAREHOUSE_BAG_TYPES = (BAG_HOME, BAG_HOME_RES, BAG_HOME_FOOD)
 HAND_EQUIP_SLOT = 1   # Starve.EquipType.Weapon
+# 身体护甲槽。实机验证 armorwood 穿戴后 bag_type=3, equip_slot=2。
+BODY_EQUIP_SLOT = 2   # Starve.EquipType.Body
 BAG_TYPE_NAMES = {
     0: "Invalid", 1: "Inventorybag", 2: "Activeitembag", 3: "Equipbag",
     4: "Extrabag", 5: "Container", 6: "HomeDepository", 7: "Taskbag",
@@ -1083,7 +1085,73 @@ def _read_strings_batch(pid, addrs):
     return out
 
 
-def split_bag_items(rows, saw_warehouse=False, unlock_size=None):
+def _house_slots(house_rows):
+    """仓库占格数：同一对象地址只算一格，num<=0 的空格不算。
+
+    obj 缺失（真机偶发名字没读出来）时退回 (bag_key, slot, prefab)，避免把
+    同一格重复计成两格。
+    """
+    counted = []
+    seen = set()
+    for row in house_rows:
+        try:
+            num = int(row.get("num") or 0)
+        except (TypeError, ValueError):
+            num = 0
+        if num <= 0:
+            continue
+        obj = row.get("obj")
+        key = ("obj", obj) if obj is not None else (
+            "slot", row.get("bag_key"), row.get("slot"), row.get("prefab"))
+        if key in seen:
+            continue
+        seen.add(key)
+        counted.append(row)
+    return counted
+
+
+def _warehouse_usage(house_rows, house_unlock_size=None):
+    """道具仓已占格数 / 总格数 / 空余格数 / 残组原木。
+
+    实机家园 2 级道具仓（HomeResource, bag_key=10）是 60 格，面板显示 `29/60`。
+    仓库自身 UnlockSize 读得到且 >=20 就用它，读不到退回 60。
+    warehouse_log_partial：仓里有 0 < num < 20 的未满组原木，说明最后几根原木
+    把残组补满了，此时 free==0 也可能还有半格可塞，满仓判定要更谨慎。
+    """
+    res_rows = [row for row in house_rows if row.get("bag_key") == BAG_HOME_RES]
+    slots = _house_slots(res_rows if res_rows else house_rows)
+    capacity = None
+    try:
+        if house_unlock_size is not None:
+            cand = int(house_unlock_size)
+            # 实机 2 级道具仓 60 格；>=20 才算可信，200 封顶挡掉脏读。
+            if 20 <= cand <= 200:
+                capacity = cand
+    except (TypeError, ValueError):
+        capacity = None
+    if capacity is None:
+        capacity = 60
+    partial = False
+    for row in house_rows:
+        if (row.get("prefab") or row.get("name")) != "log":
+            continue
+        try:
+            num = int(row.get("num") or 0)
+        except (TypeError, ValueError):
+            num = 0
+        if 0 < num < 20:
+            partial = True
+            break
+    return {
+        "warehouse_used": len(slots),
+        "warehouse_capacity": capacity,
+        "warehouse_free_slots": max(0, capacity - len(slots)),
+        "warehouse_log_partial": partial,
+    }
+
+
+def split_bag_items(rows, saw_warehouse=False, unlock_size=None,
+                    house_unlock_size=None):
     """把已经读出的物品按包拆开。
 
     rows 每项至少有 obj / bag_key / bag_type / prefab / num。
@@ -1092,6 +1160,8 @@ def split_bag_items(rows, saw_warehouse=False, unlock_size=None):
     同一 obj 同时挂在 HomeResource 和 HomeFood 只计一次，避免仓库数量加两次。
     HomeDepository 里 bag_type 仍是随身包的条目是镜像，不进 warehouse，也不重复计随身。
     读到了仓库字典键但里面没货，warehouse 是 {}；没读到这个包才是 None。
+    unlock_size 是主背包 UnlockSize；house_unlock_size 是仓库（HomeResource）
+    自己的 UnlockSize，没读到就按实机家园 2 级道具仓 60 格算。
     """
     prefer = []
     equip_only = []
@@ -1187,6 +1257,18 @@ def split_bag_items(rows, saw_warehouse=False, unlock_size=None):
             if it.get("item_obj_id") is not None:
                 hand["item_obj_id"] = it.get("item_obj_id")
             break
+    # 身体护甲槽：实机 armorwood 穿戴后 bag_type=3, equip_slot=2。没穿就是 None。
+    body_armor = None
+    for it in equipped_items:
+        if it.get("equip_slot") != BODY_EQUIP_SLOT:
+            continue
+        body_armor = {"prefab": it.get("prefab"), "dur": it.get("dur"),
+                      "left": it.get("left"), "useLeft": it.get("useLeft", it.get("left")),
+                      "slot": it.get("slot"),
+                      "equip_slot": BODY_EQUIP_SLOT, "bag_type": BAG_EQUIP}
+        if it.get("item_obj_id") is not None:
+            body_armor["item_obj_id"] = it.get("item_obj_id")
+        break
     warehouse = None
     if saw_warehouse:
         warehouse = {}
@@ -1205,13 +1287,26 @@ def split_bag_items(rows, saw_warehouse=False, unlock_size=None):
             unlock = int(unlock_size)
     except (TypeError, ValueError):
         unlock = None
+    usage = {
+        "warehouse_used": None,
+        "warehouse_capacity": None,
+        "warehouse_free_slots": None,
+        "warehouse_log_partial": None,
+    }
+    if saw_warehouse:
+        usage = _warehouse_usage(house_rows, house_unlock_size)
     return {
         "items": items,
         "count": count,
         "equipped": hand,
+        "body_armor": body_armor,
         "equipped_items": equipped_items,
         "warehouse": warehouse,
         "bag_unlock_size": unlock,
+        "warehouse_used": usage["warehouse_used"],
+        "warehouse_capacity": usage["warehouse_capacity"],
+        "warehouse_free_slots": usage["warehouse_free_slots"],
+        "warehouse_log_partial": usage["warehouse_log_partial"],
     }
 
 
@@ -1261,6 +1356,8 @@ def _read_inventory_v2(pid, player_self, only_types=None, hotbar_cache=None):
         heads = read_multi(pid, [(v, 40) for _, v in entries])
         bags = []
         unlock_size = None
+        # 仓库自己的 UnlockSize（HomeResource）。读得到就按它算容量，读不到按 60。
+        house_unlock = None
         saw_warehouse = False
         want = None if not only_types else set(int(x) for x in only_types)
         for (key, _val), hb in zip(entries, heads):
@@ -1274,6 +1371,8 @@ def _read_inventory_v2(pid, player_self, only_types=None, hotbar_cache=None):
             # 没展开这个包就不能说「仓库是空的」。只有真正要读的类型才算看到了。
             if key in WAREHOUSE_BAG_TYPES and (want is None or key in want):
                 saw_warehouse = True
+                if key == BAG_HOME_RES and unlock is not None:
+                    house_unlock = unlock
             bags.append({"key": key, "type": typ, "unlock": unlock, "list": lst})
         lists = []
         for bag_row in bags:
@@ -1346,7 +1445,9 @@ def _read_inventory_v2(pid, player_self, only_types=None, hotbar_cache=None):
                     and row.get("prefab")):
                 _remember_hand(row.get("obj"), pref_p, row.get("prefab"), row.get("name"))
         # 快读没展开主背包时，不能把只含装备的 count 当成 inventory。
-        got = split_bag_items(rows, saw_warehouse=saw_warehouse, unlock_size=unlock_size)
+        got = split_bag_items(rows, saw_warehouse=saw_warehouse,
+                              unlock_size=unlock_size,
+                              house_unlock_size=house_unlock)
         if want is not None:
             got["partial"] = True
         if not got["items"] and not got["equipped_items"] and not saw_warehouse and want is None:
@@ -1374,10 +1475,17 @@ def _apply_bag_read(out, got, full):
             out["inventory_items"] = got["items"]
     if "equipped" in got:
         out["equipped"] = got.get("equipped")
+    if "body_armor" in got:
+        out["body_armor"] = got.get("body_armor")
     if "equipped_items" in got:
         out["equipped_items"] = got.get("equipped_items")
     if "warehouse" in got:
         out["warehouse"] = got.get("warehouse")
+    # 仓库容量快照：只有真正读到仓库字典才有值，没读到保持 None（不是 0）。
+    for key in ("warehouse_used", "warehouse_capacity",
+                "warehouse_free_slots", "warehouse_log_partial"):
+        if key in got:
+            out[key] = got.get(key)
     if got.get("bag_unlock_size"):
         out["bag_unlock_size"] = got["bag_unlock_size"]
     if "hotbar_items" in got:
@@ -1541,6 +1649,8 @@ def _read_fast(c, units=False, inv=False):
             if isinstance(got, dict):
                 if got.get("equipped"):
                     out["equipped"] = got["equipped"]
+                if got.get("body_armor"):
+                    out["body_armor"] = got["body_armor"]
                 if got.get("equipped_items"):
                     out["equipped_items"] = got["equipped_items"]
     except Exception:
@@ -1548,6 +1658,9 @@ def _read_fast(c, units=False, inv=False):
         out["nearby"] = out.get("nearby", None)
     if not isinstance(out.get("inventory"), dict):
         out["inventory"] = None
+    for _key in ("warehouse_used", "warehouse_capacity",
+                 "warehouse_free_slots", "warehouse_log_partial"):
+        out.setdefault(_key, None)
     if not isinstance(out.get("nearby"), list):
         out["nearby"] = None
     return _mark_in_world(out)

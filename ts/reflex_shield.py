@@ -2,6 +2,8 @@
 """0-token 脊髓快反射。只保命，不写回仓、家园休息或任何前置策略。
 
 R0 沙盒痛觉：怪贴脸或低血撤离；突然掉血也算贴脸级危险。
+但轻伤（-10~-19）+ 血还在 110 以上 + 视野完整（nearby 非空）+ 14 格内 0 活怪时
+不撤：守夜结束跨轮残留的一次擦伤不值得 3 分钟回城，重击/盲区/有怪仍秒撤。
 猎犬/猎犬变种/爬行暗影怪这类高速追击的怪，12 格就开始撤，别等它咬上来。
 hp<=0 是幽灵界面，直接 player_dead 停手，不点回家。
 低理智/低饥饿只吃人类安全食物。树枝、草、木头等原料即使配置表标了饥饿值也不吃。
@@ -10,9 +12,15 @@ R1 沙盒临夜：day 与 dusk 在距夜 ≤30° 且无火把有原料时静默�
 （盛夏极短黄昏轮盘仍可能报 day），不打断干活。
 imminent_night / night 才举火把或撤离。
 R2 任意场景：遮挡面板关掉。waiting / loading 不算遮挡。
+
+R0 还有一条「自卫反杀」：白天/黄昏、hp≥85、长矛在手、木甲在身、12 格内只有
+1~2 只猎犬系（hound/firehound/icehound）、攻击键已验证 —— 五条同时满足才换矛开打。
+门槛判断的唯一事实来源是 `combat.evaluate_combat_gate`，这里只做委托。
+树精/蜘蛛/角蛙/Boss/触手/暗影怪一律只躲不打，黑夜/临夜绝不熄火换矛。
 """
 from dataclasses import dataclass, field
 
+import combat
 import domain_kb
 import waterline
 
@@ -25,11 +33,24 @@ FAST_HOSTILE_FLEE_DIST = 12.0
 FAST_HOSTILE_PREFABS = domain_kb.FAST_HOSTILE_PREFABS
 # 一次快读就掉这么多血，按贴脸处理，不等 hp 掉到红线。
 ACUTE_HP_DROP = 10
+# 轻伤假逃跑：-10~-19 但血还在 110 以上、视野完整且 14 格内 0 活怪时，
+# 多半是守夜结束跨轮残留的一次小擦伤，3 分钟回城纯属浪费。
+LIGHT_DROP_MAX = 20
+LIGHT_DROP_MIN_HP = 110
+LIGHT_DROP_THREAT_RADIUS = 14.0
 HP_RED = 60
 SANITY_RED = 45
 HUNGER_RED = 25
 FATAL_HP = -10
 PREP_TORCH_DEG = 30.0
+# 自卫反杀五重门槛：血线、矛+甲、怪数上限、半径、时间相位。缺一条一律回家。
+# 对外导出的这三个常量与 combat 保持一致，旧调用方/单测不用改。
+FIGHT_HP_MIN = combat.FIGHT_HP_MIN
+FIGHT_HOSTILE_RADIUS = combat.FIGHT_RADIUS
+FIGHT_MAX_HOSTILES = combat.FIGHT_MAX_HOSTILES
+# 能穿的护甲。armorwood 是木甲，armorgrass 是草甲，都算身体防御。
+_ARMOR_PREFABS = combat.FIGHT_ARMOR_PREFABS
+_FIGHT_PHASES = combat.FIGHT_PHASES
 _HOUSE_BAGS = (6, 10, 11)
 _DUR_KEYS = ("dur", "durability", "left", "useLeft", "uses")
 
@@ -43,9 +64,25 @@ class ReflexAction:
 
 
 class ReflexShield:
-    def __init__(self, can_eat=True):
+    def __init__(self, can_eat=True, coords=None, can_fight=None, daily_popup_fn=None):
         # 默认 True，离线单测仍走“有安全食物就吃”。真机未标定进食按钮时关掉。
         self.can_eat = bool(can_eat)
+        self.coords = coords
+        # 04:00 每日签到弹窗《探险启程》的检测钩子（clock.has_daily_popup_close_x）。
+        # 默认 None：旧装配/旧单测行为完全不变。真机感知靠 clock.has_close_x 把它
+        # 记成 panel="overlay"；这里再兜一层「没有 panel 字段但屏幕上有签到红叉」。
+        self.daily_popup_fn = daily_popup_fn
+        # 攻击键可用性：显式给 can_fight 就听它；给了坐标表就查 btn_attack 是否
+        # verified；都没有（离线单测）按可用处理，真实装配一定传 coords。
+        if can_fight is not None:
+            self.can_fight = bool(can_fight)
+        elif coords is not None:
+            self.can_fight = _coords_verified(coords, "btn_attack")
+        else:
+            self.can_fight = True
+
+    def _attack_ready(self):
+        return bool(self.can_fight)
 
     def evaluate(self, obs):
         if not isinstance(obs, dict):
@@ -68,12 +105,37 @@ class ReflexShield:
                 "角色已死亡(hp=0)，停止自动操作等待人工处理",
             )
         drop = _num(obs.get("hp_drop"))
-        if drop is not None and drop >= ACUTE_HP_DROP and _in_sandbox(obs):
+        acute = drop is not None and drop >= ACUTE_HP_DROP and _in_sandbox(obs)
+        if acute and _is_light_false_alarm(obs, hp, drop):
+            # 轻伤 + 满血 + 视野完整 + 14 格内 0 活怪：这一次掉血不撤回城。
+            # 真被啃（有怪）或看不清（nearby 缺失/空列表）时 acute 保持 True，
+            # 仍按原来的「突发掉血 -N」立刻 escape_home。
+            acute = False
+        flee, why, threat_pos = _face(obs)
+        # 自卫反杀：只在掉血/贴脸报警时评估，五条硬门槛全过才换矛开打。
+        # 未跌破 HP_RED 才评估；hp<=60 连评估都不做，直接撤。
+        if (_in_sandbox(obs) and (acute or flee)
+                and not (hp is not None and 0 < hp <= HP_RED)):
+            fight = self._can_fight_hostiles(obs, hp)
+            if fight is not None:
+                active, fwhy = fight
+                params = {
+                    "targets": _fight_targets(active),
+                    "count": len(active),
+                    "why": fwhy or why,
+                }
+                pos = _nearest_threat_pos(active)
+                if pos is not None:
+                    params["threat_pos"] = pos
+                return ReflexAction(
+                    "R0", "fight_hostile", params,
+                    "沙盒自卫反杀：hp=%s，%s" % (_fmt(hp), params["why"]),
+                )
+        if acute:
             return ReflexAction(
                 "R0", "escape_home", {"hp_drop": drop},
                 "沙盒保命：突发掉血 -%s" % _fmt(drop),
             )
-        flee, why, threat_pos = _face(obs)
         if flee or (hp is not None and 0 < hp <= HP_RED):
             bits = []
             if flee:
@@ -121,6 +183,16 @@ class ReflexShield:
             return ReflexAction("R0", "escape_home", {}, "饥饿过低且没有安全口粮")
         return None
 
+    def _can_fight_hostiles(self, obs, hp):
+        """五重安全门槛。全过返回 (active, why)，缺一条返回 None（调用方回退撤离）。
+
+        门槛判断已收口到 combat.evaluate_combat_gate（唯一事实来源）：
+        1. 攻击键已核验；2. hp ≥ 85；3. 长矛 + 木甲/草甲（穿着或随身带）；
+        4. 相位明确 day/dusk；5. 12 格内 1~2 只且全是猎犬系。
+        树精/蜘蛛/角蛙/Boss 混进来、或 3 只以上，一律 None。
+        """
+        return combat.evaluate_combat_gate(obs, hp, attack_ready=self._attack_ready())
+
     def _r1(self, obs):
         phase = _phase(obs)
         # day / dusk 统一：距夜 ≤30° 且无火把有原料才静默备一根。
@@ -153,9 +225,33 @@ class ReflexShield:
 
     def _r2(self, obs):
         panel = obs.get("panel")
-        if not panel or panel in ("waiting", "loading"):
-            return None
-        return ReflexAction("R2", "clear_panel", {"panel": panel}, "面板 %s 遮挡" % panel)
+        if panel and panel not in ("waiting", "loading"):
+            # 签到弹窗也是 overlay，但关闭键内缩在 popup_daily_close。带上提示，
+            # 执行层（ClearPanelSkill）据此优先点已验证的签到红叉而不是 panel_close。
+            if panel == "overlay" and self._daily_popup():
+                return ReflexAction(
+                    "R2", "clear_panel",
+                    {"panel": "overlay", "coord": "popup_daily_close"},
+                    "04:00 每日签到弹窗遮挡",
+                )
+            return ReflexAction("R2", "clear_panel", {"panel": panel}, "面板 %s 遮挡" % panel)
+        if not panel and self._daily_popup():
+            # 感知层没给 panel（旧装配）时，屏幕上有签到红叉仍按 overlay 遮挡处理。
+            return ReflexAction(
+                "R2", "clear_panel",
+                {"panel": "overlay", "coord": "popup_daily_close"},
+                "04:00 每日签到弹窗遮挡",
+            )
+        return None
+
+    def _daily_popup(self):
+        fn = self.daily_popup_fn
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
 
 
 def _fmt(n):
@@ -178,6 +274,51 @@ def _phase(obs):
     if isinstance(clock, dict) and clock.get("phase"):
         return clock.get("phase")
     return obs.get("time_phase")
+
+
+def _coords_verified(coords, key):
+    """坐标表里这一项是否 verified。形状不认识就按未验证处理。"""
+    if coords is None:
+        return False
+    if hasattr(coords, "verified"):
+        try:
+            return bool(coords.verified(key))
+        except Exception:
+            return False
+    if isinstance(coords, dict):
+        ent = coords.get(key)
+        return isinstance(ent, dict) and bool(ent.get("verified"))
+    return False
+
+
+def _fight_targets(active):
+    """给技能/日志的紧凑目标表。坐标缺 x/z 就不编。"""
+    out = []
+    for unit in active or []:
+        row = {
+            "prefab": unit.get("prefab") or unit.get("name"),
+            "dist": _num(unit.get("dist")),
+        }
+        pos = _threat_pos(unit)
+        if pos is not None:
+            row["x"], row["z"] = pos[0], pos[2]
+        out.append(row)
+    return out
+
+
+def _nearest_threat_pos(active):
+    best = None
+    best_d = None
+    for unit in active or []:
+        pos = _threat_pos(unit)
+        if pos is None:
+            continue
+        dist = _num(unit.get("dist"))
+        if dist is None:
+            dist = 0.0
+        if best is None or dist < best_d:
+            best, best_d = pos, dist
+    return best
 
 
 def _known_hostile(unit):
@@ -238,6 +379,82 @@ def _face(obs):
         if d is not None and d <= _flee_limit(u):
             return True, "%s@%s" % (u.get("prefab"), d), _threat_pos(u)
     return False, None, None
+
+
+def _unit_dist(obs, unit):
+    """这条单位的距离。没有 dist 就用 x/z 跟人算，两样都缺返回 None。"""
+    d = _num(unit.get("dist"))
+    if d is not None:
+        return d
+    try:
+        ux, uz = float(unit.get("x")), float(unit.get("z"))
+        pos = obs.get("position") or []
+        px, pz = float(pos[0]), float(pos[2])
+    except (TypeError, ValueError, IndexError):
+        return None
+    return ((ux - px) ** 2 + (uz - pz) ** 2) ** 0.5
+
+
+def _is_threat_row(unit, from_hostiles):
+    """这一行算不算活体敌怪。
+
+    hostiles 是上游已经过滤过的敌怪表：没有 prefab 的旧匿名敌怪仍算敌怪，
+    带名字但 domain_kb 判成中立/巢穴/掉落物的跳过。
+
+    nearby 是整张视野，真机 `read_states(units=True)` 里混着玩家自己、地皮、
+    装饰这类 prefab 为 None 或 "" 的无名实体（dist 常常 <5）。它们必须跳过：
+    否则「14 格内无名 1.0 格活怪」永远成立，轻伤放行在真机上等于没写。
+    """
+    if not from_hostiles:
+        return _known_hostile(unit)
+    if not unit.get("prefab"):
+        return True
+    return _known_hostile(unit)
+
+
+def _has_hostile_within(obs, radius):
+    """radius 格内有没有活怪。hostiles 与 nearby 都算，但口径不同。
+
+    距离读不出来时按「在圈内」保守处理：看不见的威胁一律不放行。
+    静态巢穴/掉落物由 domain_kb 判成非活怪，不在这里拦人；nearby 里的无名
+    场景实体（prefab 缺失/为空）同样不算活怪。
+    """
+    limit = _num(radius)
+    if limit is None:
+        limit = LIGHT_DROP_THREAT_RADIUS
+    for key in ("hostiles", "nearby"):
+        rows = obs.get(key) if isinstance(obs, dict) else None
+        if not isinstance(rows, (list, tuple)):
+            continue
+        from_hostiles = key == "hostiles"
+        for unit in rows:
+            if not isinstance(unit, dict):
+                continue
+            if not _is_threat_row(unit, from_hostiles):
+                continue
+            dist = _unit_dist(obs, unit)
+            if dist is None or dist <= limit:
+                return True
+    return False
+
+
+def _is_light_false_alarm(obs, hp, drop):
+    """这一下轻伤是不是无怪假警报。只有四条全满足才跳过这次 escape_home。
+
+    1) 10 <= hp_drop < 20：重击（>=20）永远按贴脸处理；
+    2) hp >= 110：血线还不低，掉这一下不是要命；
+    3) nearby 是非空列表：视野读到了东西，不是盲区；
+    4) 14 格内 0 活怪：hostiles 为空或全部在 14 格外。
+    夜间守夜结束跨轮残留的一次 -10 擦伤就走这条放行。
+    """
+    if drop is None or drop < ACUTE_HP_DROP or drop >= LIGHT_DROP_MAX:
+        return False
+    if hp is None or hp < LIGHT_DROP_MIN_HP:
+        return False
+    nearby = obs.get("nearby")
+    if not isinstance(nearby, list) or not nearby:
+        return False
+    return not _has_hostile_within(obs, LIGHT_DROP_THREAT_RADIUS)
 
 
 def _threat_pos(unit):

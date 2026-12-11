@@ -135,4 +135,4 @@ jobs:
           DS_COORDS_NO_PROBE: "1"
           PYTHONPATH: ${{ github.workspace }}/ts
           PYTHONUTF8: "1"
-        run: python -m unittest ts/test_v2_nervous.py ts/test_phase1_arch.py ts/test_domain_kb.py ts/test_refactor.py
+        run: python -m unittest ts/test_v2_nervous.py ts/test_phase1_arch.py ts/test_domain_kb.py ts/test_refactor.py ts/test_hud_overlay.py ts/test_combat.py

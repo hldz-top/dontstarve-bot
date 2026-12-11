@@ -19,6 +19,8 @@ RESERVE_PROTECTED = {
     "cutgrass", "twigs", "flint",
     "axe", "goldenaxe", "shovel", "goldenshovel", "torch",
     "cane", "orangestaff", "yellowamulet",
+    # 自卫反杀的家当：长矛和身上的护甲不能当杂物存走。
+    "spear", "armorwood", "armorgrass",
     "green_cap_cooked", "taffy", "meatballs", "carrot", "berries",
 }
 
@@ -88,8 +90,57 @@ def _sum_rows(rows, prefab):
     return n if seen else None
 
 
+def _prefab_of(obj):
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, dict):
+        return obj.get("prefab") or obj.get("name")
+    return None
+
+
+def _worn_count(snap, prefab):
+    """穿上/拿在手上的同名装备。同一件不重复计。
+
+    真机全量读通常已把装备栏并进 inventory，所以只在背包口径为 0 时才走这里：
+    手上（equipped）、身体护甲槽（body_armor，equip_slot=2）、装备栏明细。
+    """
+    n = 0
+    seen = set()
+    eq = snap.get("equipped")
+    if _eq_prefab(snap) == prefab:
+        oid = eq.get("item_obj_id") if isinstance(eq, dict) else None
+        if oid is not None:
+            seen.add(oid)
+        n += _eq_num(snap)
+    body = snap.get("body_armor")
+    if _prefab_of(body) == prefab:
+        oid = body.get("item_obj_id") if isinstance(body, dict) else None
+        if oid is None or oid not in seen:
+            if oid is not None:
+                seen.add(oid)
+            n += 1
+    rows = snap.get("equipped_items")
+    if isinstance(rows, list):
+        for it in rows:
+            if not isinstance(it, dict) or _prefab_of(it) != prefab:
+                continue
+            oid = it.get("item_obj_id")
+            if oid is not None:
+                if oid in seen:
+                    continue
+                seen.add(oid)
+                n += 1
+            elif n <= 0:
+                n += 1
+    return n
+
+
 def carried_count(snap, prefab):
-    """随身数量。inventory / inventory_items 二选一取较大，不含仓库。手上已计入则不重复加。"""
+    """随身数量。inventory / inventory_items 二选一取较大，不含仓库。
+
+    背包口径为 0 时才补手上/身上：真机全量读已把装备栏并进 inventory，
+    这里再无条件加就会把手上的斧头算成 2 把。
+    """
     if not isinstance(snap, dict) or not prefab:
         return 0
     prefab = str(prefab)
@@ -114,8 +165,8 @@ def carried_count(snap, prefab):
         have = from_inv
     else:
         have = max(from_inv, from_items)
-    if _eq_prefab(snap) == prefab and have <= 0:
-        have += _eq_num(snap)
+    if have <= 0:
+        have += _worn_count(snap, prefab)
     return max(0, int(have))
 
 

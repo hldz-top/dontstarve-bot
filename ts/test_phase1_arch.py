@@ -625,6 +625,193 @@ class WoodcutTests(unittest.TestCase):
         self.assertEqual(home_walks, [])
 
 
+class WoodcutAnchorTests(unittest.TestCase):
+    """黑夜营火续砍：anchor_xyz + max_anchor_dist 把动作锁在 6 格光照圈内。"""
+
+    @staticmethod
+    def _fast(state):
+        return {
+            "axe_dur": state["axe"],
+            "tree_present": not state["down"],
+            "equipped": "axe",
+            "hp": state.get("hp", 140),
+        }
+
+    def _full(self, state, logs=None, stumps=None):
+        return {
+            "position": [0.0, 0.0, 0.0],
+            "inventory": {"log": state["log"], "axe": 1, "shovel": 1},
+            "nearby": list(logs or []) + list(stumps or []),
+            "equipped": "axe",
+            "axe_dur": state["axe"],
+        }
+
+    def _skill(self, state, read_full):
+        taps = []
+
+        def tap(x, y=None):
+            taps.append((x, y))
+            if (x, y) == (1904, 660):
+                state["axe"] -= 1
+                if state["axe"] <= 95:
+                    state["down"] = True
+            if (x, y) == (1980, 845):
+                state["log"] += 1
+
+        class Move:
+            def __init__(self):
+                self.calls = []
+
+            def walk_to(self, pos_fn, target, arrive_dist=0.9, max_steps=8):
+                self.calls.append(tuple(target))
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        move = Move()
+        skill = SP.WoodcutSkill(
+            tap_fn=tap, read_fast_fn=lambda: self._fast(state),
+            read_full_fn=lambda: read_full(state), move_skill=move,
+            swing_sleep=0, max_batches=1, batch_swings=5,
+        )
+        return skill, taps, move
+
+    def test_anchor_mode_aborts_swing_on_four_hp_drop(self):
+        """黑夜营火续砍穿木甲挨猎犬一口只掉 4 血，必须当批收斧。"""
+        state = {"axe": 100, "log": 0, "down": False, "hp": 136}
+        skill, taps, _move = self._skill(state, lambda st: self._full(st))
+        snap = {
+            "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+            "equipped": "axe",
+            "axe_dur": 100,
+            "hp": 140,
+            "inventory": {"log": 0, "axe": 1},
+            "choppable_trees": [
+                {"id": 1, "prefab": "evergreen", "actions": [5],
+                 "dist": 2.0, "x": 2.0, "z": 0.0},
+            ],
+        }
+        got = skill.execute(
+            snap, anchor_xyz=[0.0, 0.0, 0.0], max_anchor_dist=6.0,
+        )
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "UNDER_ATTACK")
+        self.assertEqual(got.delta.get("hp_drop"), 4)
+        # 第一批 5 刀砍完立刻停，交回小脑逃生，不再挥第二批。
+        self.assertEqual(len([t for t in taps if t == (1904, 660)]), 5)
+
+    def test_day_mode_keeps_ten_hp_drop_threshold(self):
+        """白天非锚点仍是 10 点阈值：4 点擦伤不打断砍树。"""
+        state = {"axe": 100, "log": 0, "down": False, "hp": 136}
+        skill, taps, _move = self._skill(state, lambda st: self._full(st))
+        snap = {
+            "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+            "equipped": "axe",
+            "axe_dur": 100,
+            "hp": 140,
+            "inventory": {"log": 0, "axe": 1},
+            "choppable_trees": [
+                {"id": 1, "prefab": "evergreen", "actions": [5],
+                 "dist": 2.0, "x": 2.0, "z": 0.0},
+            ],
+        }
+        got = skill.execute(snap)
+        self.assertNotEqual(got.code, "UNDER_ATTACK")
+        self.assertEqual(len([t for t in taps if t == (1904, 660)]), 5)
+
+    def test_only_chops_and_picks_logs_inside_circle(self):
+        state = {"axe": 100, "log": 0, "down": False}
+        logs = [
+            {"prefab": "log", "x": 2.5, "z": 0.0, "dist": 2.5},
+            {"prefab": "log", "x": 9.0, "z": 0.0, "dist": 9.0},
+        ]
+        skill, taps, move = self._skill(
+            state, lambda st: self._full(st, logs=logs if st["down"] else []),
+        )
+        snap = {
+            "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+            "equipped": "axe",
+            "axe_dur": 100,
+            "inventory": {"log": 0, "axe": 1},
+            "choppable_trees": [
+                {"id": 1, "prefab": "evergreen", "actions": [5],
+                 "dist": 2.0, "x": 2.0, "z": 0.0},
+                {"id": 2, "prefab": "evergreen", "actions": [5],
+                 "dist": 10.0, "x": 10.0, "z": 0.0},
+            ],
+        }
+        got = skill.execute(
+            snap, anchor_xyz=[0.0, 0.0, 0.0], max_anchor_dist=6.0,
+        )
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta.get("log"), 1)
+        # 只朝圈内那棵树和圈内那堆原木走，圈外的树/原木一步都不去。
+        self.assertEqual(move.calls[0], (2.0, 0.0, 0.0))
+        self.assertEqual(move.calls[1], (2.5, 0.0, 0.0))
+        self.assertEqual(len(move.calls), 2)
+        self.assertNotIn((10.0, 0.0, 0.0), move.calls)
+        self.assertNotIn((9.0, 0.0, 0.0), move.calls)
+        self.assertEqual(len([t for t in taps if t == (1904, 660)]), 5)
+
+    def test_no_tree_inside_circle_never_roams(self):
+        state = {"axe": 100, "log": 0, "down": False}
+        skill, _taps, move = self._skill(state, lambda st: self._full(st))
+        got = skill.execute(
+            {
+                "scene_kind": "sandbox",
+                "position": [0.0, 0.0, 0.0],
+                "equipped": "axe",
+                "axe_dur": 100,
+                "choppable_trees": [
+                    {"id": 2, "prefab": "evergreen", "actions": [5],
+                     "dist": 10.0, "x": 10.0, "z": 0.0},
+                ],
+            },
+            anchor_xyz=[0.0, 0.0, 0.0], max_anchor_dist=6.0,
+        )
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertIn("光照圈", got.reason)
+        # 光照锚点模式绝不漫游出圈：一步都不走。
+        self.assertEqual(move.calls, [])
+
+    def test_stump_outside_circle_is_skipped(self):
+        state = {"axe": 100, "log": 0, "down": False}
+        stumps = [
+            {"prefab": "evergreen_stump", "actions": [11], "x": 3.0, "z": 0.0},
+            {"prefab": "evergreen_stump", "actions": [11], "x": 9.0, "z": 0.0},
+        ]
+        skill, _taps, move = self._skill(
+            state, lambda st: self._full(st, stumps=stumps),
+        )
+
+        class _Equip:
+            def execute(self, prefab, snap=None, **kwargs):
+                if isinstance(snap, dict):
+                    snap["equipped"] = {"prefab": prefab, "dur": 50}
+                return SB.SkillResult(True, "OK", {}, 0.0, "换铲", False)
+
+        skill.equip_skill = _Equip()
+        got = skill.execute(
+            {
+                "scene_kind": "sandbox",
+                "position": [0.0, 0.0, 0.0],
+                "equipped": "axe",
+                "axe_dur": 100,
+                "inventory": {"log": 0, "axe": 1, "shovel": 1},
+                "choppable_trees": [
+                    {"id": 1, "prefab": "evergreen", "actions": [5],
+                     "dist": 2.0, "x": 2.0, "z": 0.0},
+                ],
+            },
+            anchor_xyz=[0.0, 0.0, 0.0], max_anchor_dist=6.0,
+        )
+        # mock 的交互点会把原木数 +1，这里只关心走位：圈内树桩挖了，圈外那根绝不追。
+        self.assertIn((3.0, 0.0, 0.0), move.calls)
+        self.assertNotIn((9.0, 0.0, 0.0), move.calls)
+
+
 class NightHoldTests(unittest.TestCase):
     def test_low_torch_crafts_then_equips(self):
         calls = []
@@ -759,6 +946,826 @@ class WarehouseTests(unittest.TestCase):
         self.assertTrue(result.ok, result)
         self.assertEqual(result.delta["deposited"], 20)
         self.assertNotIn("warehouse_log_before", result.delta)
+
+    BOARDS_COORDS = {
+        "warehouse_open": {"x": 585, "y": 860, "verified": True},
+        "warehouse_deposit_log": {"x": 1860, "y": 214, "verified": True},
+        "warehouse_close_left": {"x": 934, "y": 74, "verified": True},
+        "panel_close": {"x": 2205, "y": 55, "verified": True},
+    }
+
+    def test_boards_can_be_deposited_with_explicit_targets(self):
+        """Phase 7b：木板也允许存家园仓库（不是受保护装备，不该被拦）。"""
+        before = {
+            "scene_kind": "home", "position": [0, 0, 8],
+            "inventory": {"boards": 20},
+            "inventory_items": [
+                {"prefab": "boards", "slot": 0, "num": 20, "bag_type": 1},
+            ],
+        }
+        after = {"scene_kind": "home", "inventory": {"boards": 0}}
+        taps = []
+        skill = SP.WarehouseSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_full_fn=lambda: after,
+        )
+        got = skill.execute(
+            snap=before, coords=self.BOARDS_COORDS, targets=["boards"],
+        )
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["junk"], {"boards": 20})
+        self.assertIn("boards", SP.CRAFT_CATEGORY)
+        self.assertNotIn("boards", SP.PROTECTED_PREFABS)
+        # slot 0 落在背包首格；默认原木落点(1860,214)不该在存板这趟被点。
+        self.assertIn((1591, 216), taps)
+        self.assertNotIn((1860, 214), taps)
+
+    def test_log_and_boards_targets_together(self):
+        before = {
+            "scene_kind": "home", "position": [0, 0, 8],
+            "inventory": {"log": 20, "boards": 10},
+            "inventory_items": [
+                {"prefab": "log", "slot": 0, "num": 20, "bag_type": 1},
+                {"prefab": "boards", "slot": 1, "num": 10, "bag_type": 1},
+            ],
+            "warehouse": {"log": 40},
+        }
+        after = {
+            "scene_kind": "home", "inventory": {"log": 0, "boards": 0},
+            "warehouse": {"log": 60, "boards": 10},
+        }
+        taps = []
+        skill = SP.WarehouseSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_full_fn=lambda: after,
+        )
+        got = skill.execute(
+            snap=before, coords=self.BOARDS_COORDS, targets=["log", "boards"],
+        )
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["deposited"], 20)
+        self.assertEqual(got.delta["junk"], {"boards": 10})
+        self.assertIn((1591, 216), taps)     # log slot 0
+        self.assertIn((1725, 216), taps)     # boards slot 1
+
+    def test_default_targets_still_only_deposit_log(self):
+        """默认 targets=None 100% 保持只存原木，绝不顺手把木板点进仓库。"""
+        before = {
+            "scene_kind": "home", "position": [0, 0, 8],
+            "inventory": {"boards": 20},
+            "inventory_items": [
+                {"prefab": "boards", "slot": 0, "num": 20, "bag_type": 1},
+            ],
+        }
+        taps = []
+        skill = SP.WarehouseSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_full_fn=lambda: dict(before),
+        )
+        got = skill.execute(snap=before, coords=self.BOARDS_COORDS)
+        self.assertFalse(got.ok, got)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertNotIn((1591, 216), taps)
+        self.assertEqual(got.delta["deposited"], 0)
+
+
+_COMPRESS_COORDS = {
+    "btn_craft": {"x": 1992, "y": 347, "verified": True},
+    "craft_tab_science": {"x": 2230, "y": 705, "verified": True},
+    "craft_cat_refine": {"x": 2065, "y": 480, "verified": True},
+    "craft_slot_boards": {"x": 1650, "y": 215, "verified": True},
+    "craft_confirm": {"x": 1665, "y": 635, "verified": True},
+    "craft_qty_plus": {"x": 1820, "y": 545, "verified": True},
+    "panel_close": {"x": 2205, "y": 55, "verified": True},
+}
+
+
+class CompressLogsSkillTests(unittest.TestCase):
+    """Phase 7b：家园把原木批量压成木板（1 板 = 4 原木，10 块/格 = 2 倍压缩）。"""
+
+    HOME = {
+        "scene_kind": "home",
+        "inventory": {"log": 60},
+        "warehouse": {"log": 840},
+        "warehouse_used": 60, "warehouse_capacity": 60,
+        "warehouse_free_slots": 0, "warehouse_log_partial": False,
+    }
+
+    def _skill(self, taps, **kwargs):
+        return SP.CompressLogsSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            coords=kwargs.pop("coords", _COMPRESS_COORDS),
+            **kwargs
+        )
+
+    def test_compress_ten_boards_in_one_batch(self):
+        taps = []
+        got = self._skill(taps).execute(snap=dict(self.HOME))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertEqual(got.delta["boards_crafted"], 10)
+        self.assertEqual(got.delta["logs_consumed"], 40)
+        # 页 → 子分类 → 木板格 → 9 次数量+ → 建造 → 关面板
+        self.assertEqual(len(taps), 4 + 9 + 1 + 1)
+        self.assertEqual(taps[0], (1992, 347))
+        self.assertEqual(taps[1], (2230, 705))
+        self.assertEqual(taps[2], (2065, 480))
+        self.assertEqual(taps[3], (1650, 215))
+        self.assertEqual(taps[4], (1820, 545))
+        self.assertEqual(taps[-2], (1665, 635))
+        self.assertEqual(taps[-1], (2205, 55))
+
+    def test_single_board_skips_qty_plus(self):
+        """want==1 时 craft_qty_plus 未验证也必须放行：一下都不该点 +。"""
+        coords = dict(_COMPRESS_COORDS)
+        coords.pop("craft_qty_plus")
+        taps = []
+        snap = {"scene_kind": "home", "inventory": {"log": 44}, "warehouse": {}}
+        got = self._skill(taps, coords=coords).execute(snap=snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["boards_crafted"], 1)
+        self.assertEqual(len(taps), 4 + 1 + 1)
+        self.assertNotIn((1820, 545), taps)
+
+    def test_refuses_outside_home(self):
+        taps = []
+        got = self._skill(taps).execute(snap={
+            "scene_kind": "sandbox", "inventory": {"log": 900},
+        })
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "WRONG_SCENE")
+        self.assertEqual(taps, [])
+
+    def test_no_target_when_logs_under_keep_line(self):
+        taps = []
+        snap = {
+            "scene_kind": "home",
+            "inventory": {"log": 20},
+            "warehouse": {"log": 20},
+        }
+        got = self._skill(taps).execute(snap=snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertEqual(got.delta["logs_available"], 40)
+        self.assertEqual(taps, [])          # 不开面板
+        self.assertTrue(got.retryable)
+
+    def test_unverified_coords_do_not_tap(self):
+        coords = dict(_COMPRESS_COORDS)
+        coords["craft_slot_boards"] = {"x": 1650, "y": 215, "verified": False}
+        taps = []
+        got = self._skill(taps, coords=coords).execute(snap=dict(self.HOME))
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "UNVERIFIED_COORDS")
+        self.assertIn("craft_slot_boards", got.reason)
+        self.assertFalse(got.retryable)
+        self.assertEqual(taps, [])
+
+    def test_offline_settle_zero_returns_immediately(self):
+        """settle_s==0 离线不睡：即使注入了 read_full 也不轮询等待。"""
+        reads = []
+
+        def read_full():
+            reads.append(1)
+            return {"scene_kind": "home", "inventory": {"log": 0, "boards": 10}}
+
+        taps = []
+        skill = SP.CompressLogsSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_full_fn=read_full,
+            coords=_COMPRESS_COORDS,
+            settle_s=0.0,
+        )
+        got = skill.execute(snap=dict(self.HOME))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["boards_crafted"], 10)
+        self.assertEqual(reads, [])
+
+    def test_real_machine_waits_and_uses_measured_gain(self):
+        """settle_s>0：轮询看到 boards 涨够就提前收工，delta 用实测增量。"""
+        state = {"boards": 0}
+
+        def read_inv():
+            state["boards"] = 10
+            return {"inventory": {"log": 900, "boards": state["boards"]}}
+
+        taps = []
+        skill = SP.CompressLogsSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_inv_fn=read_inv,
+            coords=_COMPRESS_COORDS,
+            settle_s=0.01,
+        )
+        got = skill.execute(snap=dict(self.HOME))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["boards_crafted"], 10)
+        self.assertEqual(taps[3], (1650, 215))
+
+    def test_real_machine_refreshes_bag_after_craft(self):
+        """真机造完开合一次背包，否则新木板读不到、存不回仓库。"""
+        old = os.environ.pop("DS_COORDS_NO_PROBE", None)
+        try:
+            coords = dict(_COMPRESS_COORDS)
+            coords["btn_bag"] = {"x": 2112, "y": 347, "verified": True}
+            frames = {"n": 0}
+
+            def read_inv():
+                frames["n"] += 1
+                return {"inventory": {"log": 900,
+                                      "boards": 10 if frames["n"] >= 2 else 0}}
+
+            taps = []
+            skill = SP.CompressLogsSkill(
+                tap_fn=lambda x, y=None: taps.append((x, y)),
+                read_inv_fn=read_inv,
+                coords=coords,
+                settle_s=0.01,
+            )
+            got = skill.execute(snap=dict(self.HOME))
+            self.assertTrue(got.ok, got)
+            # 关制作面板 → 开背包 → 关背包
+            self.assertEqual(taps[-3:], [(2205, 55), (2112, 347), (2205, 55)])
+        finally:
+            os.environ["DS_COORDS_NO_PROBE"] = "1"
+
+    def test_offline_never_opens_bag(self):
+        """离线（DS_COORDS_NO_PROBE）不点背包：单测绝不产生额外点击。"""
+        coords = dict(_COMPRESS_COORDS)
+        coords["btn_bag"] = {"x": 2112, "y": 347, "verified": True}
+        taps = []
+        got = self._skill(taps, coords=coords).execute(snap=dict(self.HOME))
+        self.assertTrue(got.ok, got)
+        self.assertNotIn((2112, 347), taps)
+        self.assertEqual(len(taps), 4 + 9 + 1 + 1)
+
+
+_UPGRADE_COORDS = {
+    "btn_home_upgrade": {"x": 2145, "y": 700, "verified": True},
+    "dlg_upgrade_confirm": {"x": 1515, "y": 855, "verified": True},
+    "dlg_upgrade_close": {"x": 1840, "y": 130, "verified": True},
+}
+
+
+class _WalkMove(object):
+    def __init__(self):
+        self.calls = []
+
+    def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+        self.calls.append((list(target), arrive_dist))
+        return {"ok": True, "arrived": True, "dist": 0.4}
+
+
+class UpgradeWarehouseSkillTests(unittest.TestCase):
+    """Phase 7b：家园仓库升星。容量没涨绝不假报成功。"""
+
+    BEFORE = {
+        "scene_kind": "home", "position": [0.0, 0.0, 0.0],
+        "warehouse_capacity": 60, "warehouse_free_slots": 0,
+    }
+
+    def _skill(self, after, taps=None, move=None):
+        return SP.UpgradeWarehouseSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_full_fn=lambda: dict(after),
+            move_skill=move,
+            coords=_UPGRADE_COORDS,
+            settle_s=0.0,
+        )
+
+    def test_upgrade_success_when_capacity_grows(self):
+        taps = []
+        got = self._skill({"scene_kind": "home", "warehouse_capacity": 70},
+                          taps).execute(snap=dict(self.BEFORE))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertEqual(got.delta["warehouse_capacity_before"], 60)
+        self.assertEqual(got.delta["warehouse_capacity_after"], 70)
+        self.assertEqual([x for x, _y in taps], [2145, 1515, 1840])
+
+    def test_no_fake_success_when_capacity_flat(self):
+        taps = []
+        got = self._skill({"scene_kind": "home", "warehouse_capacity": 60},
+                          taps).execute(snap=dict(self.BEFORE))
+        self.assertFalse(got.ok, got)
+        self.assertEqual(got.code, "STUCK")
+        self.assertIn("不假报成功", got.reason)
+        self.assertEqual(len(taps), 3)
+
+    def test_no_fake_success_when_capacity_unreadable(self):
+        taps = []
+        got = self._skill({"scene_kind": "home"}, taps).execute(snap=dict(self.BEFORE))
+        self.assertFalse(got.ok, got)
+        self.assertEqual(got.code, "STUCK")
+
+    def test_success_flag_from_full_read(self):
+        taps = []
+        got = self._skill({"scene_kind": "home", "warehouse_capacity": 60,
+                           "home_upgrade_ok": True}, taps).execute(snap=dict(self.BEFORE))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+
+    def test_walks_to_home_stock_before_tapping(self):
+        move = _WalkMove()
+        snap = dict(self.BEFORE)
+        snap["nearby"] = [
+            {"prefab": "home_stock", "x": 0.0, "z": 24.0, "dist": 24.0},
+        ]
+        self._skill({"scene_kind": "home", "warehouse_capacity": 70}, [],
+                    move=move).execute(snap=snap)
+        self.assertEqual(len(move.calls), 1)
+        self.assertEqual(move.calls[0][1], 3.5)
+        self.assertEqual(move.calls[0][0], [0.0, 0.0, 24.0])
+
+    def test_no_walk_when_already_at_stock(self):
+        move = _WalkMove()
+        snap = dict(self.BEFORE)
+        snap["nearby"] = [
+            {"prefab": "home_stock", "x": 0.0, "z": 2.0, "dist": 2.0},
+        ]
+        self._skill({"scene_kind": "home", "warehouse_capacity": 70}, [],
+                    move=move).execute(snap=snap)
+        self.assertEqual(move.calls, [])
+
+    def test_refuses_outside_home(self):
+        taps = []
+        got = self._skill({"scene_kind": "sandbox", "warehouse_capacity": 70},
+                          taps).execute(snap={"scene_kind": "sandbox"})
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "WRONG_SCENE")
+        self.assertEqual(taps, [])
+
+    def test_unverified_coords_do_not_tap(self):
+        coords = dict(_UPGRADE_COORDS)
+        coords["dlg_upgrade_confirm"] = {"x": 1515, "y": 855, "verified": False}
+        taps = []
+        skill = SP.UpgradeWarehouseSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_full_fn=lambda: {"scene_kind": "home", "warehouse_capacity": 70},
+            coords=coords,
+        )
+        got = skill.execute(snap=dict(self.BEFORE))
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "UNVERIFIED_COORDS")
+        self.assertEqual(taps, [])
+
+
+class Phase7bCoordsTests(unittest.TestCase):
+    """2026-12-11 实机标定的压板/升仓坐标。"""
+
+    @staticmethod
+    def _table():
+        with open(os.path.join(ROOT, "config", "coords.json"), encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_new_coords_verified_and_pixel_exact(self):
+        table = self._table()
+        expect = {
+            "craft_cat_refine": (2065, 480),
+            "craft_slot_boards": (1650, 215),
+            "craft_qty_plus": (1820, 545),
+            "btn_home_upgrade": (2145, 700),
+            "dlg_upgrade_confirm": (1515, 855),
+            "dlg_upgrade_close": (1840, 130),
+        }
+        for key, (x, y) in expect.items():
+            ent = table.get(key)
+            self.assertIsInstance(ent, dict, key)
+            self.assertIs(ent.get("verified"), True, key)
+            self.assertEqual(
+                (int(round(float(ent["xf"]) * 2400)),
+                 int(round(float(ent["yf"]) * 1080))),
+                (x, y), key,
+            )
+            self.assertIn("2026-12-11", ent.get("note", ""), key)
+
+    def test_registry_and_craft_path_wiring(self):
+        reg = SP.build_registry()
+        self.assertIsNotNone(reg.get("compress_logs"))
+        self.assertIsNotNone(reg.get("upgrade_warehouse"))
+        self.assertEqual(reg.get("compress_logs").name, "compress_logs")
+        self.assertEqual(reg.get("upgrade_warehouse").name, "upgrade_warehouse")
+        self.assertEqual(
+            SP._craft_path("boards", "home"),
+            ("craft_tab_science", "craft_cat_refine", "craft_slot_boards"),
+        )
+        self.assertIsNone(SP._craft_path("boards", "sandbox"))
+        self.assertEqual(SP.LOGS_PER_BOARD, 4)
+
+
+class Phase7cCoordsTests(unittest.TestCase):
+    """2026-12-11 实机点验的营火/建筑分类/木箱坐标。"""
+
+    @staticmethod
+    def _table():
+        with open(os.path.join(ROOT, "config", "coords.json"), encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_campfire_and_town_coords_verified_and_pixel_exact(self):
+        table = self._table()
+        expect = {
+            "craft_slot_campfire": (1660, 108),
+            "craft_cat_town": (2072, 865),
+            "craft_slot_treasurechest": (1660, 108),
+        }
+        for key, (x, y) in expect.items():
+            ent = table.get(key)
+            self.assertIsInstance(ent, dict, key)
+            self.assertIs(ent.get("verified"), True, key)
+            self.assertEqual(
+                (int(round(float(ent["xf"]) * 2400)),
+                 int(round(float(ent["yf"]) * 1080))),
+                (x, y), key,
+            )
+            self.assertIn("2026-12-11", ent.get("note", ""), key)
+
+    def test_craft_paths_and_chinese_names(self):
+        self.assertEqual(
+            SP.CRAFT_CATEGORY["campfire"],
+            ("craft_tab_fire", "craft_cat_light", "craft_slot_campfire"),
+        )
+        self.assertEqual(
+            SP.CRAFT_CATEGORY_SANDBOX["campfire"],
+            ("craft_tab_fire_sandbox", "craft_cat_light", "craft_slot_campfire"),
+        )
+        self.assertEqual(
+            SP.CRAFT_CATEGORY["treasurechest"],
+            ("craft_tab_fire", "craft_cat_town", "craft_slot_treasurechest"),
+        )
+        # 木箱只在家园造，沙盒表里绝不能有它。
+        self.assertIsNone(SP.CRAFT_CATEGORY_SANDBOX.get("treasurechest"))
+        self.assertEqual(SP._CRAFT_CN["campfire"], "营火")
+        self.assertEqual(SP._CRAFT_CN["treasurechest"], "木箱")
+        self.assertEqual(SP.CRAFT_RECIPES["campfire"], {"cutgrass": 3, "log": 2})
+        self.assertEqual(SP.CRAFT_RECIPES["treasurechest"], {"boards": 3})
+        # 红线不回归：付费地皮入口永久 false。
+        self.assertIs(self._table()["craft_slot_6"]["verified"], False)
+
+
+class BagSurplusTests(unittest.TestCase):
+    """Run #12：BAG_FULL 乒乓的根因——杂物表漏了吃的，半残火把又无人精简。"""
+
+    COORDS = {
+        "warehouse_open": {"x": 585, "y": 860, "verified": True},
+        "warehouse_deposit_log": {"x": 1860, "y": 214, "verified": True},
+        "warehouse_close_left": {"x": 934, "y": 74, "verified": True},
+        "panel_close": {"x": 2205, "y": 55, "verified": True},
+    }
+
+    @staticmethod
+    def _cell(slot):
+        # 背包格原点 (1591, 216)，步长 (134, 131)，5 列。
+        return (1591 + (slot % 5) * 134, 216 + (slot // 5) * 131)
+
+    def _house(self, taps, after):
+        return SP.WarehouseSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            coords=self.COORDS, settle_s=0,
+            read_full_fn=lambda: dict(after),
+        )
+
+    def test_junk_table_covers_common_bag_clutter(self):
+        for prefab in ("berries", "red_cap", "smallmeat", "monstermeat"):
+            self.assertIn(prefab, SP.JUNK_PREFABS, prefab)
+            self.assertTrue(SP._is_junk(prefab), prefab)
+            self.assertNotIn(prefab, SP.PROTECTED_PREFABS, prefab)
+        # 保护契约一个都不许动。
+        for prefab in ("axe", "torch", "twigs", "flint", "cutgrass", "shovel",
+                       "spear", "armorwood", "armorgrass", "carrot"):
+            self.assertIn(prefab, SP.PROTECTED_PREFABS, prefab)
+            self.assertFalse(SP._is_junk(prefab), prefab)
+
+    def test_food_and_caps_are_deposited_as_junk(self):
+        taps = []
+        house = self._house(taps, {"inventory": {"torch": 1}, "scene_kind": "home"})
+        snap = {
+            "inventory": {
+                "berries": 5, "red_cap": 3, "smallmeat": 2, "monstermeat": 2,
+                "torch": 1,
+            },
+            "inventory_items": [
+                {"prefab": "berries", "slot": 0, "num": 5, "bag_type": 1},
+                {"prefab": "red_cap", "slot": 1, "num": 3, "bag_type": 1},
+                {"prefab": "smallmeat", "slot": 2, "num": 2, "bag_type": 1},
+                {"prefab": "monstermeat", "slot": 3, "num": 2, "bag_type": 1},
+                {"prefab": "torch", "slot": 4, "num": 1, "bag_type": 1},
+            ],
+            "bag_free_slots": 0,
+            "scene_kind": "home",
+        }
+        got = SP.FreeBagSkill(house).execute(snap=snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["deposited"], 0)
+        self.assertEqual(got.delta["junk"],
+                         {"berries": 5, "red_cap": 3, "smallmeat": 2, "monstermeat": 2})
+        for slot in (0, 1, 2, 3):
+            self.assertIn(self._cell(slot), taps)
+        # 只有 1 根火把，未超上限，不许动。
+        self.assertNotIn(self._cell(4), taps)
+
+    def test_surplus_torches_never_go_into_warehouse(self):
+        """新契约：多余半残火把绝不进仓库，交给家园的 drop_surplus 丢地上。
+
+        仓库格留给原木/关键物资。清包路径连存火把的面板都不许开。
+        """
+        taps = []
+        house = self._house(taps, {"inventory": {"torch": 5}, "scene_kind": "home"})
+        snap = {
+            "inventory": {"torch": 5},
+            "inventory_items": [
+                {"prefab": "torch", "slot": 0, "num": 1, "bag_type": 1, "dur": 95},
+                {"prefab": "torch", "slot": 1, "num": 1, "bag_type": 1, "dur": 80},
+                {"prefab": "torch", "slot": 2, "num": 1, "bag_type": 1, "dur": 30},
+                {"prefab": "torch", "slot": 3, "num": 1, "bag_type": 1, "dur": 15},
+                {"prefab": "torch", "slot": 4, "num": 1, "bag_type": 1, "dur": 5},
+            ],
+            "bag_free_slots": 1,
+            "scene_kind": "home",
+        }
+        got = SP.FreeBagSkill(house).execute(snap=snap)
+        self.assertFalse(got.ok, got)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertEqual(taps, [])
+        # PROTECTED_PREFABS 契约不变：直接点名 torch 仍被拦住。
+        blocked = house.execute(snap=snap, targets=["torch"])
+        self.assertFalse(blocked.ok, blocked)
+        self.assertEqual(blocked.code, "NO_TARGET")
+        self.assertEqual(taps, [])
+
+    def test_two_torches_kept_and_direct_target_still_blocked(self):
+        taps = []
+        house = self._house(taps, {"inventory": {"torch": 2}})
+        snap = {
+            "inventory": {"torch": 2},
+            "inventory_items": [
+                {"prefab": "torch", "slot": 0, "num": 1, "bag_type": 1, "dur": 90},
+                {"prefab": "torch", "slot": 1, "num": 1, "bag_type": 1, "dur": 20},
+            ],
+            "bag_free_slots": 1,
+            "scene_kind": "home",
+        }
+        got = SP.FreeBagSkill(house).execute(snap=snap)
+        self.assertFalse(got.ok, got)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertEqual(taps, [])
+        # 不传 surplus_keep 时，直接拿 targets=["torch"] 仍被 PROTECTED_PREFABS 拦住。
+        blocked = house.execute(snap=snap, targets=["torch"])
+        self.assertFalse(blocked.ok, blocked)
+        self.assertEqual(blocked.code, "NO_TARGET")
+        self.assertEqual(taps, [])
+
+    def test_armorgrass_pruned_only_when_wood_armor_owned(self):
+        taps = []
+        house = self._house(taps, {"inventory": {"armorwood": 1, "twigs": 4}})
+        with_wood = {
+            "inventory": {"armorwood": 1, "armorgrass": 2, "twigs": 4},
+            "inventory_items": [
+                {"prefab": "armorwood", "slot": 0, "num": 1, "bag_type": 1, "dur": 100},
+                {"prefab": "armorgrass", "slot": 1, "num": 1, "bag_type": 1, "dur": 60},
+                {"prefab": "armorgrass", "slot": 2, "num": 1, "bag_type": 1, "dur": 20},
+                {"prefab": "twigs", "slot": 3, "num": 4, "bag_type": 1},
+            ],
+            "bag_free_slots": 0,
+            "scene_kind": "home",
+        }
+        got = SP.FreeBagSkill(house).execute(snap=with_wood)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["deposited"], 0)
+        self.assertEqual(got.delta["junk"], {"armorgrass": 2})
+        self.assertIn(self._cell(1), taps)
+        self.assertIn(self._cell(2), taps)
+        self.assertNotIn(self._cell(0), taps)
+
+        # 没有木甲就别清草甲，不然夜里裸奔。
+        bare_taps = []
+        bare = SP.WarehouseSkill(
+            tap_fn=lambda x, y=None: bare_taps.append((x, y)),
+            coords=self.COORDS, settle_s=0,
+            read_full_fn=lambda: {"inventory": {"armorgrass": 2, "twigs": 4}},
+        )
+        no_wood = {
+            "inventory": {"armorgrass": 2, "twigs": 4},
+            "inventory_items": [
+                {"prefab": "armorgrass", "slot": 1, "num": 1, "bag_type": 1, "dur": 60},
+                {"prefab": "armorgrass", "slot": 2, "num": 1, "bag_type": 1, "dur": 20},
+                {"prefab": "twigs", "slot": 3, "num": 4, "bag_type": 1},
+            ],
+            "bag_free_slots": 0,
+            "scene_kind": "home",
+        }
+        kept = SP.FreeBagSkill(bare).execute(snap=no_wood)
+        self.assertFalse(kept.ok, kept)
+        self.assertEqual(kept.code, "NO_TARGET")
+        self.assertEqual(bare_taps, [])
+
+
+class DropSurplusSkillTests(unittest.TestCase):
+    """多余半残火把丢地上：留最高耐久 2 根，只在家园丢，绝不进仓库。"""
+
+    COORDS = {
+        "btn_bag": {"xf": 0.88, "yf": 0.3213, "verified": True},
+        "panel_close": {"xf": 0.9187, "yf": 0.0509, "verified": True},
+        "bag_menu_drop": {"xf": 0.835, "yf": 0.337963, "verified": True},
+    }
+    BAG = (2112, 347)
+    CLOSE = (2205, 55)
+    DROP = (2004, 365)
+
+    @staticmethod
+    def _cell(slot):
+        # 背包格原点 (1591, 216)，步长 (134, 131)，5 列。
+        return (1591 + (slot % 5) * 134, 216 + (slot // 5) * 131)
+
+    @staticmethod
+    def _snap(torch_durs, scene="home", **over):
+        rows = [
+            {"prefab": "torch", "slot": slot, "num": 1, "bag_type": 1, "dur": dur}
+            for slot, dur in enumerate(torch_durs)
+        ]
+        snap = {
+            "scene_kind": scene,
+            "inventory": {"torch": len(torch_durs)},
+            "inventory_items": rows,
+            "bag_free_slots": 1,
+        }
+        snap.update(over)
+        return snap
+
+    def _skill(self, taps, **kwargs):
+        kwargs.setdefault("coords", self.COORDS)
+        return SP.DropSurplusSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)), settle_s=0, **kwargs)
+
+    def test_keeps_two_freshest_and_drops_the_rest(self):
+        taps = []
+        got = self._skill(taps).execute(snap=self._snap([95, 80, 30, 15, 5]))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertEqual(got.delta, {"dropped": {"torch": 3}})
+        self.assertEqual(taps[0], self.BAG)
+        self.assertEqual(taps[-1], self.CLOSE)
+        for slot in (2, 3, 4):
+            self.assertIn(self._cell(slot), taps)
+        for slot in (0, 1):
+            self.assertNotIn(self._cell(slot), taps)
+        self.assertEqual(taps.count(self.DROP), 3)
+
+    def test_two_torches_untouched_without_opening_panel(self):
+        taps = []
+        got = self._skill(taps).execute(snap=self._snap([95, 80]))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertEqual(got.delta, {})
+        self.assertEqual(taps, [])
+
+    def test_sandbox_and_unknown_scene_never_drop_gear(self):
+        for scene in ("sandbox", "unknown", None):
+            taps = []
+            got = self._skill(taps).execute(snap=self._snap([95, 80, 30], scene=scene))
+            self.assertFalse(got.ok, got)
+            self.assertEqual(got.code, "WRONG_SCENE")
+            self.assertEqual(taps, [], scene)
+
+    def test_ignores_hand_slot_and_extra_bag(self):
+        # 背包 2 根 + 手上 1 根 + 额外包 1 根：主背包没超上限，不许动。
+        snap = {
+            "scene_kind": "home",
+            "inventory": {"torch": 4},
+            "inventory_items": [
+                {"prefab": "torch", "slot": 0, "num": 1, "bag_type": 1, "dur": 90},
+                {"prefab": "torch", "slot": 1, "num": 1, "bag_type": 1, "dur": 80},
+                {"prefab": "torch", "slot": 8, "num": 1, "bag_type": 3, "dur": 70},
+                {"prefab": "torch", "slot": 0, "num": 1, "bag_type": 4, "dur": 60},
+            ],
+            "bag_free_slots": 4,
+        }
+        taps = []
+        got = self._skill(taps).execute(snap=snap)
+        self.assertEqual(got.code, "NO_TARGET", got)
+        self.assertEqual(taps, [])
+
+    def test_prefers_dynamic_drop_button_over_static_coord(self):
+        import nightwatch as NW
+        calls = []
+        taps = []
+        real = NW._menu_button
+
+        def fake(img, index=0, roi=(1850, 20, 2300, 400)):
+            calls.append((index, roi))
+            return (2004, 351)
+
+        NW._menu_button = fake
+        try:
+            got = self._skill(taps, grab_fn=lambda: object()).execute(
+                snap=self._snap([95, 80, 30]))
+        finally:
+            NW._menu_button = real
+        self.assertTrue(got.ok, got)
+        self.assertTrue(calls, "应当用 nightwatch._menu_button 动态定位")
+        self.assertEqual(calls[0][0], 2)                 # 第 3 颗黄按钮=丢弃
+        self.assertEqual(calls[0][1], (1850, 20, 2300, 700))
+        self.assertIn((2004, 351), taps)
+        self.assertNotIn(self.DROP, taps)
+
+    def test_falls_back_to_verified_coord_when_dynamic_locate_misses(self):
+        import nightwatch as NW
+        taps = []
+        real = NW._menu_button
+        NW._menu_button = lambda img, index=0, roi=None: None
+        try:
+            got = self._skill(taps, grab_fn=lambda: object()).execute(
+                snap=self._snap([95, 80, 30]))
+        finally:
+            NW._menu_button = real
+        self.assertTrue(got.ok, got)
+        self.assertIn(self.DROP, taps)
+
+    def test_no_drop_point_closes_bag_and_never_blind_taps(self):
+        taps = []
+        coords = dict(self.COORDS)
+        coords["bag_menu_drop"] = {"xf": 0.835, "yf": 0.337963, "verified": False}
+        got = self._skill(taps, coords=coords).execute(snap=self._snap([95, 80, 30]))
+        self.assertFalse(got.ok, got)
+        self.assertEqual(got.code, "DROP_UNVERIFIED")
+        self.assertEqual(got.delta, {"dropped": {"torch": 0}})
+        self.assertIn(self.BAG, taps)
+        self.assertIn(self._cell(2), taps)      # 点了低耐久格子看菜单
+        self.assertIn(self.CLOSE, taps)         # 安全关包
+        self.assertEqual(taps.count((2004, 365)), 0)
+
+    def test_unverified_bag_or_close_refuses_to_open(self):
+        for key in ("btn_bag", "panel_close"):
+            coords = dict(self.COORDS)
+            coords[key] = {"xf": 0.5, "yf": 0.5, "verified": False}
+            taps = []
+            got = self._skill(taps, coords=coords).execute(snap=self._snap([95, 80, 30]))
+            self.assertFalse(got.ok, got)
+            self.assertEqual(got.code, "UNVERIFIED_COORDS", key)
+            self.assertEqual(taps, [])
+
+    def test_stops_when_reread_shows_no_drop(self):
+        """读数没掉说明这一下没生效：不许拿旧格子坐标继续连点。"""
+        taps = []
+        frozen = self._snap([95, 80, 30, 20])
+        got = self._skill(taps, read_inv_fn=lambda: frozen).execute(snap=frozen)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta, {"dropped": {"torch": 0}})
+        self.assertEqual(taps.count(self.DROP), 1)
+        self.assertIn(self.CLOSE, taps)
+
+    def test_rereads_bag_between_drops(self):
+        taps = []
+        state = {"snap": self._snap([95, 80, 30, 20, 10])}
+        reads = []
+
+        def read_inv():
+            reads.append(1)
+            return state["snap"]
+
+        def tap(x, y=None):
+            taps.append((x, y))
+            if (x, y) == self.DROP:
+                # 丢一根：明细同步减一行，模拟面板刷新后的重读。
+                rows = list(state["snap"]["inventory_items"])
+                rows.pop()
+                inv = dict(state["snap"]["inventory"])
+                inv["torch"] = len(rows)
+                state["snap"] = dict(state["snap"], inventory_items=rows, inventory=inv)
+
+        skill = SP.DropSurplusSkill(
+            tap_fn=tap, coords=self.COORDS, settle_s=0, read_inv_fn=read_inv)
+        got = skill.execute(snap=state["snap"])
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta, {"dropped": {"torch": 3}})
+        self.assertEqual(taps.count(self.DROP), 3)
+        self.assertGreaterEqual(len(reads), 2)
+
+    def test_caps_drops_at_twelve(self):
+        taps = []
+        snap = self._snap([100 - i for i in range(20)])
+        got = self._skill(taps).execute(snap=snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta, {"dropped": {"torch": 12}})
+        self.assertEqual(taps.count(self.DROP), 12)
+
+    def test_close_x_gate_respected(self):
+        taps = []
+        got = self._skill(taps, has_close_x_fn=lambda: False).execute(
+            snap=self._snap([95, 80, 30]))
+        self.assertTrue(got.ok, got)
+        self.assertNotIn(self.CLOSE, taps)
+
+    def test_registry_registers_drop_surplus(self):
+        reg = SP.build_registry()
+        skill = reg.get("drop_surplus")
+        self.assertIsNotNone(skill)
+        self.assertEqual(skill.name, "drop_surplus")
+        self.assertEqual(skill.keep_max, {"torch": 2})
+        live = SP.build_registry(tap_fn=lambda *a: None, has_close_x_fn=lambda: True)
+        self.assertTrue(callable(live.get("drop_surplus").has_close_x_fn))
+        self.assertGreater(live.get("drop_surplus").settle_s, 0)
+        # 保护契约没动：torch 仍在 PROTECTED_PREFABS 里，存仓路径不能点名它。
+        self.assertIn("torch", SP.PROTECTED_PREFABS)
+        self.assertEqual(SP.SURPLUS_KEEP_MAX, {})
 
 
 class ExpectationTests(unittest.TestCase):
@@ -4118,6 +5125,545 @@ class GatherRoamSandboxHoldTests(unittest.TestCase):
         self.assertEqual(quiet.delta, {})
         loop._note_campaign(planner, "night_hold", quiet)
         self.assertEqual(planner.state.stats["torches_crafted"], 1)
+
+
+class PerceptionLightReadTests(unittest.TestCase):
+    """只读单位 / 只读背包：批砍批挖不再每次为另一侧付 1.7 秒。"""
+
+    class _GS(object):
+        def __init__(self):
+            self.calls = []
+            self.nearby = [
+                {"prefab": "evergreen", "actions": [5], "x": 5, "z": 5, "dist": 2.8},
+                {"prefab": "evergreen_stump", "actions": [11], "x": 4, "z": 4, "dist": 1.0},
+                {"prefab": "hound", "cls": "UnitCreature", "actions": [6],
+                 "x": 9, "z": 9, "dist": 7.0},
+                {"prefab": "spider_cocoon", "cls": "UnitCampItem", "actions": [6],
+                 "x": 9, "z": 6, "dist": 6.0},
+            ]
+
+        def read_states(self, allow_discover=False, units=False, inventory=False):
+            self.calls.append((units, inventory))
+            out = {
+                "health": 130, "hunger": 150, "sanity": 140,
+                "position": [3.0, 0.0, 4.0], "in_world": True, "zone_id": 42,
+            }
+            if units:
+                out["nearby"] = [dict(u) for u in self.nearby]
+                out["zone_name"] = "沙盒"
+            if inventory:
+                out["inventory"] = {"log": 3, "axe": 1}
+                out["inventory_items"] = [{"prefab": "axe", "slot": 1, "dur": 70}]
+                out["equipped"] = {"prefab": "axe", "dur": 70}
+                out["equipped_items"] = [{"prefab": "torch", "dur": 90}]
+                out["hotbar_items"] = [{"slot": 0, "prefab": "torch", "dur": 90}]
+                out["warehouse"] = {"log": 11}
+                out["bag_unlock_size"] = 20
+            return out
+
+    def test_read_nearby_scans_units_only(self):
+        gs = self._GS()
+        perc = PERC.Perception(gs_mod=gs, clock_fn=lambda: None)
+        snap = perc.read_nearby()
+        # 只发一次 units=True / inventory=False 的读，不扫背包。
+        self.assertEqual(gs.calls, [(True, False)])
+        self.assertEqual(snap["hp"], 130)
+        self.assertEqual(snap["hunger"], 150)
+        self.assertEqual(snap["sanity"], 140)
+        self.assertEqual(snap["position"], [3.0, 0.0, 4.0])
+        self.assertIs(snap["in_world"], True)
+        self.assertEqual(snap["scene_kind"], "sandbox")
+        self.assertEqual(snap["zone_id"], 42)
+        self.assertEqual([u["prefab"] for u in snap["choppable_trees"]], ["evergreen"])
+        self.assertEqual([u["prefab"] for u in snap["diggable_stumps"]], ["evergreen_stump"])
+        self.assertEqual([u["prefab"] for u in snap["hostiles"]], ["hound"])
+        self.assertEqual([u["prefab"] for u in snap["hostile_nests"]], ["spider_cocoon"])
+        self.assertEqual(len(snap["nearby"]), 4)
+        # 轻量视野读不编造背包字段。
+        self.assertNotIn("inventory", snap)
+        self.assertNotIn("equipped", snap)
+
+    def test_read_inventory_scans_bag_only(self):
+        gs = self._GS()
+        perc = PERC.Perception(gs_mod=gs, clock_fn=lambda: None)
+        snap = perc.read_inventory()
+        self.assertEqual(gs.calls, [(False, True)])
+        self.assertEqual(snap["inventory"], {"log": 3, "axe": 1})
+        self.assertEqual(snap["equipped"], {"prefab": "axe", "dur": 70})
+        self.assertEqual(snap["equipped_items"], [{"prefab": "torch", "dur": 90}])
+        self.assertEqual(snap["hotbar_items"], [{"slot": 0, "prefab": "torch", "dur": 90}])
+        self.assertEqual(snap["warehouse"], {"log": 11})
+        self.assertEqual(snap["bag_unlock_size"], 20)
+        self.assertEqual(snap["bag_free_slots"], 19)
+        self.assertEqual(snap["hp"], 130)
+        self.assertEqual(snap["position"], [3.0, 0.0, 4.0])
+        # 轻量背包读不编造视野字段。
+        self.assertNotIn("nearby", snap)
+        self.assertNotIn("choppable_trees", snap)
+
+    def test_light_reads_refresh_cached_full_in_place(self):
+        gs = self._GS()
+        perc = PERC.Perception(gs_mod=gs, clock_fn=lambda: None)
+        perc.read_full(force=True)
+        self.assertIsInstance(perc._full, dict)
+        gs.calls[:] = []
+        near = perc.read_nearby()
+        self.assertEqual(gs.calls, [(True, False)])
+        self.assertEqual(perc._full["choppable_trees"], near["choppable_trees"])
+        self.assertEqual(perc._full["diggable_stumps"], near["diggable_stumps"])
+        gs.calls[:] = []
+        inv = perc.read_inventory()
+        self.assertEqual(gs.calls, [(False, True)])
+        self.assertEqual(perc._full["inventory"], inv["inventory"])
+        self.assertEqual(perc._full["equipped"], inv["equipped"])
+        self.assertEqual(perc._full["bag_free_slots"], inv["bag_free_slots"])
+        # 合并没有把视野字段清掉，也没把背包字段编进 read_nearby。
+        self.assertIsInstance(perc._full["nearby"], list)
+
+    def test_light_reads_survive_dead_memory(self):
+        class _Dead(object):
+            def read_states(self, allow_discover=False, units=False, inventory=False):
+                return None
+
+        perc = PERC.Perception(gs_mod=_Dead(), clock_fn=lambda: None)
+        self.assertEqual(perc.read_nearby()["scene_kind"], "unknown")
+        self.assertIsNone(perc.read_nearby()["choppable_trees"])
+        self.assertIsNone(perc.read_inventory()["inventory"])
+        self.assertIsNone(perc.read_inventory()["equipped"])
+
+
+class BatchHarvestSkillTests(unittest.TestCase):
+    """批砍 + 批挖：5 刀先读背包、树倒复用快照、一次换铲挖多桩。"""
+
+    def _stump_snap(self):
+        return {
+            "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+            "inventory": {"axe": 1, "goldenshovel": 1, "log": 3},
+            "equipped": {"prefab": "axe", "dur": 50},
+            "nearby": [
+                {"prefab": "evergreen_stump", "actions": [11], "unit_id": 21,
+                 "x": 4.0, "z": 0.0, "dist": 4.0},
+                {"prefab": "stump", "actions": [11], "unit_id": 22,
+                 "x": 0.0, "z": 6.0, "dist": 6.0},
+                # 蜘蛛巢 10 格禁区里的旧树桩：绝不走过去挖。
+                {"prefab": "evergreen_stump", "actions": [11], "unit_id": 23,
+                 "x": -22.0, "z": 0.0, "dist": 22.0},
+                {"prefab": "stump", "actions": [11], "unit_id": 24,
+                 "x": 6.0, "z": 0.0, "dist": 6.0},
+                {"prefab": "stump", "actions": [11], "unit_id": 25,
+                 "x": 12.0, "z": 0.0, "dist": 12.0},
+                {"prefab": "spider_cocoon", "cls": "UnitCampItem", "actions": [6],
+                 "x": -20.0, "z": 0.0, "dist": 20.0},
+            ],
+            "diggable_stumps": [
+                {"prefab": "evergreen_stump", "actions": [11], "unit_id": 21,
+                 "x": 4.0, "z": 0.0, "dist": 4.0},
+                {"prefab": "stump", "actions": [11], "unit_id": 22,
+                 "x": 0.0, "z": 6.0, "dist": 6.0},
+                {"prefab": "evergreen_stump", "actions": [11], "unit_id": 23,
+                 "x": -22.0, "z": 0.0, "dist": 22.0},
+                {"prefab": "stump", "actions": [11], "unit_id": 24,
+                 "x": 6.0, "z": 0.0, "dist": 6.0},
+                {"prefab": "stump", "actions": [11], "unit_id": 25,
+                 "x": 12.0, "z": 0.0, "dist": 12.0},
+            ],
+        }
+
+    def _dig_rig(self, snap, read_inv=None):
+        taps = []
+        walks = []
+        equips = []
+
+        def tap(x, y=None):
+            taps.append((x, y))
+
+        class Move(object):
+            def walk_to(self, pos_fn, target, arrive_dist=0.9, max_steps=8):
+                walks.append((list(target), arrive_dist))
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        class Equip(object):
+            def execute(self, prefab, snap=None, **kwargs):
+                equips.append(prefab)
+                return SB.SkillResult(True, "OK", {"equipped": prefab, "dur": 100}, 0.0, "ok", False)
+
+        walls = SP.BlockedSectorMemory()
+        walls.record((0.0, 0.0), (12.0, 0.0), 1000.0)
+        skill = SP.WoodcutSkill(
+            tap_fn=tap, move_skill=Move(), equip_skill=Equip(), swing_sleep=0,
+            now_fn=lambda: 1000.0, walls=walls,
+            read_inv_fn=read_inv or (lambda: {"inventory": {"log": 5, "goldenshovel": 1}}),
+            btn_fn=lambda name: (1980, 845),
+        )
+        skill.blacklist[24] = 1000.0 + 60.0
+        return skill, taps, walks, equips
+
+    def test_dig_nearby_stumps_swaps_shovel_once_and_avoids_danger(self):
+        snap = self._stump_snap()
+        skill, taps, walks, equips = self._dig_rig(snap)
+        result = skill.dig_nearby_stumps(snap)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        # 只换一次铲，优先金铲。
+        self.assertEqual(equips, ["goldenshovel"])
+        # 只走两个安全树桩：禁区里（23）、黑名单（24）、空气墙后（25）都跳过。
+        self.assertEqual([w[0] for w in walks], [[4.0, 0.0, 0.0], [0.0, 0.0, 6.0]])
+        self.assertTrue(all(w[1] == 1.2 for w in walks))
+        self.assertEqual(result.delta["stumps_dug"], 2)
+        self.assertIsNone(result.delta["reflex"])
+        # 每个桩点两下：挖根 + 顺手捡刚弹出的原木。
+        self.assertEqual(taps, [(1980, 845)] * 4)
+        # 挖前 3 根、挖后 5 根。
+        self.assertEqual(result.delta["log"], 2)
+
+    def test_dig_nearby_stumps_stops_on_reflex_or_stop_check(self):
+        snap = self._stump_snap()
+        skill, taps, walks, equips = self._dig_rig(snap)
+        seen = {"n": 0}
+
+        def reflex():
+            seen["n"] += 1
+            if seen["n"] >= 2:
+                return {"rule_id": "R0", "action": "escape_home", "reason": "猎犬"}
+            return None
+
+        result = skill.dig_nearby_stumps(snap, reflex_check_fn=reflex)
+        self.assertEqual(result.delta["stumps_dug"], 1)
+        self.assertEqual(result.delta["reflex"]["action"], "escape_home")
+        self.assertEqual(len(walks), 1)
+        self.assertEqual(taps, [(1980, 845)] * 2)
+
+        snap2 = self._stump_snap()
+        skill2, taps2, walks2, equips2 = self._dig_rig(snap2)
+        result2 = skill2.dig_nearby_stumps(snap2, stop_check_fn=lambda: "BAG_FULL")
+        self.assertEqual(result2.delta["stumps_dug"], 0)
+        self.assertEqual(walks2, [])
+        self.assertEqual(taps2, [])
+
+    def test_dig_nearby_stumps_without_candidate_or_shovel_does_not_swap(self):
+        empty = {
+            "position": [0.0, 0.0, 0.0],
+            "inventory": {"shovel": 1, "log": 0},
+            "nearby": [],
+            "diggable_stumps": [],
+        }
+        skill, taps, walks, equips = self._dig_rig(empty)
+        result = skill.dig_nearby_stumps(empty)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.reason, "附近无安全树桩")
+        self.assertEqual(result.delta, {"stumps_dug": 0, "log": 0})
+        self.assertEqual(equips, [])
+        self.assertEqual(taps, [])
+        self.assertEqual(walks, [])
+
+        bare = dict(empty, inventory={"axe": 1, "log": 0}, diggable_stumps=[
+            {"prefab": "stump", "actions": [11], "x": 4.0, "z": 0.0, "dist": 4.0},
+        ])
+        skill2, taps2, walks2, equips2 = self._dig_rig(bare)
+        result2 = skill2.dig_nearby_stumps(bare)
+        self.assertTrue(result2.ok, result2)
+        self.assertEqual(result2.reason, "附近无安全树桩")
+        self.assertEqual(result2.delta, {"stumps_dug": 0, "log": 0})
+        self.assertEqual(equips2, [])
+        self.assertEqual(taps2, [])
+
+        # 换铲失败就当没这回事，不挖、不捡。
+        snap = self._stump_snap()
+        skill3, taps3, walks3, _e3 = self._dig_rig(snap)
+
+        class BadEquip(object):
+            def execute(self, prefab, snap=None, **kwargs):
+                return SB.SkillResult(False, "NO_TOOL", {}, 0.0, "换不上", True)
+
+        skill3.equip_skill = BadEquip()
+        result3 = skill3.dig_nearby_stumps(snap)
+        self.assertFalse(result3.ok)
+        self.assertEqual(result3.code, "NO_TOOL")
+        self.assertEqual(result3.delta["stumps_dug"], 0)
+        self.assertEqual(taps3, [])
+
+    def _wood_rig(self, inv, nearby_after, read_inv=None, read_nearby=None):
+        state = {"phase": "chop", "axe_dur": 100, "swings": 0, "log": 0}
+        taps, equips, walks = [], [], []
+
+        def tap(x, y=None):
+            taps.append((x, y))
+            if (x, y) == (1904, 660):
+                state["swings"] += 1
+                state["axe_dur"] -= 1
+                if state["swings"] >= 5:
+                    state["phase"] = "down"
+            elif (x, y) == (1980, 845):
+                state["log"] += 1
+
+        def read_fast():
+            return {
+                "axe_dur": state["axe_dur"],
+                "tree_present": state["phase"] != "down",
+                "equipped": "axe",
+                "log": state["log"],
+            }
+
+        def read_full():
+            rows = nearby_after if state["phase"] == "down" else []
+            return {
+                "inventory": dict(inv, log=state["log"]),
+                "nearby": rows,
+                "equipped": "axe",
+                "position": [5.0, 0.0, 6.0],
+            }
+
+        class Move(object):
+            def walk_to(self, pos_fn, target, arrive_dist=0.9, max_steps=8):
+                walks.append((list(target), arrive_dist))
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        class Equip(object):
+            def execute(self, prefab, snap=None, **kwargs):
+                equips.append(prefab)
+                return SB.SkillResult(True, "OK", {"equipped": prefab, "dur": 100}, 0.0, "ok", False)
+
+        skill = SP.WoodcutSkill(
+            tap_fn=tap, read_fast_fn=read_fast, read_full_fn=read_full,
+            read_inv_fn=read_inv, read_nearby_fn=read_nearby,
+            move_skill=Move(), equip_skill=Equip(), swing_sleep=0,
+            btn_fn=lambda name: (1904, 660) if name == "chop" else (1980, 845),
+        )
+        snap = {
+            "equipped": {"prefab": "axe", "dur": 100},
+            "axe_dur": 100,
+            "position": [5.0, 0.0, 6.0],
+            "inventory": dict(inv),
+            "choppable_trees": [
+                {"unit_id": 4, "prefab": "evergreen", "actions": [5],
+                 "dist": 1.0, "x": 5, "z": 6},
+            ],
+        }
+        return skill, snap, state, taps, equips, walks
+
+    def test_dig_stump_false_keeps_axe_handy_and_skips_single_stump(self):
+        rows = [
+            {"prefab": "evergreen_stump", "actions": [11], "x": 5.1, "z": 6.0},
+            {"prefab": "log", "x": 5.2, "z": 6.1},
+        ]
+        inv = {"axe": 1, "shovel": 1, "log": 0}
+
+        skill, snap, state, taps, equips, walks = self._wood_rig(inv, rows)
+        batched = skill.execute(dict(snap), dig_stump=False)
+        self.assertTrue(batched.ok, batched)
+        self.assertEqual(batched.delta["log"], 1)
+        self.assertEqual(batched.delta["swings"], 5)
+        # 斧头不离手：一次铲子都没换，树桩留给一次换铲的批挖。
+        self.assertNotIn("stumps_dug", batched.delta)
+        self.assertEqual(equips, [])
+        self.assertEqual([t for t in taps if t == (1980, 845)], [(1980, 845)])
+        self.assertEqual(state["log"], 1)
+
+        # 默认 dig_stump=True 行为不变：砍倒后切铲挖根，再捡木。
+        single, single_snap, single_state, single_taps, single_equips, single_walks =             self._wood_rig(inv, rows)
+        dug = single.execute(dict(single_snap))
+        self.assertTrue(dug.ok, dug)
+        self.assertEqual(dug.delta.get("stumps_dug"), 1)
+        self.assertEqual(single_equips, ["shovel"])
+        # 挖根那一下也把树桩里的原木带出来了，捡木再 +1。
+        self.assertEqual(dug.delta["log"], 2)
+        self.assertEqual(len([t for t in single_taps if t == (1980, 845)]), 2)
+        self.assertTrue(any(
+            abs(w[0][0] - 5.1) < 0.01 and w[1] == 1.2 for w in single_walks
+        ))
+
+    def test_woodcut_prefers_inventory_read_and_reuses_nearby_snapshot(self):
+        state = {"swings": 0, "log": 0}
+        counts = {"full": 0, "nearby": 0, "inv": 0}
+
+        def tap(x, y=None):
+            if (x, y) == (1904, 660):
+                state["swings"] += 1
+            elif (x, y) == (1980, 845):
+                state["log"] += 1
+
+        def read_fast():
+            # 真机快门快照：没有 equipped / axe_dur / nearby。
+            return {"scene_kind": "sandbox", "hp": 140,
+                    "position": [1.0, 0.0, 1.0], "equipped": None}
+
+        def read_full():
+            counts["full"] += 1
+            raise AssertionError("批砍路径不该再调全量读")
+
+        def read_inv():
+            counts["inv"] += 1
+            # 树倒之后斧头耐久不再下降，和 dur_now 相等。
+            return {"inventory": {"axe": 1, "log": state["log"]},
+                    "equipped": {"prefab": "axe", "dur": 100 - min(state["swings"], 5)}}
+
+        def read_nearby():
+            counts["nearby"] += 1
+            fallen = state["swings"] >= 5
+            return {
+                "scene_kind": "sandbox", "position": [1.0, 0.0, 1.0],
+                "nearby": ([{"prefab": "log", "x": 1.5, "z": 1.5, "dist": 0.6}]
+                           if fallen else []),
+                "choppable_trees": [] if fallen else [
+                    {"unit_id": 5, "prefab": "evergreen", "actions": [5],
+                     "dist": 1.2, "x": 1.5, "z": 1.5},
+                ],
+            }
+
+        class Move(object):
+            def walk_to(self, pos_fn, target, arrive_dist=0.9, max_steps=8):
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        skill = SP.WoodcutSkill(
+            tap_fn=tap, read_fast_fn=read_fast, read_full_fn=read_full,
+            read_inv_fn=read_inv, read_nearby_fn=read_nearby,
+            move_skill=Move(), swing_sleep=0,
+            btn_fn=lambda name: (1904, 660) if name == "chop" else (1980, 845),
+        )
+        snap = {
+            "scene_kind": "sandbox", "position": [1.0, 0.0, 1.0],
+            "equipped": {"prefab": "axe", "dur": 100},
+            "inventory": {"axe": 1, "log": 0},
+            "choppable_trees": [
+                {"unit_id": 5, "prefab": "evergreen", "actions": [5],
+                 "dist": 1.2, "x": 1.5, "z": 1.5},
+            ],
+        }
+        result = skill.execute(dict(snap), dig_stump=False)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.code, "OK")
+        self.assertEqual(result.delta["swings"], 10)
+        self.assertEqual(result.delta["log"], 1)
+        # 一次全量读都没有：第 2 批先读背包发现耐久掉了 → 接着砍；
+        # 第 3 批耐久不再掉 → 读一次视野确认树倒，这份快照直接拿去捡原木。
+        self.assertEqual(counts["full"], 0)
+        self.assertEqual(counts["nearby"], 1)
+        self.assertGreaterEqual(counts["inv"], 2)
+        self.assertEqual(state["log"], 1)
+
+    def test_equip_verifies_via_light_inventory_read(self):
+        taps = []
+        full_calls = []
+        skill = SP.EquipSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_fast_fn=lambda: {"equipped": None},
+            read_inv_fn=lambda: {"equipped": {"prefab": "axe", "dur": 66}},
+            read_full_fn=lambda: full_calls.append("full") or {},
+            bag_xy=(2112, 347), menu_xy=(2005, 61), close_xy=(2205, 55),
+            settle_s=0,
+        )
+        snap = {
+            "equipped": {"prefab": "torch", "dur": 100},
+            "inventory": {"axe": 1},
+            "inventory_items": [{"prefab": "axe", "slot": 8, "num": 1}],
+        }
+        result = skill.execute("axe", snap=snap)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.delta["via"], "bag")
+        # 新装备对象和耐久一起带回，调用方不用再扫一次全量。
+        self.assertEqual(result.delta["equipped_obj"], {"prefab": "axe", "dur": 66})
+        self.assertEqual(result.delta["dur"], 66.0)
+        self.assertEqual(full_calls, [])
+
+        # 轻量背包读给不出 equipped 时才回退全量读。
+        fallback_calls = []
+        skill2 = SP.EquipSkill(
+            tap_fn=lambda x, y=None: None,
+            read_fast_fn=lambda: {"equipped": None},
+            read_inv_fn=lambda: {"equipped": None},
+            read_full_fn=lambda: fallback_calls.append("full") or {
+                "equipped": {"prefab": "axe", "dur": 88},
+            },
+            bag_xy=(2112, 347), menu_xy=(2005, 61), close_xy=(2205, 55),
+            settle_s=0,
+        )
+        result2 = skill2.execute("axe", snap=dict(snap))
+        self.assertTrue(result2.ok, result2)
+        self.assertEqual(result2.delta["dur"], 88.0)
+        self.assertEqual(fallback_calls, ["full"])
+
+    def test_already_equipped_delta_carries_durability(self):
+        skill = SP.EquipSkill(settle_s=0)
+        snap = {"equipped": {"prefab": "axe", "dur": 73}, "inventory": {"axe": 1}}
+        result = skill.execute("axe", snap=snap)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.delta["via"], "hand")
+        self.assertEqual(result.delta["equipped_obj"], {"prefab": "axe", "dur": 73})
+        self.assertEqual(result.delta["dur"], 73.0)
+
+    def test_map_explorer_clears_empty_forest_anchors(self):
+        ex = SP.MapExplorer()
+        ex.forests = [(4.0, 0.0), (0.0, 20.0), (40.0, 0.0)]
+        # 26 格内全清（旧值 14 会漏掉 20 格那条）。
+        removed = ex.clear_forests_near([0.0, 0.0, 0.0], radius=26.0)
+        self.assertEqual(removed, 2)
+        self.assertEqual(ex.forests, [(40.0, 0.0)])
+        # 读不到坐标不动手。
+        self.assertEqual(ex.clear_forests_near(None), 0)
+        self.assertEqual(ex.forests, [(40.0, 0.0)])
+        self.assertEqual(ex.clear_forests_near({"x": 40.0, "z": 0.0}, radius=26.0), 1)
+        self.assertEqual(ex.forests, [])
+
+
+class Phase5CoordsTests(unittest.TestCase):
+    """2026-12-10 实机标定的 Phase 5 坐标。craft_slot_6 永远保持 verified=false。"""
+
+    @staticmethod
+    def _table():
+        with open(os.path.join(ROOT, "config", "coords.json"), encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_place_and_science_keys_verified(self):
+        table = self._table()
+        expect = {
+            "btn_place_confirm": (1280, 900),
+            "btn_place_cancel": (1137, 901),
+            "popup_daily_close": (1875, 132),
+            "craft_cat_science": (2070, 396),
+            "craft_slot_researchlab": (1660, 108),
+            "craft_slot_pickaxe": (1660, 215),
+        }
+        for key, (x, y) in expect.items():
+            ent = table.get(key)
+            self.assertIsInstance(ent, dict, key)
+            self.assertIs(ent.get("verified"), True, key)
+            self.assertEqual(
+                (int(round(float(ent["xf"]) * 2400)),
+                 int(round(float(ent["yf"]) * 1080))),
+                (x, y), key,
+            )
+
+    def test_craft_slot_6_stays_forbidden(self):
+        import actions as A
+        table = self._table()
+        self.assertIs(table["craft_slot_6"]["verified"], False)
+        self.assertIn("craft_slot_6", A.FORBIDDEN_COORDS)
+
+    def test_recipes_and_registry_wiring(self):
+        import skill_pack as SP
+        self.assertEqual(SP.CRAFT_RECIPES["pickaxe"], {"twigs": 2, "flint": 2})
+        self.assertEqual(
+            SP.CRAFT_RECIPES["researchlab"],
+            {"goldnugget": 1, "log": 4, "rocks": 4},
+        )
+        self.assertEqual(
+            SP._craft_path("pickaxe", "home"),
+            ("craft_tab_fire", "craft_cat_tools", "craft_slot_pickaxe"),
+        )
+        self.assertEqual(
+            SP._craft_path("researchlab", "home"),
+            ("craft_tab_science", "craft_cat_science", "craft_slot_researchlab"),
+        )
+        self.assertEqual(
+            SP._craft_path("pickaxe", "sandbox"),
+            ("craft_tab_fire_sandbox", "craft_cat_tools", "craft_slot_pickaxe"),
+        )
+        self.assertIsNone(SP._craft_path("researchlab", "sandbox"))
+        reg = SP.build_registry()
+        self.assertIsNotNone(reg.get("mine_rock"))
+        self.assertIsNotNone(reg.get("place_building"))
+        self.assertIsNotNone(reg.get("craft_pickaxe"))
 
 
 if __name__ == "__main__":
