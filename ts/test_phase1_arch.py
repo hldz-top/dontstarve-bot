@@ -822,9 +822,13 @@ class BagSurplusTests(unittest.TestCase):
         # 只有 1 根火把，未超上限，不许动。
         self.assertNotIn(self._cell(4), taps)
 
-    def test_surplus_torches_keep_two_freshest(self):
+    def test_surplus_torches_never_go_into_warehouse(self):
+        """新契约：多余半残火把绝不进仓库，交给家园的 drop_surplus 丢地上。
+
+        仓库格留给原木/关键物资。清包路径连存火把的面板都不许开。
+        """
         taps = []
-        house = self._house(taps, {"inventory": {"torch": 2}, "scene_kind": "home"})
+        house = self._house(taps, {"inventory": {"torch": 5}, "scene_kind": "home"})
         snap = {
             "inventory": {"torch": 5},
             "inventory_items": [
@@ -838,15 +842,14 @@ class BagSurplusTests(unittest.TestCase):
             "scene_kind": "home",
         }
         got = SP.FreeBagSkill(house).execute(snap=snap)
-        self.assertTrue(got.ok, got)
-        self.assertEqual(got.code, "OK")
-        # 存火把不是入库原木。
-        self.assertEqual(got.delta["deposited"], 0)
-        self.assertEqual(got.delta["junk"], {"torch": 3})
-        for slot in (2, 3, 4):
-            self.assertIn(self._cell(slot), taps)
-        for slot in (0, 1):
-            self.assertNotIn(self._cell(slot), taps)
+        self.assertFalse(got.ok, got)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertEqual(taps, [])
+        # PROTECTED_PREFABS 契约不变：直接点名 torch 仍被拦住。
+        blocked = house.execute(snap=snap, targets=["torch"])
+        self.assertFalse(blocked.ok, blocked)
+        self.assertEqual(blocked.code, "NO_TARGET")
+        self.assertEqual(taps, [])
 
     def test_two_torches_kept_and_direct_target_still_blocked(self):
         taps = []
@@ -913,6 +916,216 @@ class BagSurplusTests(unittest.TestCase):
         self.assertFalse(kept.ok, kept)
         self.assertEqual(kept.code, "NO_TARGET")
         self.assertEqual(bare_taps, [])
+
+
+class DropSurplusSkillTests(unittest.TestCase):
+    """多余半残火把丢地上：留最高耐久 2 根，只在家园丢，绝不进仓库。"""
+
+    COORDS = {
+        "btn_bag": {"xf": 0.88, "yf": 0.3213, "verified": True},
+        "panel_close": {"xf": 0.9187, "yf": 0.0509, "verified": True},
+        "bag_menu_drop": {"xf": 0.835, "yf": 0.337963, "verified": True},
+    }
+    BAG = (2112, 347)
+    CLOSE = (2205, 55)
+    DROP = (2004, 365)
+
+    @staticmethod
+    def _cell(slot):
+        # 背包格原点 (1591, 216)，步长 (134, 131)，5 列。
+        return (1591 + (slot % 5) * 134, 216 + (slot // 5) * 131)
+
+    @staticmethod
+    def _snap(torch_durs, scene="home", **over):
+        rows = [
+            {"prefab": "torch", "slot": slot, "num": 1, "bag_type": 1, "dur": dur}
+            for slot, dur in enumerate(torch_durs)
+        ]
+        snap = {
+            "scene_kind": scene,
+            "inventory": {"torch": len(torch_durs)},
+            "inventory_items": rows,
+            "bag_free_slots": 1,
+        }
+        snap.update(over)
+        return snap
+
+    def _skill(self, taps, **kwargs):
+        kwargs.setdefault("coords", self.COORDS)
+        return SP.DropSurplusSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)), settle_s=0, **kwargs)
+
+    def test_keeps_two_freshest_and_drops_the_rest(self):
+        taps = []
+        got = self._skill(taps).execute(snap=self._snap([95, 80, 30, 15, 5]))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertEqual(got.delta, {"dropped": {"torch": 3}})
+        self.assertEqual(taps[0], self.BAG)
+        self.assertEqual(taps[-1], self.CLOSE)
+        for slot in (2, 3, 4):
+            self.assertIn(self._cell(slot), taps)
+        for slot in (0, 1):
+            self.assertNotIn(self._cell(slot), taps)
+        self.assertEqual(taps.count(self.DROP), 3)
+
+    def test_two_torches_untouched_without_opening_panel(self):
+        taps = []
+        got = self._skill(taps).execute(snap=self._snap([95, 80]))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertEqual(got.delta, {})
+        self.assertEqual(taps, [])
+
+    def test_sandbox_and_unknown_scene_never_drop_gear(self):
+        for scene in ("sandbox", "unknown", None):
+            taps = []
+            got = self._skill(taps).execute(snap=self._snap([95, 80, 30], scene=scene))
+            self.assertFalse(got.ok, got)
+            self.assertEqual(got.code, "WRONG_SCENE")
+            self.assertEqual(taps, [], scene)
+
+    def test_ignores_hand_slot_and_extra_bag(self):
+        # 背包 2 根 + 手上 1 根 + 额外包 1 根：主背包没超上限，不许动。
+        snap = {
+            "scene_kind": "home",
+            "inventory": {"torch": 4},
+            "inventory_items": [
+                {"prefab": "torch", "slot": 0, "num": 1, "bag_type": 1, "dur": 90},
+                {"prefab": "torch", "slot": 1, "num": 1, "bag_type": 1, "dur": 80},
+                {"prefab": "torch", "slot": 8, "num": 1, "bag_type": 3, "dur": 70},
+                {"prefab": "torch", "slot": 0, "num": 1, "bag_type": 4, "dur": 60},
+            ],
+            "bag_free_slots": 4,
+        }
+        taps = []
+        got = self._skill(taps).execute(snap=snap)
+        self.assertEqual(got.code, "NO_TARGET", got)
+        self.assertEqual(taps, [])
+
+    def test_prefers_dynamic_drop_button_over_static_coord(self):
+        import nightwatch as NW
+        calls = []
+        taps = []
+        real = NW._menu_button
+
+        def fake(img, index=0, roi=(1850, 20, 2300, 400)):
+            calls.append((index, roi))
+            return (2004, 351)
+
+        NW._menu_button = fake
+        try:
+            got = self._skill(taps, grab_fn=lambda: object()).execute(
+                snap=self._snap([95, 80, 30]))
+        finally:
+            NW._menu_button = real
+        self.assertTrue(got.ok, got)
+        self.assertTrue(calls, "应当用 nightwatch._menu_button 动态定位")
+        self.assertEqual(calls[0][0], 2)                 # 第 3 颗黄按钮=丢弃
+        self.assertEqual(calls[0][1], (1850, 20, 2300, 700))
+        self.assertIn((2004, 351), taps)
+        self.assertNotIn(self.DROP, taps)
+
+    def test_falls_back_to_verified_coord_when_dynamic_locate_misses(self):
+        import nightwatch as NW
+        taps = []
+        real = NW._menu_button
+        NW._menu_button = lambda img, index=0, roi=None: None
+        try:
+            got = self._skill(taps, grab_fn=lambda: object()).execute(
+                snap=self._snap([95, 80, 30]))
+        finally:
+            NW._menu_button = real
+        self.assertTrue(got.ok, got)
+        self.assertIn(self.DROP, taps)
+
+    def test_no_drop_point_closes_bag_and_never_blind_taps(self):
+        taps = []
+        coords = dict(self.COORDS)
+        coords["bag_menu_drop"] = {"xf": 0.835, "yf": 0.337963, "verified": False}
+        got = self._skill(taps, coords=coords).execute(snap=self._snap([95, 80, 30]))
+        self.assertFalse(got.ok, got)
+        self.assertEqual(got.code, "DROP_UNVERIFIED")
+        self.assertEqual(got.delta, {"dropped": {"torch": 0}})
+        self.assertIn(self.BAG, taps)
+        self.assertIn(self._cell(2), taps)      # 点了低耐久格子看菜单
+        self.assertIn(self.CLOSE, taps)         # 安全关包
+        self.assertEqual(taps.count((2004, 365)), 0)
+
+    def test_unverified_bag_or_close_refuses_to_open(self):
+        for key in ("btn_bag", "panel_close"):
+            coords = dict(self.COORDS)
+            coords[key] = {"xf": 0.5, "yf": 0.5, "verified": False}
+            taps = []
+            got = self._skill(taps, coords=coords).execute(snap=self._snap([95, 80, 30]))
+            self.assertFalse(got.ok, got)
+            self.assertEqual(got.code, "UNVERIFIED_COORDS", key)
+            self.assertEqual(taps, [])
+
+    def test_stops_when_reread_shows_no_drop(self):
+        """读数没掉说明这一下没生效：不许拿旧格子坐标继续连点。"""
+        taps = []
+        frozen = self._snap([95, 80, 30, 20])
+        got = self._skill(taps, read_inv_fn=lambda: frozen).execute(snap=frozen)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta, {"dropped": {"torch": 0}})
+        self.assertEqual(taps.count(self.DROP), 1)
+        self.assertIn(self.CLOSE, taps)
+
+    def test_rereads_bag_between_drops(self):
+        taps = []
+        state = {"snap": self._snap([95, 80, 30, 20, 10])}
+        reads = []
+
+        def read_inv():
+            reads.append(1)
+            return state["snap"]
+
+        def tap(x, y=None):
+            taps.append((x, y))
+            if (x, y) == self.DROP:
+                # 丢一根：明细同步减一行，模拟面板刷新后的重读。
+                rows = list(state["snap"]["inventory_items"])
+                rows.pop()
+                inv = dict(state["snap"]["inventory"])
+                inv["torch"] = len(rows)
+                state["snap"] = dict(state["snap"], inventory_items=rows, inventory=inv)
+
+        skill = SP.DropSurplusSkill(
+            tap_fn=tap, coords=self.COORDS, settle_s=0, read_inv_fn=read_inv)
+        got = skill.execute(snap=state["snap"])
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta, {"dropped": {"torch": 3}})
+        self.assertEqual(taps.count(self.DROP), 3)
+        self.assertGreaterEqual(len(reads), 2)
+
+    def test_caps_drops_at_twelve(self):
+        taps = []
+        snap = self._snap([100 - i for i in range(20)])
+        got = self._skill(taps).execute(snap=snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta, {"dropped": {"torch": 12}})
+        self.assertEqual(taps.count(self.DROP), 12)
+
+    def test_close_x_gate_respected(self):
+        taps = []
+        got = self._skill(taps, has_close_x_fn=lambda: False).execute(
+            snap=self._snap([95, 80, 30]))
+        self.assertTrue(got.ok, got)
+        self.assertNotIn(self.CLOSE, taps)
+
+    def test_registry_registers_drop_surplus(self):
+        reg = SP.build_registry()
+        skill = reg.get("drop_surplus")
+        self.assertIsNotNone(skill)
+        self.assertEqual(skill.name, "drop_surplus")
+        self.assertEqual(skill.keep_max, {"torch": 2})
+        live = SP.build_registry(tap_fn=lambda *a: None, has_close_x_fn=lambda: True)
+        self.assertTrue(callable(live.get("drop_surplus").has_close_x_fn))
+        self.assertGreater(live.get("drop_surplus").settle_s, 0)
+        # 保护契约没动：torch 仍在 PROTECTED_PREFABS 里，存仓路径不能点名它。
+        self.assertIn("torch", SP.PROTECTED_PREFABS)
+        self.assertEqual(SP.SURPLUS_KEEP_MAX, {})
 
 
 class ExpectationTests(unittest.TestCase):

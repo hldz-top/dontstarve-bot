@@ -681,10 +681,12 @@ JUNK_PREFABS = (
     "monstermeat", "petals", "charcoal", "ash", "houndstooth", "spidergland",
     "stinger", "froglegs", "foliage", "manure", "poop", "nitre", "goldnugget",
 )
-# 半残火把会越背越多。清包/存仓时只保留前 N 个最高耐久的，多余的勤存掉。
-# 注意：这表只放开「超出 keep 上限的多余格子」，PROTECTED_PREFABS 的
-# 整体保护契约不变（不传 surplus_keep 时一只都存不走）。
-SURPLUS_KEEP_MAX = {"torch": 2}
+# 半残火把会越背越多，但绝不进仓库：仓库格留给原木/关键物资。
+# 超出上限的多余火把由 DropSurplusSkill 在家园整备时丢在地上（不占仓库格，
+# 还顺带腾背包格装原木）。这里的空表是历史接口：_bag_surplus_keep 只留草甲规则。
+SURPLUS_KEEP_MAX = {}
+# 家园丢多余的装备上限（同类留最高耐久的 N 根，其余丢地上）。
+DROP_SURPLUS_KEEP_MAX = {"torch": 2}
 CRAFT_CATEGORY = {
     "axe": ("craft_tab_fire", "craft_cat_tools", "craft_slot_axe"),
     "torch": ("craft_tab_fire", "craft_cat_light", "craft_slot_torch"),
@@ -888,15 +890,49 @@ def _main_bag_slot_count(snap, prefab):
         return 0
 
 
+def _drop_bag_items(snap, prefab):
+    """判「该丢哪几根」用的主背包明细：只认 bag_type 1 或没有 bag_type 的格子。
+
+    _main_bag_items 还放行 2/4（真机字典里没有 2），但丢地上只针对背包面板
+    那 20 格；快捷栏/额外包不在这里点名，免得把手上举着的火把点丢。
+    """
+    out = []
+    for it in _main_bag_items(snap, prefab):
+        if it.get("bag_type") not in (None, 1):
+            continue
+        out.append(it)
+    return out
+
+
+def _drop_without(snap, victim):
+    """本地扣掉一根：明细去掉该行，汇总读数也减 1。
+
+    只给没注入重读的离线路径兜底（真机每次丢完都重读背包）。不这么做，
+    下一次循环还会拿同一行旧格子坐标去点，可能把保留下来的高耐久火把丢掉。
+    """
+    out = dict(snap) if isinstance(snap, dict) else {}
+    items = snap.get("inventory_items") if isinstance(snap, dict) else None
+    if isinstance(items, list):
+        out["inventory_items"] = [it for it in items if it is not victim]
+    prefab = _prefab(victim) or ""
+    inv = snap.get("inventory") if isinstance(snap, dict) else None
+    if prefab and isinstance(inv, dict) and prefab in inv:
+        new_inv = dict(inv)
+        try:
+            new_inv[prefab] = max(0, int(inv.get(prefab) or 0) - 1)
+        except (TypeError, ValueError):
+            new_inv[prefab] = 0
+        out["inventory"] = new_inv
+    return out
+
+
 def _bag_surplus_keep(snap):
-    """清包时该精简的多余装备。只算超出上限的部分，上限内的原样带走。"""
+    """清包时该精简的多余装备。只算超出上限的部分，上限内的原样带走。
+
+    火把已从这张表移出：多余半残火把绝不进仓库，由家园的 drop_surplus
+    丢在地上。这里只剩「有木甲时草甲是纯占格」这一条。
+    """
     out = {}
-    try:
-        torch_keep = int(SURPLUS_KEEP_MAX.get("torch") or 0)
-    except (TypeError, ValueError):
-        torch_keep = 0
-    if _main_bag_slot_count(snap, "torch") > torch_keep:
-        out["torch"] = torch_keep
     # 已经有木甲时，草甲就是纯占格；没有木甲还要留着保命。
     if _owns_count(snap, "armorwood") > 0 and _main_bag_slot_count(snap, "armorgrass") > 0:
         out["armorgrass"] = 0
@@ -1316,6 +1352,235 @@ class EquipSkill:
             return self.read_fast_fn()
         except Exception:
             return None
+
+
+class DropSurplusSkill:
+    """家园整备时把多余半残火把丢在地上。
+
+    丢地上不占仓库格（仓库格留给原木/关键物资），还顺手腾出背包格装原木。
+    所以哪怕仓库只剩 ≤6 格也照丢，这条不受「满仓只存原木」的保护线约束。
+    只在家园执行：沙盒里点了「丢弃」就是把装备扔在野外，直接 WRONG_SCENE。
+    """
+
+    name = "drop_surplus"
+
+    def __init__(self, tap_fn=None, read_full_fn=None, read_inv_fn=None,
+                 coords=None, grab_fn=None, settle_s=0.0, has_close_x_fn=None,
+                 keep_max=None, step_x=134, step_y=131, origin_x=1591,
+                 origin_y=216, cols=5):
+        # 格子原点/步长与 EquipSkill/WarehouseSkill 同一套：2026-12 真机槽内亮块中心。
+        self.tap_fn = tap_fn
+        self.read_full_fn = read_full_fn
+        # 轻量背包读（~0.55s）。每丢一次都要重读，别拿旧的格子坐标连点。
+        self.read_inv_fn = read_inv_fn
+        self.coords = coords
+        self.grab_fn = grab_fn
+        self.settle_s = settle_s
+        # 默认 None：离线单测照旧点关闭。真机传入后，没有红叉绝不点。
+        self.has_close_x_fn = has_close_x_fn
+        self.keep_max = _surplus_keep_map(
+            DROP_SURPLUS_KEEP_MAX if keep_max is None else keep_max)
+        self.origin_x = origin_x
+        self.origin_y = origin_y
+        self.step_x = step_x
+        self.step_y = step_y
+        self.cols = cols or 5
+
+    def execute(self, snap=None, **kwargs):
+        t0 = time.time()
+        snap = snap if snap is not None else self._initial()
+        snap = snap or {}
+        if snap.get("scene_kind") != "home":
+            return _res(
+                False, "WRONG_SCENE", "多余火把只在家园丢，非家园不丢装备", False, t0=t0,
+            )
+        # 只丢「超出上限」的那些：按耐久从高到低留前 limit 根，其余是目标。
+        plans = []
+        for prefab, limit in self.keep_max.items():
+            rows = self._candidates(snap, prefab)
+            if len(rows) > limit:
+                plans.append((prefab, limit))
+        if not plans:
+            return _res(
+                True, "NO_TARGET", "随身没有超出上限的装备，不用丢", False, t0=t0,
+            )
+        ok_bag, bag_xy = _verified_xy(self.coords, "btn_bag")
+        ok_close, close_xy = _verified_xy(self.coords, "panel_close")
+        if not ok_bag or not ok_close:
+            return _res(
+                False, "UNVERIFIED_COORDS",
+                "btn_bag / panel_close 未验证，拒绝盲点", False, t0=t0,
+            )
+        _tap(self.tap_fn, bag_xy)
+        self._pause()
+        dropped = {}
+        failed = None
+        cur = snap
+        for prefab, limit in plans:
+            dropped.setdefault(prefab, 0)
+            # 最多 min(12, 超额 + 2) 次，防止读数不动时死循环。
+            loops = min(12, (len(self._candidates(cur, prefab)) - limit) + 2)
+            for _i in range(max(1, loops)):
+                rows = self._candidates(cur, prefab)
+                if len(rows) <= limit:
+                    break
+                before_n = len(rows)
+                victim = rows[-1]        # 排好序了，最后一行就是最残的
+                xy = self._slot_xy(victim.get("slot"))
+                if xy is None:
+                    failed = _res(
+                        False, "DROP_UNVERIFIED",
+                        "%s 的格子号不可用，拒绝盲点，已安全关包" % prefab,
+                        False, t0=t0, delta={"dropped": dropped},
+                    )
+                    break
+                _tap(self.tap_fn, xy)
+                self._pause()
+                menu = self._drop_point()
+                if menu is None:
+                    failed = _res(
+                        False, "DROP_UNVERIFIED",
+                        "点了格子但拿不到『丢弃』按钮落点，拒绝盲点，已安全关包",
+                        False, t0=t0, delta={"dropped": dropped},
+                    )
+                    break
+                _tap(self.tap_fn, menu)
+                self._pause()
+                fresh = self._reread()
+                if fresh:
+                    cur = fresh
+                    got = max(0, before_n - self._left(cur, prefab))
+                    if got <= 0:
+                        # 读数没掉：面板或坐标没生效，再拿旧格子点就可能丢错东西。
+                        break
+                    dropped[prefab] = dropped.get(prefab, 0) + got
+                else:
+                    # 没有重读注入：按本地扣一根继续，别对同一格重复点。
+                    cur = _drop_without(cur, victim)
+                    dropped[prefab] = dropped.get(prefab, 0) + 1
+            if failed is not None:
+                break
+        self._tap_close(True, close_xy)
+        if failed is not None:
+            return failed
+        total = sum(dropped.values())
+        if total <= 0:
+            return _res(
+                True, "NO_TARGET", "没有真的丢出东西", False,
+                delta={"dropped": dropped}, t0=t0,
+            )
+        return _res(
+            True, "OK",
+            "地上丢了 " + ", ".join("%s×%s" % (k, v) for k, v in dropped.items()),
+            False, delta={"dropped": dropped}, t0=t0,
+        )
+
+    def _candidates(self, snap, prefab):
+        """主背包里该 prefab 的格子明细，按耐久从高到低（同耐久按 slot 靠前）。"""
+
+        def slot_of(it):
+            try:
+                return int(it.get("slot"))
+            except (TypeError, ValueError):
+                return 99
+
+        rows = _drop_bag_items(snap, prefab)
+        rows.sort(key=lambda it: (-(self._dur_of(it)), slot_of(it)))
+        return rows
+
+    @staticmethod
+    def _dur_of(it):
+        d = _dur(it)
+        return -1.0 if d is None else float(d)
+
+    def _left(self, snap, prefab):
+        """最新读数里的剩余数。有格子明细按明细数，否则退回汇总读数。"""
+        rows = _drop_bag_items(snap, prefab)
+        if rows:
+            return len(rows)
+        try:
+            return int(_main_bag_slot_count(snap, prefab) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _slot_xy(self, slot):
+        if slot is None:
+            return None
+        try:
+            n = int(slot)
+        except (TypeError, ValueError):
+            return None
+        if n < 0:
+            return None
+        col = n % self.cols
+        row = n // self.cols
+        return (int(self.origin_x + col * self.step_x),
+                int(self.origin_y + row * self.step_y))
+
+    def _drop_point(self):
+        """物品菜单第 3 颗黄按钮「丢弃」。
+
+        0=装备、1=加入/移出快捷栏、2=丢弃；灰色的「拆分」不是黄色，不计入分组。
+        先抓一帧动态定位（坐标随菜单项数量漂），失败才回退已实机验证的
+        bag_menu_drop。两条都拿不到就返回 None，调用方安全关包，绝不盲点。
+        """
+        if self.grab_fn:
+            try:
+                import nightwatch as NW
+                img = self.grab_fn()
+                found = NW._menu_button(img, index=2, roi=(1850, 20, 2300, 700))
+                if isinstance(found, (tuple, list)) and len(found) >= 2:
+                    return (int(found[0]), int(found[1]))
+            except Exception:
+                pass
+        ok, xy = _verified_xy(self.coords, "bag_menu_drop")
+        return xy if ok else None
+
+    def _initial(self):
+        """没传快照时的首读：全量优先，要拿到 scene_kind 才能判家园。"""
+        for fn in (self.read_full_fn, self.read_inv_fn):
+            if fn is None:
+                continue
+            try:
+                snap = fn()
+            except Exception:
+                snap = None
+            if isinstance(snap, dict) and snap:
+                return snap
+        return {}
+
+    def _reread(self):
+        """丢完一次后的重读：先轻量背包读（~0.55s），没有再退回全量。"""
+        for fn in (self.read_inv_fn, self.read_full_fn):
+            if fn is None:
+                continue
+            try:
+                snap = fn()
+            except Exception:
+                snap = None
+            if isinstance(snap, dict) and snap:
+                return snap
+        return None
+
+    def _pause(self):
+        if self.settle_s:
+            time.sleep(self.settle_s)
+
+    def _tap_close(self, opened, close_xy):
+        """点过背包才关。没有红叉说明面板已经自己关了，再点会打开大地图。"""
+        if not opened or not close_xy:
+            return False
+        fn = self.has_close_x_fn
+        if callable(fn):
+            try:
+                visible = bool(fn())
+            except Exception:
+                visible = False
+            if not visible:
+                return False
+        _tap(self.tap_fn, close_xy)
+        self._pause()
+        return True
 
 
 def _as_xz(pos):
@@ -4362,7 +4627,8 @@ class FreeBagSkill:
             pref = it.get("prefab")
             if _is_junk(pref) and pref not in skip and pref not in junk:
                 junk.append(pref)
-        # 半残火把和冗余草甲也占格：上限内的保留，多出来的跟杂物一起存掉。
+        # 冗余草甲也占格：上限内的保留，多出来的跟杂物一起存掉。
+        # 火把不在这条路径上——多余半残火把绝不进仓库，由家园 drop_surplus 丢地上。
         surplus_keep = _bag_surplus_keep(snap)
         if not junk and not surplus_keep:
             return _res(False, "NO_TARGET", "没有可存的非必需杂物，核心工具原料不存", True)
@@ -4429,6 +4695,12 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
     house = WarehouseSkill(
         tap_fn=tap_fn, read_fast_fn=read_fast_fn, read_full_fn=read_full_fn,
         move_skill=move_skill, coords=coords, settle_s=settle,
+    )
+    # 多余半残火把丢地上，不占仓库格。grab_fn 用来动态找菜单第 3 颗黄按钮「丢弃」。
+    drop_surplus = DropSurplusSkill(
+        tap_fn=tap_fn, read_full_fn=read_full_fn, read_inv_fn=read_inv_fn,
+        coords=coords, grab_fn=grab_fn, settle_s=equip_settle,
+        has_close_x_fn=kwargs.get("has_close_x_fn"),
     )
     recover = RecoverSkill(
         tap_fn=tap_fn, read_fast_fn=read_fast_fn, read_full_fn=read_full_fn,
@@ -4499,6 +4771,7 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
     ))
     reg.register("idle", IdleSkill())
     reg.register("free_bag_slots", FreeBagSkill(deposit))
+    reg.register("drop_surplus", drop_surplus)
     for prefab, skill_name in (
         ("twigs", "gather_twigs"),
         ("flint", "gather_flint"),

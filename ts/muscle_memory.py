@@ -1449,6 +1449,13 @@ class Cerebellum(object):
             obs = self._observe(force=True) or obs
         # 满仓收尾：仓库格数同步回海马体，快塞满时不再存杂物，别抢最后几个木头格。
         warehouse_free = self._sync_warehouse_slots(obs, allow_decrease=hydrated)
+        # 多余半残火把丢地上：地上不占仓库格，还顺手腾背包格装原木。
+        # 所以哪怕仓库快满（free<=6）也照丢，这条不受下面的满仓保护线约束。
+        # 只保留耐久最高的 2 根在背包里（DROP_SURPLUS_KEEP_MAX）。
+        drop = _skill(self.registry, "drop_surplus")
+        if drop is not None and skill_pack._main_bag_slot_count(obs, "torch") > 2:
+            _call(drop, "execute", snap=obs)
+            obs = self._observe(force=True) or obs
         if clear_junk:
             free = _free_slots(obs)
             if free is None or free < 6:

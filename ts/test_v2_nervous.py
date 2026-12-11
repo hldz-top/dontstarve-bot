@@ -2015,6 +2015,13 @@ class CortexTests(unittest.TestCase):
         self.assertIn("target_logs=20", text)
         self.assertIn("home_pitstop(deposit_logs=true, clear_junk=false)", text)
 
+    def test_prompt_documents_two_torch_loadout(self):
+        text = cortex.SYSTEM_PROMPT
+        self.assertIn("2 根火把", text)
+        self.assertIn("干草 ≥ 2", text)
+        self.assertIn("树枝 ≥ 2", text)
+        self.assertIn("严禁存仓库", text)
+
     def _hip(self):
         hip = hippocampus.Hippocampus(path=False)
         hip.set_goal("wood_2_stacks", 40, batch_logs=40)
@@ -7989,6 +7996,16 @@ class HomePlaceCoordsTests(unittest.TestCase):
         self.assertEqual(coords.get("btn_home_place_cancel"), (1101, 793))
         self.assertFalse(coords.verified("craft_slot_6"))
 
+    def test_bag_menu_drop_key_verified(self):
+        """丢弃按钮 (2004,365)：2026-12-11 家园实机连丢 14 根火把验证。"""
+        import actions
+        coords = actions.Coords()
+        self.assertTrue(coords.verified("bag_menu_drop"))
+        self.assertEqual(coords.get("bag_menu_drop"), (2004, 365))
+        # 装备按钮仍在上方第一颗，两颗不能串。
+        self.assertEqual(coords.get("bag_menu_equip"), (2005, 61))
+        self.assertFalse(coords.verified("craft_slot_6"))
+
 
 class LiveStackWiringTests(unittest.TestCase):
     """真机装配的两条接线不能掉：攻击键坐标要进脊髓，轮盘快查要进清怪技能。"""
@@ -8821,8 +8838,9 @@ class CerebellumFightHostileTests(unittest.TestCase):
 
 class CortexFightGearPlanTests(unittest.TestCase):
     def test_home_plan_prepares_spear_and_armorwood_when_materials_ready(self):
+        # 出门契约是「优先带满 2 根火把」：这里给足 2 根，才会轮到补长矛+木甲。
         obs = _home(
-            inventory={"axe": 1, "torch": 1, "shovel": 0, "log": 0,
+            inventory={"axe": 1, "torch": 2, "shovel": 0, "log": 0,
                        "cutgrass": 12, "twigs": 6, "flint": 4},
             warehouse={"log": 32},
             equipped={"prefab": "axe"},
@@ -8846,8 +8864,9 @@ class CortexFightGearPlanTests(unittest.TestCase):
         self.assertEqual([step["tool"] for step in plan["plan"]], ["travel"])
 
     def test_home_plan_skips_armorwood_without_logs(self):
+        # 同上：先满 2 根火把，再谈防身。
         obs = _home(
-            inventory={"axe": 1, "torch": 1, "log": 0,
+            inventory={"axe": 1, "torch": 2, "log": 0,
                        "cutgrass": 12, "twigs": 6, "flint": 4},
             warehouse={"log": 0},
             equipped={"prefab": "axe"},
@@ -8868,6 +8887,122 @@ class CortexFightGearPlanTests(unittest.TestCase):
         self.assertEqual([step["tool"] for step in plan["plan"]],
                          ["craft_gear", "travel"])
         self.assertEqual(plan["plan"][0]["args"]["items"], ["axe"])
+
+    def test_home_plan_tops_up_to_two_torches_before_fight_gear(self):
+        # 出门契约：先保证斧头，再保证 2 根火把，最后才谈长矛+木甲。
+        obs = _home(
+            inventory={"axe": 1, "torch": 1, "log": 0,
+                       "cutgrass": 12, "twigs": 6, "flint": 4},
+            warehouse={"log": 32},
+            equipped={"prefab": "axe"},
+            bag_free_slots=10,
+        )
+        plan = cortex._home_plan(obs)
+        self.assertEqual([step["tool"] for step in plan["plan"]],
+                         ["craft_gear", "travel"])
+        self.assertEqual(plan["plan"][0]["args"]["items"], ["torch"])
+        self.assertEqual(plan["plan"][1]["args"]["dest"], "sandbox")
+
+    def test_home_plan_crafts_two_torches_when_empty_and_materials_rich(self):
+        obs = _home(
+            inventory={"axe": 1, "torch": 0, "log": 0,
+                       "cutgrass": 8, "twigs": 8, "flint": 4},
+            warehouse={"log": 32},
+            equipped={"prefab": "axe"},
+            bag_free_slots=10,
+        )
+        plan = cortex._home_plan(obs)
+        self.assertEqual(plan["plan"][0]["args"]["items"], ["torch", "torch"])
+        self.assertEqual(plan["plan"][1]["args"]["dest"], "sandbox")
+
+    def test_home_plan_clamps_torch_craft_by_materials(self):
+        obs = _home(
+            inventory={"axe": 1, "torch": 0, "log": 0,
+                       "cutgrass": 3, "twigs": 2, "flint": 4},
+            warehouse={"log": 32},
+            equipped={"prefab": "axe"},
+            bag_free_slots=10,
+        )
+        plan = cortex._home_plan(obs)
+        self.assertEqual(plan["plan"][0]["args"]["items"], ["torch"])
+
+    def test_home_plan_skips_torch_topup_without_materials(self):
+        obs = _home(
+            inventory={"axe": 1, "torch": 1, "log": 0,
+                       "cutgrass": 20, "twigs": 1, "flint": 4},
+            warehouse={"log": 0},
+            equipped={"prefab": "axe"},
+            bag_free_slots=10,
+        )
+        plan = cortex._home_plan(obs)
+        self.assertEqual([step["tool"] for step in plan["plan"]], ["travel"])
+
+    def test_home_plan_counts_hand_torch_once(self):
+        # 真机全量读会把手上那根并进 inventory：背包 1 根 + 手上 1 根 = 2，不再补造。
+        obs = _home(
+            inventory={"axe": 1, "torch": 2, "log": 0,
+                       "cutgrass": 20, "twigs": 20, "flint": 20},
+            inventory_items=[
+                {"prefab": "torch", "kind": "quick", "slot": 0, "num": 1, "dur": 90},
+                {"prefab": "torch", "kind": "hand", "slot": 8, "num": 1, "dur": 80},
+            ],
+            warehouse={"log": 0},
+            equipped={"prefab": "torch", "dur": 80},
+            bag_free_slots=10,
+        )
+        self.assertEqual(cortex._carried_torch_count(obs), 2)
+        plan = cortex._home_plan(obs)
+        crafted = [step.get("args", {}).get("items") or []
+                   for step in plan["plan"] if step["tool"] == "craft_gear"]
+        self.assertFalse([items for items in crafted if "torch" in items], crafted)
+
+    def test_carried_torch_count_without_detail_avoids_double_count(self):
+        self.assertEqual(cortex._carried_torch_count(
+            {"inventory": {"torch": 1}, "equipped": "torch"}), 1)
+        self.assertEqual(cortex._carried_torch_count(
+            {"inventory": {"torch": 1}, "equipped": "axe"}), 1)
+        self.assertEqual(cortex._carried_torch_count(
+            {"inventory": {"torch": 3}}), 3)
+        self.assertEqual(cortex._carried_torch_count({}), 0)
+
+    def test_carried_torch_count_with_real_equip_row(self):
+        # 真机形状：装备栏那根也在 inventory_items 里（bag_type=3），不许再加一次。
+        self.assertEqual(cortex._carried_torch_count({
+            "inventory": {"torch": 2},
+            "inventory_items": [
+                {"prefab": "torch", "slot": 0, "num": 1, "bag_type": 1},
+                {"prefab": "torch", "slot": 0, "num": 1, "bag_type": 3},
+            ],
+            "equipped": {"prefab": "torch", "dur": 60},
+        }), 2)
+        # 只有装备栏那一根：1 根。
+        self.assertEqual(cortex._carried_torch_count({
+            "inventory": {"torch": 1},
+            "inventory_items": [
+                {"prefab": "torch", "slot": 0, "num": 1, "bag_type": 3},
+            ],
+            "equipped": {"prefab": "torch", "dur": 60},
+        }), 1)
+
+    def test_home_plan_partial_finish_does_not_force_second_torch(self):
+        # 60/60 残组收尾：1 根火把就够这一趟，不许为了补第 2 根停在家园。
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("fill_warehouse", 640, batch_logs=140)
+        hip.update_warehouse_state(60, 60, 0, log_partial=True)
+        obs = _home(
+            inventory={"axe": 1, "torch": 1, "log": 0,
+                       "cutgrass": 20, "twigs": 20, "flint": 20},
+            warehouse={"log": 592},
+            warehouse_used=60, warehouse_capacity=60,
+            warehouse_free_slots=0, warehouse_log_partial=True,
+            equipped={"prefab": "axe"},
+            bag_free_slots=20,
+        )
+        plan = cortex._home_plan(obs, hip)
+        self.assertEqual(plan["plan"][0],
+                         {"tool": "travel", "args": {"dest": "sandbox"}})
+        self.assertEqual(plan["plan"][1]["tool"], "harvest_forest")
+        self.assertNotIn("craft_gear", [step["tool"] for step in plan["plan"]])
 
     def test_prompt_and_brief_carry_fight_gear(self):
         text = cortex.SYSTEM_PROMPT
@@ -9729,6 +9864,77 @@ class WarehouseHydrationGuardTests(unittest.TestCase):
         self.assertTrue(got.ok, got)
         self.assertEqual(hip.goal["warehouse_used"], 30)
         self.assertEqual(hip.goal["warehouse_free_slots"], 30)
+
+
+class HomeDropSurplusPitstopTests(unittest.TestCase):
+    """家园整备先丢多余半残火把：地上不占仓库格，仓库快满也照丢。"""
+
+    @staticmethod
+    def _torches(n):
+        return [
+            {"prefab": "torch", "slot": i, "num": 1, "bag_type": 1, "dur": 100 - i * 5}
+            for i in range(n)
+        ]
+
+    def test_pitstop_drops_surplus_torches_even_when_warehouse_almost_full(self):
+        world = _World(_home(
+            inventory={"log": 0, "torch": 5},
+            inventory_items=self._torches(5),
+            bag_free_slots=5,
+            warehouse={"log": 40}, warehouse_used=58,
+            warehouse_capacity=60, warehouse_free_slots=2,
+            warehouse_log_partial=False,
+        ))
+        seen = []
+
+        def drop_fn(snap=None, **kwargs):
+            seen.append(dict(snap or {}))
+            return _res(reason="丢了多余火把", delta={"dropped": {"torch": 3}})
+
+        drop = _FnSkill(drop_fn, "drop_surplus")
+        junk = _FnSkill(None, "free_bag_slots")
+        cb, hip = _cb(world, {"drop_surplus": drop, "free_bag_slots": junk})
+        hip.set_goal("fill_warehouse", 640, batch_logs=140)
+        got = cb.home_pitstop(deposit_logs=False)
+        self.assertTrue(got.ok, got)
+        # 仓库只剩 2 格：杂物不许抢木头槽，但火把丢地上不占仓库格，必须丢。
+        self.assertEqual(junk.calls, [])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["inventory"]["torch"], 5)
+
+    def test_pitstop_keeps_two_torches(self):
+        world = _World(_home(
+            inventory={"log": 0, "torch": 2},
+            inventory_items=self._torches(2),
+            bag_free_slots=8,
+        ))
+        drop = _FnSkill(None, "drop_surplus")
+        cb, _hip = _cb(world, {"drop_surplus": drop})
+        cb.home_pitstop(deposit_logs=False, clear_junk=False, rest=False)
+        self.assertEqual(drop.calls, [])
+
+    def test_pitstop_with_hand_torch_only_is_noop(self):
+        # 只有手上那根（明细里没有主背包行）：不过 2 根上限，不许开包。
+        world = _World(_home(
+            inventory={"log": 0, "torch": 1},
+            inventory_items=self._torches(1),
+            equipped={"prefab": "torch", "dur": 80},
+            bag_free_slots=8,
+        ))
+        drop = _FnSkill(None, "drop_surplus")
+        cb, _hip = _cb(world, {"drop_surplus": drop})
+        cb.home_pitstop(deposit_logs=False, clear_junk=False, rest=False)
+        self.assertEqual(drop.calls, [])
+
+    def test_pitstop_without_drop_skill_is_safe(self):
+        world = _World(_home(
+            inventory={"log": 0, "torch": 5},
+            inventory_items=self._torches(5),
+            bag_free_slots=8,
+        ))
+        cb, _hip = _cb(world, {})
+        got = cb.home_pitstop(deposit_logs=False, clear_junk=False, rest=False)
+        self.assertTrue(got.ok, got)
 
 
 if __name__ == "__main__":

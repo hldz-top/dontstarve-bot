@@ -52,7 +52,7 @@ SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思�
 玩法：
 1. 家园是安全大本营：家园等级≤5 可免费回三维，双账仓库存取，没有昼夜。前期家园多白雾，不是采料区；沙盒才是资源大世界。
 2. 背包永久常备 1 组基础三件套（干草 cutgrass / 树枝 twigs / 燧石 flint，每组 40），绝不存仓。小脑在移动和砍树时会自动把低于 40 的基础料顺手补齐，满 40 就停采。跌破紧缺线（草<10 / 枝<10 / 燧<3）或 0 斧残局时，进沙盒后再派 explore_and_replenish，mode="replenish"。人还在家园时，不要直接派沙盒宏。
-3. 白天和黄昏都可以正常干活。黑夜降临的瞬间脊髓会自动举火把或现场续造。不要在黄昏提前停工，也不要为了躲夜逃回家（回家会暂停沙盒时间）。
+3. 白天和黄昏都可以正常干活。黑夜降临的瞬间脊髓会自动举火把或现场续造。不要在黄昏提前停工，也不要为了躲夜逃回家（回家会暂停沙盒时间）。在家园准备进沙盒时，优先随身带满 2 根火把：若火把 < 2 且干草 ≥ 2、树枝 ≥ 2，优先 craft_gear 补造火把至 2 根再出门；多余半残火把严禁存仓库，由家园整备（home_pitstop）丢在地上。
 4. 砍树时如果带着铲子，小脑会自动挖树根，多拿 1 原木。燧石和树枝有闲余就顺手造铲子。已有至少 1 把高耐久斧（tool_dur.axe≥50）且需砍树时，即使燧石暂时仅 1~2 颗也优先直接 harvest_forest 砍树（小脑砍树途中会自动顺手捡燧石），绝不为凑第 3 颗燧石放弃眼前树林；只有 0 斧或最佳斧耐久<30 且原料不够续造斧时，才专程 explore_and_replenish 找燧石。
 目标完成度分两种口径：
 - goal.mode="logs"（旧日志目标）只看 goal.deposited_logs / goal.target_logs（本轮新入仓原木数）。warehouse_log 包含历史存量，不能把 warehouse_log 当成本轮已完成进度。
@@ -115,6 +115,58 @@ def _carried(obs, prefab):
 
 def _has_any(obs, names):
     return any(_carried(obs, name) > 0 for name in names)
+
+
+_TORCH_SLOT_KINDS = ("hand", "head", "body")
+_BAG_EQUIP = 3
+
+
+def _equipped_prefab(obs):
+    """手上那件的 prefab。equipped 可能是字符串，也可能是带 prefab 的对象。"""
+    if not isinstance(obs, dict):
+        return ""
+    eq = obs.get("equipped")
+    if isinstance(eq, str):
+        return eq
+    if isinstance(eq, dict):
+        return str(eq.get("prefab") or eq.get("name") or "")
+    return ""
+
+
+def _worn_row(it):
+    """inventory_items 里这条是不是装备栏那件（真机 bag_type=3，mock 可能给 kind）。"""
+    if it.get("kind") in _TORCH_SLOT_KINDS:
+        return True
+    try:
+        return int(it.get("bag_type")) == _BAG_EQUIP
+    except (TypeError, ValueError):
+        return False
+
+
+def _carried_torch_count(obs):
+    """随身火把总数：背包明细 + 手持，同一根不算两次。
+
+    真机全量读会把装备栏并进 inventory，装备栏那行也在 inventory_items 里
+    （bag_type=3），不能再额外加一次 equipped。没有明细时才只认汇总。
+    """
+    if not isinstance(obs, dict):
+        return 0
+    hand = 1 if _equipped_prefab(obs) == "torch" else 0
+    bag = 0
+    worn = 0
+    detailed = False
+    for it in obs.get("inventory_items") or []:
+        if not isinstance(it, dict) or str(it.get("prefab") or "") != "torch":
+            continue
+        detailed = True
+        if _worn_row(it):
+            worn += 1
+            continue
+        bag += 1
+    if detailed:
+        # 装备栏那行就是手上举着的那根；有行就不再拿 equipped 重复加。
+        return bag + (worn if worn else hand)
+    return max(_carried(obs, "torch"), hand)
 
 
 def _free_slots(obs):
@@ -627,10 +679,21 @@ def _home_plan(obs, hippocampus=None):
             _step("craft_gear", {"items": ["axe"]}),
             _step("travel", {"dest": "sandbox"}),
         ])
-    if (not _has_any(obs, ("torch",))
-            and _carried(obs, "cutgrass") >= 2 and _carried(obs, "twigs") >= 2):
-        return _pack("家园有料，造火把后进沙盒", "continue", [
-            _step("craft_gear", {"items": ["torch"]}),
+    # 出门优先带满 2 根火把：不足 2 根且料够就现场补造。
+    # 残组收尾（60/60 只差那组原木）例外：只要有 1 根就够走这一趟，不再补第 2 根，
+    # 别把收尾时间花在家园补造上。
+    torch_cnt = _carried_torch_count(obs)
+    grass = _carried(obs, "cutgrass")
+    twigs = _carried(obs, "twigs")
+    if partial_finish:
+        need = 1 if torch_cnt <= 0 and grass >= 2 and twigs >= 2 else 0
+    elif torch_cnt < 2 and grass >= 2 and twigs >= 2:
+        need = min(2 - torch_cnt, grass // 2, twigs // 2)
+    else:
+        need = 0
+    if need > 0:
+        return _pack("家园有料，补满 2 根火把后进沙盒", "continue", [
+            _step("craft_gear", {"items": ["torch"] * need}),
             _step("travel", {"dest": "sandbox"}),
         ])
     if partial_finish:
@@ -641,7 +704,7 @@ def _home_plan(obs, hippocampus=None):
             _harvest_step(hippocampus),
         ])
     # 斧头和火把都齐了才谈防身：缺矛就补矛，缺甲就补甲。料不够不动，保持旧路径。
-    if _has_any(obs, _AXES) and _has_any(obs, ("torch",)):
+    if _has_any(obs, _AXES) and torch_cnt > 0:
         need = _home_fight_gear(obs, hippocampus)
         if need:
             return _pack("出门前备齐长矛+木甲（残甲补新），白天才敢自卫反杀猎犬", "continue", [
