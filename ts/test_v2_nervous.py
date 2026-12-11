@@ -10694,5 +10694,366 @@ class Phase7bWood10kTests(unittest.TestCase):
         self.assertEqual(hip.goal["warehouse_capacity"], 70)
 
 
+class GatherUpgradeMaterialTests(unittest.TestCase):
+    """Phase 7b 升级料：野胡萝卜 / 便便 / 捕蝶，以及 gather_upgrade_materials 宏。"""
+
+    # ---- 1. 名字匹配与注册 ----------------------------------------------
+    def test_gather_carrot_matches_wild_carrot_only(self):
+        ok = SP._gather_name_ok
+        for name in ("carrot", "carrot_planted", "CARROT_PLANTED", "ds_carrot_basic"):
+            self.assertTrue(ok("carrot", name), name)
+        for name in ("carrot_seeds", "carrot_cooked", "oversized_carrot",
+                     "carrot_seed_build"):
+            self.assertFalse(ok("carrot", name), name)
+
+    def test_gather_poop_matches_poop_and_manure_only(self):
+        ok = SP._gather_name_ok
+        for name in ("poop", "manure", "POOP", "ds_poop_build", "manure_basic"):
+            self.assertTrue(ok("poop", name), name)
+        for name in ("poop_gun", "redpoop", "red_poop", "butterflywings"):
+            self.assertFalse(ok("poop", name), name)
+
+    def test_gather_nearest_skips_seeds_cooked_and_poop_gun(self):
+        snap = _sandbox(nearby=[
+            _unit(1, "carrot_seeds", 2.0, 0.0, 2.0),
+            _unit(2, "carrot_cooked", 3.0, 0.0, 3.0),
+            _unit(3, "carrot_planted", 8.0, 0.0, 8.0),
+        ])
+        carrot = SP.GatherSkill("gather_carrot", "carrot", now_fn=lambda: 5000.0)
+        self.assertEqual(carrot._nearest(snap, 5000.0)["id"], 3)
+        snap = _sandbox(nearby=[
+            _unit(1, "poop_gun", 2.0, 0.0, 2.0),
+            _unit(2, "redpoop", 3.0, 0.0, 3.0),
+            _unit(3, "manure", 9.0, 0.0, 9.0),
+        ])
+        poop = SP.GatherSkill("gather_poop", "poop", now_fn=lambda: 5000.0)
+        self.assertEqual(poop._nearest(snap, 5000.0)["id"], 3)
+
+    def test_gather_carrot_collects_and_verifies_delta(self):
+        world = _World(_sandbox(nearby=[_unit(1, "carrot_planted", 5.0, 0.0, 5.0)]))
+        taps = []
+        skill = SP.GatherSkill(
+            "gather_carrot", "carrot", tap_fn=lambda x, y: taps.append((x, y)),
+            move_skill=_Move(world), now_fn=lambda: 5000.0,
+            read_full_fn=lambda: {"inventory": {"carrot": 1}},
+        )
+        got = skill.execute(world.snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta.get("carrot"), 1)
+        self.assertTrue(taps)
+
+    def test_protected_prefabs_and_registry_cover_upgrade_gather(self):
+        self.assertIn("butterflywings", SP.PROTECTED_PREFABS)
+        self.assertIn("carrot", SP.PROTECTED_PREFABS)
+        reg = SP.build_registry()
+        self.assertIsInstance(reg.get("gather_carrot"), SP.GatherSkill)
+        self.assertIsInstance(reg.get("gather_poop"), SP.GatherSkill)
+        self.assertEqual(reg.get("gather_carrot").prefab, "carrot")
+        self.assertEqual(reg.get("gather_poop").prefab, "poop")
+        hunt = reg.get("hunt_butterfly")
+        self.assertIsInstance(hunt, SP.HuntButterflySkill)
+        # 三个技能共用同一份探图/空气墙，绝不各记一套。
+        self.assertIs(hunt.explorer, reg.get("woodcut").explorer)
+        self.assertIs(hunt.walls, reg.get("woodcut").walls)
+        self.assertIs(reg.get("gather_carrot").explorer, hunt.explorer)
+
+
+class _HuntRig(object):
+    """捕蝶单测的假现场：read_full 按队列吐快照，move 更新共享坐标。"""
+
+    def __init__(self, snap, snaps=None):
+        self.snap = snap
+        self.snaps = list(snaps or [])
+        self.taps = []
+        self.walks = []
+
+    def read_full(self):
+        if self.snaps:
+            return self.snaps.pop(0)
+        return self.snap
+
+    def read_fast(self):
+        return {"position": self.snap.get("position")}
+
+    def tap(self, x, y=None):
+        self.taps.append((x, y))
+
+    def skill(self, move=True, **kwargs):
+        rig = self
+
+        class _M(object):
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                z = target[2] if len(target) > 2 else target[1]
+                rig.walks.append([float(target[0]), float(z)])
+                rig.snap["position"] = [float(target[0]), 0.0, float(z)]
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        return SP.HuntButterflySkill(
+            tap_fn=rig.tap, move_skill=_M() if move else None,
+            read_fast_fn=rig.read_fast, read_full_fn=rig.read_full,
+            now_fn=lambda: 5000.0, explorer=SP.MapExplorer(cell_size=16.0),
+            **kwargs
+        )
+
+
+class HuntButterflySkillTests(unittest.TestCase):
+    """捕蝶：先捡地上翅膀，再扑被动蝴蝶后捡掉落，最后漫游；月光蝶不算。"""
+
+    def test_dropped_wings_picked_first(self):
+        snap = _sandbox(nearby=[_unit(5, "butterflywings", 6.0, 0.0, 6.0)])
+        rig = _HuntRig(snap, snaps=[{"inventory": {"butterflywings": 1}, "nearby": []}])
+        got = rig.skill().execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertEqual(got.delta.get("butterflywings"), 1)
+        self.assertEqual(rig.walks, [[6.0, 0.0]])
+        self.assertEqual(rig.taps, [SP.INTERACT_BTN])
+
+    def test_kill_butterfly_then_pick_dropped_wings(self):
+        butterfly = _unit(1, "butterfly", 4.0, 0.0, 4.0)
+        wings = _unit(2, "butterflywings", 4.5, 0.0, 4.5)
+        snap = _sandbox(nearby=[butterfly])
+        rig = _HuntRig(snap, snaps=[
+            {"position": [0.0, 0.0, 0.0], "inventory": {"butterflywings": 0},
+             "nearby": [wings]},
+            {"position": [4.5, 0.0, 0.0], "inventory": {"butterflywings": 1},
+             "nearby": []},
+        ])
+        got = rig.skill().execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta.get("butterflywings"), 1)
+        # 先走到蝴蝶 2 格内普攻，再走 1.2 格捡掉落。
+        self.assertEqual(rig.walks[0], [4.0, 0.0])
+        self.assertEqual(rig.walks[1], [4.5, 0.0])
+        self.assertEqual(len(rig.taps), 2)
+        self.assertEqual(rig.taps[0], SP.ATTACK_BTN)
+        self.assertEqual(rig.taps[1], SP.INTERACT_BTN)
+
+    def test_verified_attack_button_wins_over_constant(self):
+        class _Coords(object):
+            def verified(self, key):
+                return key == "btn_attack"
+
+            def get(self, key):
+                return (2222, 333)
+
+        snap = _sandbox(nearby=[_unit(1, "butterfly", 4.0, 0.0, 4.0)])
+        rig = _HuntRig(snap, snaps=[
+            {"position": [0.0, 0.0, 0.0], "inventory": {"butterflywings": 1},
+             "nearby": []},
+        ])
+        got = rig.skill(move=False, coords=_Coords()).execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(rig.taps, [(2222, 333)])
+
+    def test_moonbutterfly_and_its_wings_are_not_hunted(self):
+        snap = _sandbox(nearby=[
+            _unit(1, "moonbutterfly", 3.0, 0.0, 3.0),
+            _unit(2, "moonbutterflywings", 4.0, 0.0, 4.0),
+        ])
+        rig = _HuntRig(snap)
+        got = rig.skill(move=False).execute(snap)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertFalse(got.ok)
+        self.assertEqual(rig.taps, [])
+        self.assertEqual(rig.walks, [])
+
+    def test_butterfly_in_nest_zone_is_skipped(self):
+        nest = {"id": 9, "prefab": "spider_cocoon", "cls": "UnitCampItem",
+                "actions": [6], "dist": 2.0, "x": 3.0, "z": 0.0}
+        near = _unit(1, "butterfly", 3.0, 0.0, 3.0)
+        safe = _unit(2, "butterfly", -20.0, 0.0, 20.0)
+        snap = _sandbox(nearby=[nest, near, safe])
+        rig = _HuntRig(snap, snaps=[
+            {"inventory": {"butterflywings": 1}, "nearby": []},
+        ])
+        got = rig.skill().execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(rig.walks[0], [-20.0, 0.0])
+
+    def test_missed_butterfly_blacklisted_45s(self):
+        snap = _sandbox(nearby=[_unit(1, "butterfly", 4.0, 0.0, 4.0)])
+        rig = _HuntRig(snap, snaps=[
+            {"position": [0.0, 0.0, 0.0], "inventory": {"butterflywings": 0},
+             "nearby": []},
+        ])
+        skill = rig.skill(move=False)
+        got = skill.execute(snap)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertTrue(got.retryable)
+        self.assertAlmostEqual(skill.blacklist[1], 5045.0)
+        # 拉黑期内再调：不重复走过去扑同一只。
+        walks = list(rig.walks)
+        again = skill.execute(snap)
+        self.assertEqual(again.code, "NO_TARGET")
+        self.assertEqual(rig.walks, walks)
+
+    def test_roams_toward_frontier_when_no_butterfly(self):
+        snap = _sandbox(nearby=[])
+        rig = _HuntRig(snap)
+        got = rig.skill().execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertGreaterEqual(got.delta.get("roam_dist"), 3.0)
+        self.assertTrue(rig.walks)
+
+    def test_roam_prefers_nearby_flower(self):
+        flower = _unit(7, "flower", 8.0, 0.0, 8.0)
+        snap = _sandbox(nearby=[flower])
+        rig = _HuntRig(snap)
+        got = rig.skill().execute(snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(rig.walks[0], [8.0, 0.0])
+
+
+class GatherUpgradeMaterialsMacroTests(unittest.TestCase):
+    """gather_upgrade_materials：背包+仓库合并计数、逐项收集、反射即停。"""
+
+    @staticmethod
+    def _world(**over):
+        snap = _sandbox(inventory={"carrot": 0, "butterflywings": 0},
+                        warehouse={"log": 0})
+        snap.update(over)
+        return _World(snap)
+
+    def test_multi_target_collects_until_done_and_counts_warehouse(self):
+        world = self._world(inventory={"carrot": 1, "butterflywings": 0},
+                            warehouse={"log": 0, "carrot": 1})
+        calls = []
+
+        def carrot(snap=None, **kwargs):
+            calls.append("carrot")
+            inv = world.snap["inventory"]
+            inv["carrot"] = int(inv.get("carrot") or 0) + 1
+            return _res(delta={"carrot": 1})
+
+        def wings(snap=None, **kwargs):
+            calls.append("wings")
+            inv = world.snap["inventory"]
+            inv["butterflywings"] = int(inv.get("butterflywings") or 0) + 1
+            return _res(delta={"butterflywings": 1})
+
+        cb, _hip = _cb(world, {
+            "gather_carrot": _FnSkill(carrot, "gather_carrot"),
+            "hunt_butterfly": _FnSkill(wings, "hunt_butterfly"),
+        })
+        got = cb.gather_upgrade_materials({"carrot": 3, "butterflywings": 2})
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.stop_reason, "DONE")
+        # 仓库已有 1 根胡萝卜、背包 1 根：只补 1 根，绝不重复采满。
+        self.assertEqual(got.delta["collected"], {"carrot": 1, "butterflywings": 2})
+        self.assertEqual(got.delta["remaining"], {})
+        self.assertEqual(calls, ["carrot", "wings", "wings"])
+        self.assertEqual(got.steps, 3)
+
+    def test_warehouse_stock_already_met_returns_done_without_skill(self):
+        world = self._world(warehouse={"log": 0, "carrot": 3})
+        carrot = _FnSkill(name="gather_carrot")
+        cb, _hip = _cb(world, {"gather_carrot": carrot})
+        got = cb.gather_upgrade_materials({"carrot": 3})
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.stop_reason, "DONE")
+        self.assertEqual(got.delta, {"collected": {}, "remaining": {}})
+        self.assertEqual(carrot.calls, [])
+        self.assertEqual(got.steps, 0)
+
+    def test_empty_targets_is_done(self):
+        world = self._world()
+        cb, _hip = _cb(world, {})
+        got = cb.gather_upgrade_materials({})
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.stop_reason, "DONE")
+
+    def test_home_scene_is_wrong_scene(self):
+        world = _World(_home())
+        cb, _hip = _cb(world, {})
+        got = cb.gather_upgrade_materials({"carrot": 3})
+        self.assertEqual(got.stop_reason, "WRONG_SCENE")
+
+    def test_reflex_aborts_before_any_collection(self):
+        world = self._world(hp=55)
+        carrot = _FnSkill(name="gather_carrot")
+        escape = _FnSkill(name="escape_home")
+        cb, hip = _cb(world, {
+            "gather_carrot": carrot, "escape_home": escape,
+        })
+        got = cb.gather_upgrade_materials({"carrot": 3})
+        self.assertFalse(got.ok)
+        self.assertEqual(got.stop_reason, "REFLEX")
+        self.assertEqual(got.reflex.action, "escape_home")
+        self.assertEqual(carrot.calls, [])
+        self.assertEqual(len(escape.calls), 1)
+        self.assertGreaterEqual(hip.stats.get("reflex_interrupts", 0), 1)
+
+    def test_bag_full_stops_when_no_stack_to_add(self):
+        world = self._world(bag_free_slots=0, inventory={"axe": 1})
+        carrot = _FnSkill(name="gather_carrot")
+        cb, _hip = _cb(world, {"gather_carrot": carrot})
+        got = cb.gather_upgrade_materials({"carrot": 3})
+        self.assertEqual(got.stop_reason, "BAG_FULL")
+        self.assertFalse(got.ok)
+        self.assertEqual(carrot.calls, [])
+        self.assertEqual(got.delta["remaining"], {"carrot": 3})
+
+    def test_bag_full_still_collects_into_existing_stack(self):
+        world = self._world(bag_free_slots=0, inventory={"carrot": 1})
+
+        def carrot(snap=None, **kwargs):
+            world.snap["inventory"]["carrot"] = 2
+            return _res(delta={"carrot": 1})
+
+        cb, _hip = _cb(world, {"gather_carrot": _FnSkill(carrot, "gather_carrot")})
+        got = cb.gather_upgrade_materials({"carrot": 2})
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.stop_reason, "DONE")
+        self.assertEqual(got.delta["collected"], {"carrot": 1})
+
+    def test_three_failures_skip_to_next_target(self):
+        world = self._world()
+        calls = []
+
+        def carrot(snap=None, **kwargs):
+            calls.append("carrot")
+            return _res(ok=False, code="NO_TARGET", reason="附近没胡萝卜")
+
+        def wings(snap=None, **kwargs):
+            calls.append("wings")
+            world.snap["inventory"]["butterflywings"] = 1
+            return _res(delta={"butterflywings": 1})
+
+        cb, _hip = _cb(world, {
+            "gather_carrot": _FnSkill(carrot, "gather_carrot"),
+            "hunt_butterfly": _FnSkill(wings, "hunt_butterfly"),
+        })
+        got = cb.gather_upgrade_materials(
+            {"carrot": 2, "butterflywings": 1}, max_steps=6,
+        )
+        self.assertEqual(got.stop_reason, "NO_TARGET")
+        self.assertEqual(calls.count("carrot"), 3)
+        self.assertEqual(calls.count("wings"), 1)
+        self.assertEqual(got.delta["remaining"], {"carrot": 2})
+        self.assertEqual(got.delta["collected"], {"butterflywings": 1})
+
+    def test_unregistered_skill_skips_target(self):
+        world = self._world()
+        cb, _hip = _cb(world, {})
+        got = cb.gather_upgrade_materials({"carrot": 2})
+        self.assertEqual(got.stop_reason, "NO_TARGET")
+        self.assertEqual(got.delta["remaining"], {"carrot": 2})
+
+    def test_run_macro_dispatches_gather_upgrade_materials(self):
+        world = self._world(inventory={"carrot": 1})
+
+        def carrot(snap=None, **kwargs):
+            world.snap["inventory"]["carrot"] = 2
+            return _res(delta={"carrot": 1})
+
+        cb, _hip = _cb(world, {"gather_carrot": _FnSkill(carrot, "gather_carrot")})
+        got = cb.run_macro("gather_upgrade_materials", {"targets": {"carrot": 2}})
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.stop_reason, "DONE")
+        self.assertEqual(got.delta["collected"], {"carrot": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

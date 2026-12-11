@@ -678,6 +678,8 @@ _PRESENCE_KEYS = ("tree_present", "target_present", "choppable_trees", "nearby")
 PROTECTED_PREFABS = {
     "axe", "goldenaxe", "torch", "twigs", "flint", "cutgrass",
     "green_cap_cooked", "taffy", "meatballs", "carrot",
+    # 仓库升级料：蝴蝶翅膀是 Lv2→Lv3 的稀缺材料，清背包绝不能当杂物存走。
+    "butterflywings",
     # 加速装备不是杂物，清背包不能存进仓库。
     "cane", "orangestaff", "yellowamulet",
     # 铲子挖树根白嫖原木，清背包不能当杂物存走。
@@ -4054,8 +4056,14 @@ _GATHER_NEAR = {
     # 燧石只认 flint。rock/rock1/rock2 是挖矿，除非动作码 9（拾取）才算。
     "flint": ("flint",),
     "cutgrass": ("grass", "cutgrass"),
+    # 野生胡萝卜：carrot / carrot_planted。种子、熟胡萝卜、巨型作物不算。
+    "carrot": ("carrot",),
+    # 便便只认去引擎前后缀后精确等于 poop / manure 的，poop_gun / redpoop 不算。
+    "poop": ("poop", "manure"),
 }
 _GATHER_BAD = ("withered", "broken", "stump")
+# 胡萝卜的禁配词：种子 / 熟食 / 巨型作物都是别的 prefab，不是能拔的野萝卜。
+_CARROT_BAD = ("seed", "cook", "oversized")
 _PICK_ACTIONS = (8, 9)
 
 
@@ -4701,6 +4709,16 @@ def _gather_name_ok(skill_prefab, unit_pref):
     low = str(unit_pref or "").lower()
     if not low or any(bad in low for bad in _GATHER_BAD):
         return False
+    if skill_prefab == "carrot":
+        import domain_kb as D
+        # carrot_seeds / carrot_cooked / oversized_carrot 都是别的 prefab，拔不得。
+        if any(bad in low for bad in _CARROT_BAD):
+            return False
+        return "carrot" in D.engine_prefab(low)
+    if skill_prefab == "poop":
+        import domain_kb as D
+        # 只认精确引擎名：poop / manure。poop_gun、redpoop 一律排除。
+        return D.engine_prefab(low) in ("poop", "manure")
     if skill_prefab == "flint":
         return "flint" in low
     if skill_prefab == "cutgrass":
@@ -4739,6 +4757,14 @@ def _interact_xy(coords, btn_fn):
         if isinstance(got, dict) and got.get("x") is not None and got.get("y") is not None:
             return (got["x"], got["y"])
     return INTERACT_BTN
+
+
+def _attack_xy(coords):
+    """扑蝶普攻键：先用已验证的 btn_attack，没标定才退回常量。"""
+    ok, xy = _verified_xy(coords, "btn_attack")
+    if ok:
+        return xy
+    return ATTACK_BTN
 
 
 class GatherSkill:
@@ -4990,6 +5016,344 @@ class GatherSkill:
         self.blacklist[uid] = self.now_fn() + span
 
 
+class HuntButterflySkill:
+    """沙盒捕蝶：先捡地上现成翅膀，再扑被动蝴蝶，最后朝花丛/未探索前沿漫游。
+
+    只认 butterfly / butterfly_* 的被动蝴蝶，moonbutterfly（月光蝶）与
+    butterflywings（掉落翅膀本身）都不当活蝶。危险区一样画禁区，绝不为了
+    一只蝴蝶踩进蜘蛛网。
+    """
+
+    name = "hunt_butterfly"
+    WINGS = "butterflywings"
+    # 扑空的蝴蝶拉黑 45 秒：蝶群会飞走，但也别每秒重扑同一只。
+    MISS_BLACKLIST_S = 45.0
+    FLOWER_NEAR = 25.0
+
+    def __init__(self, name="hunt_butterfly", tap_fn=None, move_skill=None,
+                 btn_fn=None, read_fast_fn=None, read_full_fn=None, coords=None,
+                 settle_s=0.0, blacklist=None, now_fn=None, explorer=None,
+                 walls=None):
+        self.name = name
+        self.tap_fn = tap_fn
+        self.move_skill = move_skill
+        self.btn_fn = btn_fn
+        self.read_fast_fn = read_fast_fn
+        self.read_full_fn = read_full_fn
+        self.coords = coords
+        try:
+            self.settle_s = float(settle_s or 0.0)
+        except (TypeError, ValueError):
+            self.settle_s = 0.0
+        self.blacklist = blacklist if isinstance(blacklist, dict) else {}
+        self.now_fn = now_fn or time.time
+        self.walls = walls if walls is not None else BlockedSectorMemory()
+        self.explorer = explorer if explorer is not None else MapExplorer()
+        self._roam_idx = 0
+
+    # ---- 名字识别 -------------------------------------------------------
+    @staticmethod
+    def _stem(pref):
+        import domain_kb as D
+        return D.engine_prefab(pref)
+
+    def _is_wings(self, unit):
+        return isinstance(unit, dict) and self._stem(unit.get("prefab")) == self.WINGS
+
+    def _is_butterfly(self, unit):
+        if not isinstance(unit, dict):
+            return False
+        stem = self._stem(unit.get("prefab"))
+        if not stem or stem in (self.WINGS, "moonbutterfly", "moonbutterflywings"):
+            return False
+        if stem.startswith("moonbutterfly"):
+            return False
+        return stem == "butterfly" or stem.startswith("butterfly_")
+
+    def _is_flower(self, unit):
+        if not isinstance(unit, dict):
+            return False
+        return self._stem(unit.get("prefab")) in ("flower", "flowers")
+
+    # ---- 主流程 ---------------------------------------------------------
+    def execute(self, snap=None, **kwargs):
+        t0 = time.time()
+        snap = snap or {}
+        if snap.get("scene_kind") != "sandbox":
+            return _res(False, "WRONG_SCENE", "捕蝶只在沙盒", False, t0=t0)
+        now = self.now_fn()
+        raw_trees = snap.get("choppable_trees") or []
+        try:
+            n_trees = len(raw_trees)
+        except TypeError:
+            n_trees = 0
+        if self.explorer is not None:
+            self.explorer.mark_pos(snap.get("position"), n_trees)
+        # 优先级 1：地上已经掉落的翅膀，直接走过去捡，不用打。
+        drop = self._nearest(snap, now, self._is_wings)
+        if drop is not None:
+            return self._grab(snap, drop, t0)
+        # 优先级 2：扑最近的一只被动蝴蝶。
+        target = self._nearest(snap, now, self._is_butterfly)
+        if target is not None:
+            return self._hunt(snap, target, now, t0)
+        # 优先级 3：视野内蝶与翅膀都没有，才朝花丛/前沿漫游。
+        if self.move_skill is not None:
+            roamed = self._roam(snap, now, t0)
+            if roamed is not None:
+                return roamed
+        return _res(False, "NO_TARGET", "视野内没有蝴蝶也没有蝴蝶翅膀", True, t0=t0)
+
+    def _nearest(self, snap, now, pred):
+        cur = _as_xz(snap.get("position"))
+        zones = collect_danger_zones(snap)
+        rows = []
+        for unit in snap.get("nearby") or []:
+            if not pred(unit) or self._blacklisted(unit, now):
+                continue
+            xyz = _xyz(unit)
+            if xyz and self.walls.is_blocked(cur, xyz, now):
+                continue
+            if xyz and zones and (
+                point_in_danger(xyz, zones)
+                or segment_hits_danger(cur, xyz, zones)
+            ):
+                continue
+            rows.append((self._dist_of(unit, cur, xyz), unit))
+        if not rows:
+            return None
+        rows.sort(key=lambda row: row[0])
+        return rows[0][1]
+
+    @staticmethod
+    def _dist_of(unit, cur, xyz):
+        try:
+            return float(unit.get("dist"))
+        except (TypeError, ValueError):
+            pass
+        dist = _xz_dist(cur, xyz)
+        return 1e9 if dist is None else dist
+
+    def _read_after(self):
+        if not self.read_full_fn:
+            return None
+        try:
+            got = self.read_full_fn() or {}
+        except Exception:
+            got = {}
+        return got if isinstance(got, dict) else {}
+
+    def _walk_to(self, snap, unit, arrive):
+        """走到目标点，返回 walk 结果；off_route 记进空气墙记忆。"""
+        cur = snap.get("position")
+        xyz = _xyz(unit)
+        cur_xz = _as_xz(cur)
+        w = _walk(self.move_skill, cur, xyz, arrive=arrive,
+                  pos_fn=_live_pos(self.read_fast_fn, cur))
+        if isinstance(w, dict) and w.get("off_route") is True:
+            self.walls.record(cur_xz, xyz, self.now_fn())
+        return w
+
+    def _grab(self, snap, unit, t0):
+        """捡地上的 butterflywings。有复核就必须真的 +1，否则拉黑。"""
+        before = _count(snap, self.WINGS)
+        w = self._walk_to(snap, unit, 1.2)
+        if _arrived_false(w):
+            self._blacklist(unit, 120.0)
+            return _res(False, "STUCK", "没走到蝴蝶翅膀旁边，已拉黑", True, t0=t0)
+        _tap(self.tap_fn, _interact_xy(self.coords, self.btn_fn))
+        if self.settle_s > 0:
+            time.sleep(self.settle_s)
+        after = self._read_after()
+        if after is None:
+            return _res(True, "OK", "拾取 butterflywings", False,
+                        delta={self.WINGS: 1}, t0=t0)
+        gain = _count(after, self.WINGS) - before
+        if gain > 0:
+            return _res(True, "OK", "拾取 butterflywings +%s" % gain, False,
+                        delta={self.WINGS: gain}, t0=t0)
+        self._blacklist(unit)
+        return _res(False, "NO_TARGET", "捡翅膀后背包没增加，拉黑 60 秒", True, t0=t0)
+
+    def _hunt(self, snap, target, now, t0):
+        """扑一只蝴蝶。先看包里涨没涨，没涨再看地上有没有掉的翅膀。"""
+        before = _count(snap, self.WINGS)
+        w = self._walk_to(snap, target, 2.0)
+        if _arrived_false(w):
+            self._blacklist(target, 120.0)
+            return _res(False, "STUCK", "没走到蝴蝶旁边，已拉黑", True, t0=t0)
+        _tap(self.tap_fn, _attack_xy(self.coords))
+        if self.settle_s > 0:
+            time.sleep(self.settle_s)
+        after = self._read_after()
+        if after is None:
+            return _res(True, "OK", "扑杀蝴蝶", False,
+                        delta={self.WINGS: 1}, t0=t0)
+        gain = _count(after, self.WINGS) - before
+        if gain > 0:
+            return _res(True, "OK", "扑杀蝴蝶 +%s" % gain, False,
+                        delta={self.WINGS: gain}, t0=t0)
+        # 蝴蝶死了但翅膀还在掉落动画里：重读到的 nearby 里有就立刻去捡。
+        drop = self._nearest(after, now, self._is_wings)
+        if drop is not None:
+            if _as_xz(after.get("position")) is None:
+                # 重读缺坐标时沿用扑蝶前的位姿，别让走路拿 None 当起点。
+                after = dict(after, position=snap.get("position"))
+            got = self._grab(after, drop, t0)
+            if got.ok:
+                return got
+        self._blacklist(target, self.MISS_BLACKLIST_S)
+        return _res(False, "NO_TARGET", "扑蝶后没拿到翅膀，拉黑 45 秒", True, t0=t0)
+
+    # ---- 漫游寻蝶 -------------------------------------------------------
+    def _flower_dest(self, snap, now, zones, tried=None):
+        """25 格内有安全的花就先往花丛靠一步。蝴蝶贴着花飞。"""
+        cur = _as_xz(snap.get("position"))
+        tried = tried or set()
+        best = None
+        for unit in snap.get("nearby") or []:
+            if not self._is_flower(unit):
+                continue
+            xyz = _xyz(unit)
+            if xyz is None or self.walls.is_blocked(cur, xyz, now):
+                continue
+            if _dest_key(xyz) in tried:
+                continue
+            if zones and (
+                point_in_danger(xyz, zones)
+                or segment_hits_danger(cur, xyz, zones)
+            ):
+                continue
+            dist = self._dist_of(unit, cur, xyz)
+            if dist > self.FLOWER_NEAR + 1e-6:
+                continue
+            if best is None or dist < best[0]:
+                best = (dist, xyz)
+        return None if best is None else best[1]
+
+    def _fallback_dest(self, cur, cur_xz, now, tried, zones=None):
+        offsets = WOOD_ROAM_OFFSETS
+        n = len(offsets)
+        if n <= 0 or cur is None:
+            return None
+        start = int(getattr(self, "_roam_idx", 0) or 0) % n
+        for step in range(n):
+            i = (start + step) % n
+            dx, dz = offsets[i]
+            dest = [cur[0] + dx, 0.0, cur[2] + dz]
+            if _dest_key(dest) in tried:
+                continue
+            if self.walls.is_blocked(cur_xz, dest, now):
+                continue
+            if zones and (
+                point_in_danger(dest, zones)
+                or segment_hits_danger(cur_xz, dest, zones)
+            ):
+                continue
+            self._roam_idx = (i + 1) % n
+            return dest
+        return None
+
+    def _roam(self, snap, now, t0):
+        """视野内没蝶：先靠花丛，再走未探索前沿。撞墙换一格，最多试 3 次。"""
+        if self.move_skill is None:
+            return None
+        pos = snap.get("position")
+        cur = _xyz_pos(pos)
+        cur_xz = _as_xz(pos)
+        if cur is None or cur_xz is None:
+            return None
+        pos_fn = _live_pos(self.read_fast_fn, pos)
+        zones = collect_danger_zones(snap)
+        tried = set()
+        probe = pos
+        for _attempt in range(3):
+            dest = self._flower_dest({"position": probe, "nearby": snap.get("nearby")},
+                                     now, zones, tried)
+            if dest is None and self.explorer is not None:
+                for _ in range(8):
+                    dest = self.explorer.next_frontier(
+                        probe, self.walls, now, danger_zones=zones,
+                    )
+                    if dest is None or _dest_key(dest) not in tried:
+                        break
+                    self.explorer.mark_blocked(dest)
+            if dest is None:
+                dest = self._fallback_dest(cur, cur_xz, now, tried, zones=zones)
+            if dest is None:
+                return None
+            key = _dest_key(dest)
+            if key is not None:
+                tried.add(key)
+            walked = _walk(self.move_skill, probe, dest, arrive=2.5,
+                           pos_fn=pos_fn, max_steps=6)
+            off = isinstance(walked, dict) and walked.get("off_route") is True
+            after = self._read_after()
+            if after is None:
+                after = {}
+            after_pos = after.get("position")
+            if _xyz_pos(after_pos) is None:
+                try:
+                    after_pos = pos_fn()
+                except Exception:
+                    after_pos = None
+            raw_trees = after.get("choppable_trees") or []
+            try:
+                n_trees = len(raw_trees)
+            except TypeError:
+                n_trees = 0
+            if self.explorer is not None:
+                self.explorer.mark_pos(after_pos, n_trees)
+            moved = _xz_dist(cur, _xyz_pos(after_pos))
+            stuck = off or moved is None or moved < 3.0
+            if stuck:
+                if self.explorer is not None:
+                    self.explorer.mark_blocked(dest)
+                self.walls.record(cur_xz, dest, now)
+                if _xyz_pos(after_pos) is not None:
+                    probe = after_pos
+            found = 0
+            landed = _as_xz(after_pos)
+            for unit in after.get("nearby") or []:
+                if not (self._is_butterfly(unit) or self._is_wings(unit)):
+                    continue
+                if self._blacklisted(unit, now):
+                    continue
+                xyz = _xyz(unit)
+                if xyz and self.walls.is_blocked(landed, xyz, now):
+                    continue
+                found += 1
+            if found > 0 or (moved is not None and moved >= 3.0):
+                return _res(
+                    True, "OK",
+                    "漫游寻蝶 %.1f 格，发现 %d 处" % (moved or 0.0, found),
+                    False,
+                    delta={"roam_dist": round(moved or 0.0, 1), "found": found},
+                    t0=t0,
+                )
+        return None
+
+    # ---- 拉黑 -----------------------------------------------------------
+    def _blacklisted(self, unit, now):
+        uid = _uid(unit)
+        if uid is None or uid not in self.blacklist:
+            return False
+        try:
+            return float(now) < float(self.blacklist[uid])
+        except (TypeError, ValueError):
+            return False
+
+    def _blacklist(self, unit, seconds=None):
+        uid = _uid(unit)
+        if uid is None:
+            return
+        try:
+            span = float(self.MISS_BLACKLIST_S if seconds is None else seconds)
+        except (TypeError, ValueError):
+            span = self.MISS_BLACKLIST_S
+        self.blacklist[uid] = self.now_fn() + span
+
+
 class FreeBagSkill:
     name = "free_bag_slots"
 
@@ -5180,6 +5544,9 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
         ("twigs", "gather_twigs"),
         ("flint", "gather_flint"),
         ("cutgrass", "gather_cutgrass"),
+        # 仓库升级料：野胡萝卜、便便，和三种基础采集共用同一份探图/空气墙。
+        ("carrot", "gather_carrot"),
+        ("poop", "gather_poop"),
     ):
         reg.register(skill_name, GatherSkill(
             skill_name, prefab, tap_fn=tap_fn, move_skill=move_skill, btn_fn=btn_fn,
@@ -5187,6 +5554,13 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
             settle_s=kwargs.get("gather_settle_s", 0.8 if tap_fn is not None else 0.0),
             explorer=explorer, walls=walls,
         ))
+    # 捕蝶同样共享这份探图/空气墙：翅膀是仓库 Lv2→Lv3 的稀缺料。
+    reg.register("hunt_butterfly", HuntButterflySkill(
+        tap_fn=tap_fn, move_skill=move_skill, btn_fn=btn_fn,
+        read_fast_fn=read_fast_fn, read_full_fn=read_full_fn, coords=coords,
+        settle_s=kwargs.get("gather_settle_s", 0.8 if tap_fn is not None else 0.0),
+        explorer=explorer, walls=walls,
+    ))
     return reg
 
 

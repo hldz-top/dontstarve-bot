@@ -35,6 +35,13 @@ _TOOL_CN = {
     "clear_panel": "关面板",
     "live": "实时同步",
     "reflex": "脊髓反射",
+    # 仓库升星与升级料采集（胡萝卜 / 捕蝶 / 便便）。
+    "upgrade_warehouse": "升级仓库",
+    "gather_upgrade_materials": "收集升级料",
+    "hunt_butterfly": "捕蝶",
+    "gather_carrot": "拔胡萝卜",
+    "gather_poop": "捡便便",
+    "drop_surplus": "丢多余火把",
 }
 
 # 事件流水左侧的彩色动作标签，比完整工具名更适合一行显示。
@@ -53,6 +60,12 @@ _EVENT_BADGE = {
     "craft_axe": "造斧",
     "craft_torch": "造火把",
     "craft_shovel": "造铲",
+    "upgrade_warehouse": "升级",
+    "gather_upgrade_materials": "寻料",
+    "hunt_butterfly": "捕蝶",
+    "gather_carrot": "采萝卜",
+    "gather_poop": "捡便",
+    "drop_surplus": "丢弃",
 }
 
 _GOAL_TITLES = {
@@ -60,6 +73,8 @@ _GOAL_TITLES = {
     "wood_20_stacks": "20 组原木战役",
     "fill_warehouse": "满仓战役",
     "tech_and_fill_warehouse": "满仓战役（科技先行）",
+    # 纯原木口径：仓库原木 + 本轮入库，木板×4 只做展示折算，不算进度。
+    "wood_10k": "1 万纯原木战役",
 }
 
 _SCENE_LABEL = {"sandbox": "沙盒", "home": "家园", "unknown": "未知"}
@@ -271,17 +286,23 @@ def _build_goal(state):
     bag_logs = max(0, _int(bag.get("log"), 0))
     warehouse = state.get("warehouse_log")
     warehouse_log = None if warehouse is None else max(0, _int(warehouse, 0))
+    # wood_10k 只认纯原木：仓库存量与本轮入库取大。木板×4 是折算数，
+    # 绝不拿来报进度（60 格仓装不下 1 万根，靠的是仓库扩容，不是压板刷数）。
+    progress = deposited
+    if name == "wood_10k":
+        progress = max(deposited, warehouse_log or 0)
     pct = 0.0
     if target > 0:
         try:
-            pct = round(max(0.0, min(100.0, deposited * 100.0 / target)), 2)
+            pct = round(max(0.0, min(100.0, progress * 100.0 / target)), 2)
         except (OverflowError, ValueError):
-            pct = 100.0 if deposited > 0 else 0.0
+            pct = 100.0 if progress > 0 else 0.0
     return {
         "name": name,
         "title_cn": _GOAL_TITLES.get(name) or (name or "待命"),
         "deposited": deposited,
         "target": target,
+        "progress_logs": progress,
         "bag_logs": bag_logs,
         "warehouse_log": warehouse_log,
         "pct": pct,

@@ -998,5 +998,93 @@ class HudOverlaySwiftSourceTests(unittest.TestCase):
         self.assertIn("timer?.invalidate()", source)
 
 
+class HudUpgradeGatherTests(unittest.TestCase):
+    """Phase 7b：wood_10k 纯原木进度 + 升级料工具中文标签。"""
+
+    now = 1005.0
+
+    def _vm(self, state):
+        return hud_model.build_view_model(state, [], now=self.now)
+
+    def test_wood_10k_title_and_pure_log_progress(self):
+        vm = self._vm(_state(goal={
+            "name": "wood_10k", "target_logs": 10000, "deposited_logs": 600,
+        }, warehouse_log=840))
+        goal = vm["goal"]
+        self.assertEqual(goal["title_cn"], "1 万纯原木战役")
+        # 仓库 840 > 本轮入库 600：按仓库纯原木算，8.4%。
+        self.assertEqual(goal["progress_logs"], 840)
+        self.assertAlmostEqual(goal["pct"], 8.4, places=2)
+        self.assertEqual(goal["deposited"], 600)
+        # 本轮入库反超仓库时按本轮入库算。
+        vm = self._vm(_state(goal={
+            "name": "wood_10k", "target_logs": 10000, "deposited_logs": 1200,
+        }, warehouse_log=840))
+        self.assertEqual(vm["goal"]["progress_logs"], 1200)
+        self.assertAlmostEqual(vm["goal"]["pct"], 12.0, places=2)
+
+    def test_wood_10k_never_uses_boards_times_four(self):
+        # 木板×4 折算数就算写进状态也不许影响进度：阶段 7b 已删掉自动压板。
+        state = _state(goal={
+            "name": "wood_10k", "target_logs": 10000, "deposited_logs": 840,
+        }, warehouse_log=840)
+        state["warehouse_boards"] = 2290
+        state["wood_equivalent"] = 10000
+        vm = self._vm(state)
+        self.assertEqual(vm["goal"]["progress_logs"], 840)
+        self.assertAlmostEqual(vm["goal"]["pct"], 8.4, places=2)
+        self.assertFalse(vm["goal"]["done"])
+
+    def test_legacy_goals_keep_deposited_only_progress(self):
+        legacy = (
+            "wood_2_stacks", "wood_20_stacks",
+            "fill_warehouse", "tech_and_fill_warehouse",
+        )
+        for name in legacy:
+            vm = self._vm(_state(goal={
+                "name": name, "target_logs": 400, "deposited_logs": 100,
+            }, warehouse_log=9999))
+            self.assertEqual(vm["goal"]["progress_logs"], 100, name)
+            self.assertAlmostEqual(vm["goal"]["pct"], 25.0, places=2)
+        titles = {
+            "wood_2_stacks": "两堆原木战役",
+            "wood_20_stacks": "20 组原木战役",
+            "fill_warehouse": "满仓战役",
+            "tech_and_fill_warehouse": "满仓战役（科技先行）",
+        }
+        for name, title in titles.items():
+            vm = self._vm(_state(goal={"name": name, "target_logs": 40,
+                                       "deposited_logs": 20}))
+            self.assertEqual(vm["goal"]["title_cn"], title, name)
+
+    def test_upgrade_gather_tool_labels(self):
+        expected = {
+            "upgrade_warehouse": ("升级仓库", "升级"),
+            "gather_upgrade_materials": ("收集升级料", "寻料"),
+            "hunt_butterfly": ("捕蝶", "捕蝶"),
+            "gather_carrot": ("拔胡萝卜", "采萝卜"),
+            "gather_poop": ("捡便便", "捡便"),
+            "drop_surplus": ("丢多余火把", "丢弃"),
+        }
+        for tool, (cn, badge) in expected.items():
+            self.assertEqual(hud_model._TOOL_CN.get(tool), cn, tool)
+            self.assertEqual(hud_model._EVENT_BADGE.get(tool), badge, tool)
+            plan = self._vm(_state(plan=[{"tool": tool, "status": "active"}]))
+            self.assertEqual(plan["plan"][0]["label"], cn, tool)
+            event = self._vm(_state(
+                kind="macro",
+                macro={"tool": tool, "ok": True, "stop_reason": "DONE"},
+                stage=tool,
+            ))
+            self.assertEqual(event["events"], [])
+        # 事件流水里的动作标签用短 badge。
+        row = hud_model._event_row({
+            "ts": 1000.0, "kind": "macro", "tool": "gather_upgrade_materials",
+            "ok": True, "stop_reason": "DONE", "summary": "升级料已齐",
+        })
+        self.assertEqual(row["badge"], "寻料")
+        self.assertEqual(row["tone"], "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

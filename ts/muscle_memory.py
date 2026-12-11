@@ -26,6 +26,8 @@ MACRO_NAMES = (
     # wood_10k：家园把原木压成木板（2 倍压缩）与仓库升星。
     "compress_logs",
     "upgrade_warehouse",
+    # 仓库升级料采集（胡萝卜 / 蝴蝶翅膀 / 便便…），按目标字典逐个派技能。
+    "gather_upgrade_materials",
 )
 _STOPS = {
     "DONE", "REFLEX", "PLAYER_DEAD", "BAG_FULL", "BATCH_REACHED", "WATERLINE_LOW",
@@ -43,6 +45,20 @@ _NO_PANEL_CODES = ("UNVERIFIED_COORDS", "NO_TOOL", "NO_TARGET", "WRONG_SCENE")
 _MINE_ROAM_SEGMENTS = 4
 _MINE_FREE_FLOOR = 2
 _BASICS = ("cutgrass", "twigs", "flint")
+# 仓库升级料 → 派哪个现役技能。多目标宏只按这张表分发，不现场发明动作。
+UPGRADE_TARGET_SKILLS = {
+    "carrot": "gather_carrot",
+    "butterflywings": "hunt_butterfly",
+    "poop": "gather_poop",
+    "twigs": "gather_twigs",
+    "flint": "gather_flint",
+    "cutgrass": "gather_cutgrass",
+    "rocks": "mine_rock",
+    "nitre": "mine_rock",
+    "goldnugget": "mine_rock",
+}
+# 同一个目标连挂这么多次就先跳过，换下一个未达标目标，别把整轮耗在一处。
+_UPGRADE_FAIL_SKIP = 3
 # 出门线，与 rule_engine / campaign 的 (hp, sanity, hunger) 一致。
 _REST_FLOOR = (("hp", 130), ("sanity", 120), ("hunger", 130))
 _SEGMENT = 16.0
@@ -253,6 +269,20 @@ def _free_slots(obs):
     if not isinstance(obs, dict):
         return None
     return _num(obs.get("bag_free_slots"))
+
+
+def _counts_text(counts):
+    """{prefab: n} 收成 "carrot×3、poop×5"。非正数/坏值不进文案。"""
+    rows = []
+    for name, num in (counts or {}).items():
+        try:
+            num = int(num)
+        except (TypeError, ValueError):
+            continue
+        if num <= 0:
+            continue
+        rows.append("%s×%d" % (name, num))
+    return "、".join(rows)
 
 
 def _has_axe(obs):
@@ -1503,6 +1533,158 @@ class Cerebellum(object):
             },
             steps=1,
         )
+
+    def gather_upgrade_materials(self, targets=None, max_steps=16):
+        """沙盒按升级清单逐项收集。targets 是 {prefab: 想要的数量}。
+
+        - 只看背包 + 仓库已有数（仓库为 None 时只算背包），已有够的绝不多采。
+        - 每步先跑完整脊髓反射：R0 逃跑 / R1 黑夜守夜 / R2 垂危一律立刻止损。
+        - 背包满且未达标目标一件也叠不进去时返回 BAG_FULL，不空转。
+        - 同一目标连挂 3 次就跳过换下一个；全都没路可走返回 NO_TARGET。
+        """
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != "sandbox":
+            return self._finish(
+                "gather_upgrade_materials", False, "WRONG_SCENE",
+                "升级料只在沙盒收集",
+            )
+        want = {}
+        raw_targets = targets if isinstance(targets, dict) else {}
+        for key, val in raw_targets.items():
+            prefab = str(key or "").strip()
+            if not prefab:
+                continue
+            try:
+                need = int(val)
+            except (TypeError, ValueError):
+                need = 0
+            if need > 0:
+                want[prefab] = need
+        if not want:
+            return self._finish(
+                "gather_upgrade_materials", True, "DONE", "没有要收集的升级料",
+                delta={"collected": {}, "remaining": {}}, steps=0,
+            )
+        try:
+            loops = max(0, int(max_steps))
+        except (TypeError, ValueError):
+            loops = 16
+        start_have = {p: self._upgrade_have(obs, p) for p in want}
+        fails = {}
+        skipped = {}
+        steps = 0
+        for _i in range(loops):
+            obs = self._observe(force=True) or obs
+            # 1. 完整反射：命中就按既有规则止损，绝不在反射之后继续派技能。
+            reflex = self._check_reflex(obs, clock_only=True)
+            if reflex is not None:
+                return self._finish(
+                    "gather_upgrade_materials", False, "REFLEX", _reflex_text(reflex),
+                    reflex=reflex,
+                    delta=self._upgrade_delta(obs, want, start_have), steps=steps,
+                )
+            have = {p: self._upgrade_have(obs, p) for p in want}
+            remaining = {p: want[p] - have[p] for p in want if have[p] < want[p]}
+            # 2. 全部达标立刻收工。放在满包判定之前：料齐了就别报 BAG_FULL。
+            if not remaining:
+                return self._finish(
+                    "gather_upgrade_materials", True, "DONE",
+                    "升级料已齐：%s" % _counts_text(want),
+                    delta={"collected": self._upgrade_collected(have, start_have),
+                           "remaining": {}},
+                    steps=steps,
+                )
+            # 3. 背包满：未达标目标一件可叠加的堆都没有就停，省得白跑。
+            free = _free_slots(obs)
+            if free is not None and free <= 0:
+                stackable = any(
+                    waterline.carried_count(obs, p) > 0 for p in remaining
+                )
+                if not stackable:
+                    return self._finish(
+                        "gather_upgrade_materials", False, "BAG_FULL",
+                        "背包已满，升级料没处放",
+                        delta=self._upgrade_delta(obs, want, start_have),
+                        steps=steps,
+                    )
+            # 4. 按目标映射派技能。跳过的目标不再试，换下一个未达标目标。
+            prefab = None
+            for name in want:
+                if name in remaining and not skipped.get(name):
+                    prefab = name
+                    break
+            if prefab is None:
+                return self._finish(
+                    "gather_upgrade_materials", False, "NO_TARGET",
+                    "升级料找不到：%s" % _counts_text(remaining),
+                    delta=self._upgrade_delta(obs, want, start_have), steps=steps,
+                )
+            skill_name = UPGRADE_TARGET_SKILLS.get(prefab)
+            skill = _skill(self.registry, skill_name) if skill_name else None
+            if skill is None:
+                # 没注册对应技能算彻底没路：直接跳过这个目标。
+                fails[prefab] = _UPGRADE_FAIL_SKIP
+                skipped[prefab] = True
+                continue
+            got = _call(skill, "execute", snap=obs)
+            steps += 1
+            act = got.get("reflex") if isinstance(got, dict) else getattr(got, "reflex", None)
+            if act is not None:
+                return self._finish(
+                    "gather_upgrade_materials", False, "REFLEX", _reflex_text(act),
+                    reflex=act,
+                    delta=self._upgrade_delta(obs, want, start_have), steps=steps,
+                )
+            if _ok(got):
+                fails[prefab] = 0
+                obs = self._observe(force=True) or obs
+                continue
+            count = fails.get(prefab, 0) + 1
+            fails[prefab] = count
+            if count >= _UPGRADE_FAIL_SKIP:
+                skipped[prefab] = True
+        obs = self._observe(force=True) or obs
+        have = {p: self._upgrade_have(obs, p) for p in want}
+        remaining = {p: want[p] - have[p] for p in want if have[p] < want[p]}
+        if not remaining:
+            return self._finish(
+                "gather_upgrade_materials", True, "DONE",
+                "升级料已齐：%s" % _counts_text(want),
+                delta={"collected": self._upgrade_collected(have, start_have),
+                       "remaining": {}},
+                steps=steps,
+            )
+        return self._finish(
+            "gather_upgrade_materials", False, "NO_TARGET",
+            "步数用尽仍有升级料没集齐：%s" % _counts_text(remaining),
+            delta={"collected": self._upgrade_collected(have, start_have),
+                   "remaining": remaining},
+            steps=steps,
+        )
+
+    @staticmethod
+    def _upgrade_have(obs, prefab):
+        """已有数 = 背包 + 仓库。仓库懒加载为 None 时只算背包。"""
+        n = waterline.carried_count(obs, prefab)
+        if isinstance(obs, dict) and isinstance(obs.get("warehouse"), dict):
+            n += _house_count(obs, prefab)
+        return n
+
+    @staticmethod
+    def _upgrade_collected(have, start_have):
+        """本轮新采到的数量（仓库已有数不计入 delta）。"""
+        return {
+            p: have[p] - start_have[p]
+            for p in have if have[p] > start_have.get(p, 0)
+        }
+
+    def _upgrade_delta(self, obs, want, start_have):
+        have = {p: self._upgrade_have(obs, p) for p in want}
+        remaining = {p: want[p] - have[p] for p in want if have[p] < want[p]}
+        return {
+            "collected": self._upgrade_collected(have, start_have),
+            "remaining": remaining,
+        }
 
     def upgrade_warehouse(self):
         """家园仓库/家园升星。容量没涨就不算成功，绝不假报。"""
