@@ -30,9 +30,10 @@ MACRO_NAMES = (
     "travel",
     "mine_boulders",
     "build_science",
-    # wood_10k：家园压木板（2 倍空间压缩）与仓库升星。
-    "compress_logs",
+    # 仓库升星扩容。
     "upgrade_warehouse",
+    # 人工预留的压板入口：模型永不自动派，只在人工显式要求时调用。
+    "compress_logs",
 )
 _STATUSES = ("continue", "done", "escalate")
 _AXES = ("axe", "goldenaxe")
@@ -40,7 +41,7 @@ _SHOVELS = ("shovel", "goldenshovel")
 _VITALS = (("hp", 130), ("sanity", 120), ("hunger", 130))
 _HIGH_AXE_DUR = 20.0
 _FILL_MODES = ("fill_warehouse", "tech_and_fill_warehouse")
-# 大批量单趟的适用模式：满仓系 + wood_10k。wood_10k 要 1 万原木等价，
+# 大批量单趟的适用模式：满仓系 + wood_10k。wood_10k 要 1 万根纯原木，
 # 每趟 80 根全靠满包自然回城，少跑低效往返。
 _BIG_TRIP_MODES = _FILL_MODES + ("wood_10k",)
 # 满仓只差残组时，一趟沙盒最多带这么多原木回来补满（残组最多缺 19 根）。
@@ -70,21 +71,21 @@ SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思�
 目标完成度分三种口径：
 - goal.mode="logs"（旧日志目标）只看 goal.deposited_logs / goal.target_logs（本轮新入仓原木数）。warehouse_log 包含历史存量，不能把 warehouse_log 当成本轮已完成进度。
 - goal.mode 为 "fill_warehouse" 或 "tech_and_fill_warehouse" 时，满仓只看 goal.warehouse_free_slots == 0 且 goal.warehouse_log_partial == false；科技先行还必须 science_machine_built == true。goal.target_logs（比如 640）只是参考估数，不是通关线，deposited_logs 没到它不影响完成。
-- goal.mode="wood_10k"（1 万原木等价）只看 goal.wood_equivalent（= 仓库原木 + 木板×4）是否 ≥ 10000，同样不看 deposited_logs。60~80 格仓库装不下 1 万根原木，必须在家园把原木压成木板：1 木板 = 4 原木，每组叠 10 块 = 40 原木/格（2 倍空间压缩）。仓库快满（warehouse_free_slots ≤ 6）且仓库原木 ≥ 80 时先派 compress_logs 压板腾格再出门砍树；木板绝不背着下沙盒，压完必须存回仓库。
+- goal.mode="wood_10k"（1 万根纯原木）只看纯原木口径：本轮 goal.deposited_logs 或仓库真实 goal.warehouse_log 任意一个 ≥ target_logs 就算完成，木板折算（boards×4）不计入通关。绝不把原木压成木板：平时砍树与 wood_10k 一律只囤纯原木，不派任何自动压板宏。仓库 60~80 格装不下时，靠 upgrade_warehouse 家园升星、造木箱扩容，继续砍纯原木入库。
 - warehouse_free_slots == 0 但 warehouse_log_partial == true：仓库里还有一组不满 20 的残组原木可继续叠，这不是「仓满进不去」。此时严禁 status="escalate"，应直接去沙盒砍 1 趟原木（target_logs=20），回城 home_pitstop(deposit_logs=true, clear_junk=false) 补满残组即可通关。
 5. 沙盒每 7 天刷一波猎犬（7 天周期）。平时尽量躲怪不打：树精/蜘蛛/角蛙/Boss 一律躲开不打。收到 recent_events 里的掉血或猎犬撤离事件，先回满休整或调整路线，不要无视危险复读同一个失败宏。家园材料够时，出门前顺手备齐 1 根长矛 + 1 件木甲：仅白天/黄昏、满血、穿木甲持长矛遭遇 1~2 只猎犬时，脊髓才交给战斗模块原地自卫反杀；黑夜、3 只以上或混入树精/蜘蛛/角蛙/Boss 仍然撤离，绝不为换矛熄火。木甲破损或耐久偏低时，回城顺手补造一件新木甲。在家园只要 body_armor 为空或耐久 <50 且干草 ≥6、仓库已有历史存木（goal.deposited_logs 已 ≥8，即使这次 warehouse_log 暂为 null / 仓库面板还没展开），出门前就必须先 craft_gear(["armorwood"]) 补穿木甲再 travel("sandbox")，严禁无甲出门。仓库刚回城尚未展开时 warehouse 可能是 null，不等于仓里没木头，不要因此跳补甲。
 6. 每次只输出一个 JSON 对象，不要 markdown，不要额外解释：{"thought":"简短中文思考","status":"continue"|"done"|"escalate","plan":[{"tool":"...","args":{...}}]}。plan 最多 3 步。tool 只能是下面 10 个。目标已经达成就 status="done" 且 plan=[]。局面无法安全继续就 status="escalate"。
 
 宏签名（场景不对就先 travel，禁止直接派错场景的宏）：
 - travel: {"dest":"sandbox"|"home"}。在家园要执行沙盒宏，第 1 步必须是 travel({"dest":"sandbox"})。在沙盒要回仓，第 1 步必须是 travel({"dest":"home"})。
-- home_pitstop: {"deposit_logs":true,"clear_junk":true,"rest":true}。仅 scene="home"。会顺手把背包里的木板入库，wood_10k 目标下仓库快满时还会自动压板腾格。
+- home_pitstop: {"deposit_logs":true,"clear_junk":true,"rest":true}。仅 scene="home"。会顺手把背包里意外出现的木板入库，但绝不自动压板。
 - explore_and_replenish: {"mode":"replenish"|"forest","focus":["cutgrass","twigs","flint"],"max_steps":8}。仅 scene="sandbox"。
 - harvest_forest: {"target_logs":40,"dig_stumps":true,"sweep":true,"max_trees":8}。仅 scene="sandbox"。仓库空位充足（warehouse_free_slots ≥ 4 或读不到）时尽量派 target_logs=60~80、max_trees=12~16，满包（bag_free_slots≤2）再回城，少跑低效往返；仓库只剩 1~3 格才按小批量派。target_logs 必须大于随身已带原木数，否则宏会在循环头立刻 BATCH_REACHED 空转。
 - goto_landmark: {"xy":{"x":0,"z":0},"sweep":true}。仅 scene="sandbox"。
 - craft_gear: {"items":["axe"|"torch"|"shovel"|"spear"|"armorwood"|"pickaxe"]}。家园和沙盒都可以，背包原料够才造。
 - mine_boulders: {"target_gold":4,"target_rocks":6,"max_rocks":6,"prefer_gold":true}。仅 scene="sandbox"。缺鹤嘴锄会自动造；视野没矿会自己探路找矿区。
 - build_science: {"building":"researchlab"}。仅 scene="home"。
-- compress_logs: {"max_boards":10}。仅 scene="home"。把随身+仓库原木批量压成木板（1 木板 = 4 原木，10 块/格），默认留 40 根原木给木甲/建筑；压完自动把木板存回仓库，绝不背着木板下沙盒。
+- compress_logs: {"max_boards":10}。人工预留项，模型永不主动派：只有 user 消息明确点名要压少量木板（例如仓库升级只差 boards×3）时才允许调用。wood_10k、仓库快满、砍树回城都禁止自行压板；木板绝不背着下沙盒。
 - upgrade_warehouse: {}。仅 scene="home"。靠近仓库/家园之门时点升级仓库或家园升星；仓库容量没涨就不算成功。
 
 科技先行（goal.require_science 为真且 memory.science_machine_built 为假）：
@@ -534,41 +535,6 @@ def _warehouse_log(obs):
     return max(0, int(val or 0))
 
 
-# 仓库空位少到这个数就该先压板：再砍一趟也塞不进两格原木。
-_WOOD_COMPRESS_FREE = 6
-# 压 10 块板要 40 根原木，加上留给木甲/建筑的 keep 40，至少要有 80 根。
-_WOOD_COMPRESS_MIN_LOGS = 80
-
-
-def _wood_warehouse_log(obs, hippocampus):
-    """仓库原木总量。面板没展开（warehouse=None）就退回海马体记过的存量。"""
-    house = obs.get("warehouse") if isinstance(obs, dict) else None
-    if isinstance(house, dict) and house.get("log") is not None:
-        return _warehouse_log(obs)
-    return max(0, _as_int(_goal(hippocampus).get("warehouse_log"), 0))
-
-
-def _wood_free_slots(obs, hippocampus):
-    """仓库空位：本轮读数优先，读不到退回海马体的快照。"""
-    raw = obs.get("warehouse_free_slots") if isinstance(obs, dict) else None
-    val = _num(raw)
-    if val is None:
-        val = _num(_goal(hippocampus).get("warehouse_free_slots"))
-    return val
-
-
-def _wood_10k_compress_step(obs, hippocampus):
-    """wood_10k 仓满时先压板腾格再出门。不值得压就返回 None。"""
-    if _goal_mode(hippocampus) != "wood_10k":
-        return None
-    free = _wood_free_slots(obs, hippocampus)
-    if free is None or free > _WOOD_COMPRESS_FREE:
-        return None
-    if _wood_warehouse_log(obs, hippocampus) < _WOOD_COMPRESS_MIN_LOGS:
-        return None
-    return _step("compress_logs", {"max_boards": 10})
-
-
 def _body_armor_prefab(obs):
     """身上穿着的护甲 prefab。真机在 body_armor，旧快照从 equipped_items 兜底。"""
     if not isinstance(obs, dict):
@@ -736,7 +702,7 @@ def _home_plan(obs, hippocampus=None):
     partial_finish = _partial_endgame_goal(hippocampus)
     bag_stuck = free is not None and free < 6
     wood10k = _goal_mode(hippocampus) == "wood_10k"
-    # 木板绝不背着下沙盒：背包里还有就先整备（home_pitstop 顺带压板）。
+    # 木板绝不背着下沙盒：背包里意外有木板就先入库（home_pitstop 只存板，不压板）。
     if wood10k and _carried(obs, "boards") > 0:
         return _pack("身上还有木板，先入库再出门砍树", "continue", [
             _step("home_pitstop"),
@@ -751,14 +717,8 @@ def _home_plan(obs, hippocampus=None):
         else:
             why = "三维偏低，家园先回满"
         return _pack(why, "continue", [_step("home_pitstop")])
-    # 原木都入库了，仓库又快塞满：先压板腾格再出门，别砍回一包没处放的原木。
-    if wood10k:
-        compress = _wood_10k_compress_step(obs, hippocampus)
-        if compress is not None:
-            return _pack("仓库快满，先压木板腾仓位再出门砍树", "continue", [
-                compress,
-                _step("travel", {"dest": "sandbox"}),
-            ])
+    # wood_10k 只囤纯原木：仓库再满也绝不自动派 compress_logs。
+    # 装不下就靠 upgrade_warehouse 升星扩容，继续出门砍原木。
     tech = _home_tech_plan(obs, hippocampus)
     if tech is not None:
         return tech

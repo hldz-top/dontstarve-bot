@@ -30,7 +30,7 @@ _GOAL_MODES = ("logs", "fill_warehouse", "tech_and_fill_warehouse", "wood_10k")
 # 造科学机器 researchlab 的家园配方：金块1 + 原木4 + 石头4。多攒一点抗损耗。
 _DEFAULT_GOLD = 4
 _DEFAULT_ROCKS = 6
-# 1 木板 = 4 原木等价。wood_10k 的通关口径是仓库原木 + 木板×4，不是本轮入库数。
+# 1 木板 = 4 原木，只作展示折算。wood_10k 通关只看纯原木，绝不用木板×4 提前通关。
 LOGS_PER_BOARD = 4
 
 
@@ -161,7 +161,7 @@ class Hippocampus(object):
         """同名保留已入库与统计；换目标名才清这两项。空间记忆不动。
 
         mode 默认按目标名推（tech_and_fill_warehouse / fill_warehouse /
-        wood_10k / logs）。wood_10k 不需要科技，通关口径是 wood_equivalent。
+        wood_10k / logs）。wood_10k 不需要科技，通关口径是纯原木（不看木板折算）。
         仓库格数是可读可不可读的实机快照：同名沿用旧值，换目标才清零。
         """
         name = str(name or "")
@@ -221,8 +221,9 @@ class Hippocampus(object):
         allow_decrease=False 时忽略 used / warehouse_log 倒退（家园/沙盒仓库
         面板没打开前的懒加载半份读数，实机会把水合过的 30/60 倒退成 19/60），
         保持原 goal 不落盘。
-        warehouse_log / warehouse_boards 是 wood_10k 的口径来源：
-        wood_equivalent = 仓库原木 + 木板×4。两个都不给就完全不动旧字段。
+        warehouse_log 是 wood_10k 的通关口径（纯原木）；warehouse_boards 只参与
+        展示用的 wood_equivalent = 仓库原木 + 木板×4，不参与通关判定。
+        两个都不给就完全不动旧字段。
         """
         new_used = _opt_int(used)
         old_used = _opt_int(self.goal.get("warehouse_used"))
@@ -440,16 +441,18 @@ class Hippocampus(object):
         return dict(self.waterline_audit)
 
     def goal_done(self):
-        """满仓模式看仓库格数；wood_10k 看原木等价；旧 logs 模式看入库原木。"""
+        """满仓模式看仓库格数；wood_10k 看纯原木；旧 logs 模式看入库原木。"""
         mode = str(self.goal.get("mode") or "logs")
         if mode == "wood_10k":
-            # 1 万根原木塞不满 60~80 格仓库，通关口径是仓库原木 + 木板×4。
-            equivalent = _opt_int(self.goal.get("wood_equivalent"))
-            if equivalent is not None:
-                target = _as_int(self.goal.get("target_logs"), 0)
-                return target > 0 and equivalent >= target
-            # 从没读到仓库（离线旧桩）才退回按本轮入库原木数兜底。
-            return self._logs_done()
+            # 纯原木口径：本轮入库或仓库真实存量任一 ≥ target 即完成。
+            # 木板×4 只是展示字段，绝不参与通关判定，也不再走自动压板路线。
+            target = _as_int(self.goal.get("target_logs"), 0)
+            if target <= 0:
+                return False
+            if _as_int(self.goal.get("deposited_logs"), 0) >= target:
+                return True
+            house = _opt_int(self.goal.get("warehouse_log"))
+            return house is not None and house >= target
         if mode == "tech_and_fill_warehouse" and not self.science_machine_built:
             # 科技没提上来，仓再满也不算完成。
             return False
@@ -497,7 +500,7 @@ class Hippocampus(object):
             "warehouse_log_partial": self.goal.get("warehouse_log_partial"),
             "done": self.goal_done(),
         }
-        # wood_10k 的两个口径字段有值才带，旧目标简报一个字都不多。
+        # wood_10k 的木板/展示折算字段有值才带，旧目标简报一个字都不多。
         boards = _opt_int(self.goal.get("warehouse_boards"))
         if boards is not None:
             goal_view["warehouse_boards"] = boards

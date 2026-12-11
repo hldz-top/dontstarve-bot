@@ -10260,7 +10260,7 @@ class HomeDropSurplusPitstopTests(unittest.TestCase):
 
 
 class Phase7bWood10kTests(unittest.TestCase):
-    """Phase 7b：木板 2 倍压缩 + wood_10k 的 1 万原木等价目标。"""
+    """Phase 7b：wood_10k 只囤纯原木（不自动压板）+ 仓库升星扩容。"""
 
     # ---- 1. 海马体：wood_10k 口径 ------------------------------------------
     @staticmethod
@@ -10269,31 +10269,41 @@ class Phase7bWood10kTests(unittest.TestCase):
         hip.set_goal("wood_10k", 10000, batch_logs=80)
         return hip
 
-    def test_goal_done_at_ten_thousand_equivalent(self):
+    def test_goal_done_needs_pure_logs_not_boards(self):
         hip = self._hip()
         self.assertEqual(hip.goal["mode"], "wood_10k")
         self.assertFalse(hip.goal["require_science"])
         self.assertIsNone(hip.goal["wood_equivalent"])
         self.assertFalse(hip.goal_done())
+        # 木板×4 只是展示折算：840 + 2290×4 = 10000，也绝不算通关。
         hip.update_warehouse_state(
             59, 60, 1, warehouse_log=840, warehouse_boards=2290,
         )
         self.assertEqual(hip.goal["wood_equivalent"], 840 + 2290 * 4)
         self.assertEqual(hip.goal["wood_equivalent"], 10000)
+        self.assertFalse(hip.goal_done())
+        # 纯原木口径：仓库真实原木到 1 万才算完成。
+        hip.update_warehouse_state(
+            59, 60, 1, warehouse_log=10000, warehouse_boards=2290,
+        )
         self.assertTrue(hip.goal_done())
 
-    def test_goal_not_done_below_ten_thousand(self):
+    def test_goal_not_done_below_ten_thousand_pure_logs(self):
         hip = self._hip()
         hip.update_warehouse_state(
             59, 60, 1, warehouse_log=840, warehouse_boards=2289,
         )
         self.assertEqual(hip.goal["wood_equivalent"], 9996)
         self.assertFalse(hip.goal_done())
-        # 只靠仓库原木永远到不了 1 万：60 格装 1200 根。
+        # 60 格仓库只装得下 1200 根原木：纯原木口径下没到 1 万就是没完成。
+        # 装不下靠仓库升星/木箱扩容，绝不靠压板把等价数刷上去。
         logs_only = self._hip()
         logs_only.update_warehouse_state(60, 60, 0, warehouse_log=1200)
         self.assertEqual(logs_only.goal["wood_equivalent"], 1200)
         self.assertFalse(logs_only.goal_done())
+        # 本轮入库原木数达标同样算完成。
+        logs_only.record_deposit(10000)
+        self.assertTrue(logs_only.goal_done())
 
     def test_no_warehouse_reading_keeps_logs_fallback(self):
         """离线旧桩从没读到仓库：wood_equivalent 是 None，退回本轮入库原木。"""
@@ -10309,16 +10319,17 @@ class Phase7bWood10kTests(unittest.TestCase):
             hip = hippocampus.Hippocampus(path=path, load=False)
             hip.set_goal("wood_10k", 10000, batch_logs=80)
             hip.update_warehouse_state(
-                59, 60, 1, warehouse_log=840, warehouse_boards=2290,
+                59, 60, 1, warehouse_log=10000, warehouse_boards=0,
             )
             again = hippocampus.Hippocampus(path=path)
             self.assertEqual(again.goal["mode"], "wood_10k")
-            self.assertEqual(again.goal["warehouse_log"], 840)
-            self.assertEqual(again.goal["warehouse_boards"], 2290)
+            self.assertEqual(again.goal["warehouse_log"], 10000)
+            self.assertEqual(again.goal["warehouse_boards"], 0)
             self.assertEqual(again.goal["wood_equivalent"], 10000)
             self.assertTrue(again.goal_done())
-            # 同名 set_goal 不从等价口径清零
+            # 同名 set_goal 不从展示折算口径清零
             again.set_goal("wood_10k", 10000, batch_logs=80)
+            self.assertEqual(again.goal["warehouse_log"], 10000)
             self.assertEqual(again.goal["wood_equivalent"], 10000)
 
     def test_partial_half_reading_does_not_regress_equivalent(self):
@@ -10343,7 +10354,12 @@ class Phase7bWood10kTests(unittest.TestCase):
         goal = hip.brief_for_cortex()["goal"]
         self.assertEqual(goal["warehouse_boards"], 2290)
         self.assertEqual(goal["wood_equivalent"], 10000)
-        self.assertTrue(goal["done"])
+        # 展示折算到 1 万，但纯原木只有 840 根：done 必须是 False。
+        self.assertFalse(goal["done"])
+        hip.update_warehouse_state(
+            59, 60, 1, warehouse_log=10000, warehouse_boards=2290,
+        )
+        self.assertTrue(hip.brief_for_cortex()["goal"]["done"])
 
     # ---- 2. 主循环透传 ------------------------------------------------------
     def test_resolve_goal_maps_wood_10k(self):
@@ -10371,6 +10387,14 @@ class Phase7bWood10kTests(unittest.TestCase):
         self.assertEqual(hip.goal["warehouse_log"], 840)
         self.assertEqual(hip.goal["warehouse_boards"], 2290)
         self.assertEqual(hip.goal["wood_equivalent"], 10000)
+        # 木板不计入通关：真实仓库原木 840 根仍没完成。
+        self.assertFalse(hip.goal_done())
+        self._runner(hip)._sync_goal_truth(_home(
+            warehouse={"log": 10000, "boards": 2290},
+            warehouse_used=60, warehouse_capacity=60,
+            warehouse_free_slots=0, warehouse_log_partial=False,
+        ))
+        self.assertEqual(hip.goal["warehouse_log"], 10000)
         self.assertTrue(hip.goal_done())
 
     def test_runner_half_read_does_not_regress_equivalent(self):
@@ -10416,7 +10440,8 @@ class Phase7bWood10kTests(unittest.TestCase):
         self.assertEqual(seen[0].get("targets"), ["boards"])
         self.assertEqual(got.delta["boards_deposited"], 10)
 
-    def test_pitstop_auto_compresses_when_warehouse_almost_full(self):
+    def test_pitstop_never_auto_compresses_on_wood_10k_full_warehouse(self):
+        """用户明确要求：wood_10k 满仓默认绝不自动压板，只有显式 True 才压。"""
         world = _World(_home(
             inventory={"log": 0},
             inventory_items=[],
@@ -10425,46 +10450,25 @@ class Phase7bWood10kTests(unittest.TestCase):
             warehouse_used=60, warehouse_capacity=60,
             warehouse_free_slots=0, warehouse_log_partial=False,
         ))
-        calls = {"compress": 0, "batch": None, "targets": []}
+        calls = {"compress": 0}
 
         def compress_fn(snap=None, **kwargs):
             calls["compress"] += 1
-            calls["batch"] = kwargs.get("max_batch")
-            house = world.snap.setdefault("warehouse", {})
-            house["log"] = int(house.get("log") or 0) - 40
-            inv = world.snap.setdefault("inventory", {})
-            inv["boards"] = int(inv.get("boards") or 0) + 10
-            world.snap["warehouse_used"] = int(world.snap.get("warehouse_used") or 0) - 1
-            world.snap["warehouse_free_slots"] = int(
-                world.snap.get("warehouse_free_slots") or 0) + 1
-            return _res(delta={"boards_crafted": 10, "logs_consumed": 40})
-
-        def deposit(snap=None, **kwargs):
-            calls["targets"].append(list(kwargs.get("targets") or []))
-            inv = world.snap.setdefault("inventory", {})
-            made = int(inv.get("boards") or 0)
-            inv["boards"] = 0
-            house = world.snap.setdefault("warehouse", {})
-            house["boards"] = int(house.get("boards") or 0) + made
-            return _res(delta={"deposited": 0, "junk": {"boards": made}})
+            return _res(ok=False, code="NO_TARGET", reason="不该被自动调用")
 
         cb, hip = _cb(world, {
             "compress_logs": _FnSkill(compress_fn, "compress_logs"),
-            "warehouse_deposit": _FnSkill(deposit, "warehouse_deposit"),
-        }, coords=_coords_ok("btn_bag", "panel_close"))
+        })
         hip.set_goal("wood_10k", 10000, batch_logs=80)
         got = cb.home_pitstop(deposit_logs=False, clear_junk=False, rest=False)
         self.assertTrue(got.ok, got)
-        # 每次净腾 1 格，最多 3 批；压完立刻存板。
-        self.assertEqual(calls["compress"], 3)
-        self.assertEqual(calls["batch"], 10)
-        self.assertEqual(calls["targets"], [["boards"]] * 3)
-        self.assertEqual(got.delta["compressed"], 30)
-        self.assertEqual(got.delta["boards_deposited"], 30)
-        self.assertEqual(hip.goal["warehouse_boards"], 30)
-        # 压板只换形态不改等价：840 根 = 720 根 + 30 板×4。
-        self.assertEqual(hip.goal["warehouse_log"], 720)
-        self.assertEqual(hip.goal["wood_equivalent"], 840)
+        self.assertEqual(calls["compress"], 0)
+        self.assertEqual(got.delta["compressed"], 0)
+        self.assertEqual(got.delta["boards_deposited"], 0)
+        # 只有调用方显式 compress_logs=True 才允许压。
+        cb.home_pitstop(deposit_logs=False, clear_junk=False, rest=False,
+                        compress_logs=True)
+        self.assertEqual(calls["compress"], 1)
 
     def test_pitstop_does_not_compress_for_old_logs_goal(self):
         world = _World(_home(
@@ -10487,7 +10491,7 @@ class Phase7bWood10kTests(unittest.TestCase):
         self.assertTrue(got.ok, got)
         self.assertEqual(calls["compress"], 0)
 
-    def test_pitstop_compress_skips_when_warehouse_still_has_room(self):
+    def test_pitstop_compress_defaults_off_even_with_warehouse_room(self):
         world = _World(_home(
             inventory={"log": 0}, inventory_items=[], bag_free_slots=8,
             warehouse={"log": 840}, warehouse_used=48,
@@ -10538,20 +10542,22 @@ class Phase7bWood10kTests(unittest.TestCase):
         self.assertEqual(calls["compress"], 0)
 
     # ---- 4. 皮层：wood_10k 规划 --------------------------------------------
-    def test_home_plan_compresses_when_warehouse_almost_full(self):
+    def test_home_plan_never_dispatches_compress_logs_for_wood_10k(self):
+        """仓库满到 0 格、纯原木 840 根，_home_plan 也绝不自动派 compress_logs。"""
         hip = self._hip()
         hip.update_warehouse_state(60, 60, 0, warehouse_log=840, warehouse_boards=0)
         obs = _home(
-            inventory={"log": 0, "boards": 0}, bag_free_slots=8,
+            inventory={"log": 0, "boards": 0, "axe": 1, "torch": 1},
+            bag_free_slots=8,
             warehouse={"log": 840}, warehouse_used=60,
             warehouse_capacity=60, warehouse_free_slots=0,
             warehouse_log_partial=False,
         )
         plan = cortex.fallback_plan(obs, hip)
-        self.assertEqual([s["tool"] for s in plan["plan"]],
-                         ["compress_logs", "travel"])
-        self.assertEqual(plan["plan"][0]["args"], {"max_boards": 10})
-        self.assertEqual(plan["plan"][1]["args"], {"dest": "sandbox"})
+        tools = [s["tool"] for s in plan["plan"]]
+        self.assertNotIn("compress_logs", tools)
+        self.assertEqual(tools, ["travel"])
+        self.assertEqual(plan["plan"][0]["args"], {"dest": "sandbox"})
 
     def test_home_plan_deposits_boards_before_anything_else(self):
         hip = self._hip()
@@ -10600,9 +10606,15 @@ class Phase7bWood10kTests(unittest.TestCase):
         self.assertEqual([s["tool"] for s in packed["plan"]],
                          ["compress_logs", "upgrade_warehouse"])
         text = cortex.SYSTEM_PROMPT
-        for needle in ("wood_10k", "wood_equivalent", "compress_logs",
-                       "upgrade_warehouse", "木板"):
+        for needle in ("wood_10k", "deposited_logs", "warehouse_log",
+                       "upgrade_warehouse", "升星", "木箱"):
             self.assertIn(needle, text)
+        # 自动压缩引导必须彻底删掉：wood_10k 只囤纯原木。
+        for banned in ("2 倍", "压板腾格", "wood_equivalent",
+                       "必须在家园把原木压成木板"):
+            self.assertNotIn(banned, text)
+        self.assertIn("绝不把原木压成木板", text)
+        self.assertIn("模型永不主动派", text)
 
     # ---- 5. 小脑宏：compress_logs / upgrade_warehouse ----------------------
     def test_run_macro_compress_logs_deposits_boards(self):

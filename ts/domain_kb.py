@@ -512,6 +512,13 @@ PASSIVE_CREATURES = frozenset({
     "catcoon", "mole", "koalefant_summer", "koalefant_winter", "glommer",
     "mandrake", "smallbird", "teenbird", "lightninggoat", "penguin", "bee",
 })
+# 纯视觉暗影特效：饥荒里不攻击玩家，贴脸也只是画面抖动，绝不触发逃跑。
+# 实机 Cycle 4 曾把 shadow_skittish@7.06 误判成贴脸怪逃回家。
+# 真暗影怪（crawlinghorror / terrorbeak / crawlingnightmare / nightmarebeak）
+# 不在这里，仍严格按敌怪处理。
+HARMLESS_SHADOW_PREFABS = frozenset({
+    "shadow_skittish", "shadowwatcher",
+})
 # 地上资源/可采集物的引擎 cls 也可能是 UnitCreature 且带 action 6。
 PASSIVE_RESOURCES = frozenset({
     "flint", "flowers", "flower", "goldnugget", "gold_nugget", "grass",
@@ -567,10 +574,13 @@ def is_hostile(prefab):
     """真怪物。地上资源、鸟、兔、蝴蝶、花、静态巢穴一律 False。"""
     if not prefab:
         return False
+    low = engine_prefab(prefab)
+    # 视觉暗影特效会带攻击动作码混进 threats 表，必须先在表前面豁免掉。
+    if low in HARMLESS_SHADOW_PREFABS:
+        return False
     row = _threat_row(prefab)
     if row is not None:
         return row.get("level") in _THREAT_LEVELS
-    low = engine_prefab(prefab)
     if not low:
         return False
     # 前后缀都去掉下划线再比，spider_cocoon 和 spidercocoon 两种写法都认。
@@ -627,10 +637,13 @@ _PASSIVE_PREFIXES = tuple(
 
 
 def _is_passive_stem(stem):
-    """stem 精确命中被动表，或带被动名字的下划线变体前缀。"""
+    """stem 命中被动表 / 无害暗影表，或带被动名字的下划线变体前缀。"""
     if not stem:
         return False
     if stem in PASSIVE_CREATURES or stem in PASSIVE_RESOURCES:
+        return True
+    # 无害暗影特效即使带 UnitCreature + 攻击动作码也不是活体敌怪。
+    if stem in HARMLESS_SHADOW_PREFABS:
         return True
     return any(stem.startswith(prefix) for prefix in _PASSIVE_PREFIXES)
 

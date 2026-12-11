@@ -169,7 +169,8 @@ class World(unittest.TestCase):
         self.assertTrue(home["sandboxTimePausesOnLeave"])
         self.assertTrue(D.is_hostile("hound"))
         self.assertTrue(D.is_hostile("crawlinghorror"))
-        self.assertTrue(D.is_hostile("shadow_skittish"))
+        # shadow_skittish 是纯视觉暗影特效，不攻击玩家，不算敌怪。
+        self.assertFalse(D.is_hostile("shadow_skittish"))
         self.assertFalse(D.is_hostile("pigman"))
 
     def test_seven_day_hound_wave(self):
@@ -215,6 +216,36 @@ class TallbirdEnginePrefab(unittest.TestCase):
     def test_tallbird_egg_is_not_a_monster(self):
         self.assertFalse(D.is_hostile_unit(
             {"prefab": "tallbird_egg", "cls": "UnitItem", "actions": [8, 22, 328]}))
+
+
+class HarmlessShadowIsNotALivingHostile(unittest.TestCase):
+    """Cycle 4 实机：怪物贴脸 shadow_skittish@7.06 误逃回家。
+
+    shadow_skittish / shadowwatcher 是饥荒纯视觉暗影特效，不攻击玩家；
+    即使带 UnitCreature + 攻击动作码也绝不判活体敌怪。
+    真暗影怪 crawlinghorror / terrorbeak 仍必须严格判敌。
+    """
+
+    def test_harmless_shadow_prefabs_are_not_hostile(self):
+        for name in ("shadow_skittish", "SHADOW_SKITTISH",
+                     "shadow_skittish_build", "ds_shadow_skittish_build",
+                     "shadowwatcher", "shadowwatcher_build"):
+            self.assertFalse(D.is_hostile(name), name)
+        # 真暗影怪一个都不能被连带豁免。
+        for name in ("crawlinghorror", "crawlinghorror_build",
+                     "ds_crawlinghorror_basic", "terrorbeak",
+                     "terrorbeak_build"):
+            self.assertTrue(D.is_hostile(name), name)
+
+    def test_harmless_shadow_unit_is_not_a_living_hostile(self):
+        shadow = {"prefab": "shadow_skittish", "cls": "UnitCreature",
+                  "actions": [6], "dist": 7.06, "x": 7.06, "z": 0.0}
+        self.assertFalse(D.is_hostile_unit(shadow))
+        self.assertFalse(D.is_fightable_hostile(shadow))
+        for prefab in ("crawlinghorror", "terrorbeak"):
+            unit = {"prefab": prefab, "cls": "UnitCreature",
+                    "actions": [6], "dist": 5.0, "x": 5.0, "z": 0.0}
+            self.assertTrue(D.is_hostile_unit(unit), prefab)
 
 
 class WalrusHouseIsNotALivingHostile(unittest.TestCase):

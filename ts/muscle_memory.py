@@ -1560,13 +1560,11 @@ class Cerebellum(object):
                 obs = self._observe(force=True) or obs
         # 满仓收尾：仓库格数同步回海马体，快塞满时不再存杂物，别抢最后几个木头格。
         warehouse_free = self._sync_warehouse_slots(obs, allow_decrease=hydrated)
-        # wood_10k：仓库快满时把原木压成木板（10 块/格 = 40 原木/格，2 倍压缩）。
-        # 每批净腾 1 格，最多 3 批就该留出安全余量，压出来的板立刻存回仓库。
+        # 压木板只保留人工显式入口：只有调用方明确传 compress_logs=True 才压。
+        # wood_10k 满仓、仓库空位 <= 10 也绝不自动压板——砍树与 wood_10k 只囤纯原木。
         if self._wants_compression(compress_logs):
             compress = _skill(self.registry, "compress_logs")
             for _i in range(3):
-                if not self._compress_worth(obs, warehouse_free):
-                    break
                 got_zip = _call(
                     compress, "execute", snap=obs,
                     max_batch=skill_pack.BOARDS_PER_STACK,
@@ -1654,46 +1652,10 @@ class Cerebellum(object):
             },
         )
 
-    def _goal_mode(self):
-        """当前目标口径。没有海马体/旧桩一律按 logs。"""
-        hip = self.hippocampus
-        goal = getattr(hip, "goal", None) if hip is not None else None
-        if not isinstance(goal, dict):
-            return "logs"
-        return str(goal.get("mode") or "logs")
-
-    def _wants_compression(self, flag):
-        """wood_10k 自动压板；显式 compress_logs=True/False 覆盖默认。"""
-        if flag is False:
-            return False
-        if flag is True:
-            return True
-        return self._goal_mode() == "wood_10k"
-
     @staticmethod
-    def _original_logs(obs):
-        """随身 + 仓库原木。仓库是懒加载时按已知的算，不虚报。"""
-        try:
-            carried = int(waterline.carried_count(obs, "log"))
-        except (TypeError, ValueError):
-            carried = 0
-        house = _house_count(obs, "log")
-        return max(0, carried) + max(0, int(house or 0))
-
-    def _compress_worth(self, obs, free_slots=None):
-        """仓库空位 <= 10 且总原木 >= keep40 + 40（够压 10 块板）才值得开面板。
-
-        没读到仓库空格时按「不压」处理：宁可不压，也不在空仓上白开一次面板。
-        """
-        free = _num(free_slots)
-        if free is None:
-            free = _num(obs.get("warehouse_free_slots")) if isinstance(obs, dict) else None
-        if free is None or free > skill_pack.COMPRESS_FREE_TRIGGER:
-            return False
-        # 压满一批 10 块板要 40 根原木，加上留给木甲/建筑的 40 根，至少 80 根。
-        need = (skill_pack.COMPRESS_KEEP_LOGS
-                + skill_pack.BOARDS_PER_STACK * skill_pack.LOGS_PER_BOARD)
-        return self._original_logs(obs) >= need
+    def _wants_compression(flag):
+        """只有显式 compress_logs=True 才压。wood_10k 与满仓都不自动压板。"""
+        return flag is True
 
     def _deposit_boards(self, obs):
         """只存木板。技能不认 targets 就放弃，绝不退化成「顺手把原木也存了」。"""
