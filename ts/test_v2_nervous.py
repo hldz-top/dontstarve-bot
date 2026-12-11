@@ -9249,6 +9249,38 @@ class Phase5TechFillWarehouseTests(unittest.TestCase):
         hip.update_warehouse_state(60, 60, 0, log_partial=False)
         self.assertTrue(hip.goal_done())
 
+    def test_goal_done_room_left_beats_deposited_overflow(self):
+        """腾格后 deposited_logs 越过 640 也只是参考估数：仓库还有空位就不收工。"""
+        for mode in ("fill_warehouse", "tech_and_fill_warehouse"):
+            hip = hippocampus.Hippocampus(path=False)
+            hip.set_goal(mode, 640, batch_logs=140)
+            self.assertEqual(hip.goal["mode"], mode)
+            if mode == "tech_and_fill_warehouse":
+                hip.mark_science_built(True)
+            hip.record_deposit(700)
+            self.assertGreaterEqual(hip.goal["deposited_logs"], 640)
+            # 清火把腾出 4 格继续塞木头：实机 56/60，绝不能被 _logs_done() 判死。
+            hip.update_warehouse_state(56, 60, 4, log_partial=False)
+            self.assertFalse(hip.goal_done(), mode)
+            # 0 空位但还有残组原木：仍要再砍一趟补满。
+            hip.update_warehouse_state(60, 60, 0, log_partial=True)
+            self.assertFalse(hip.goal_done(), mode)
+            # 真满仓（0 空位且无残组）才通关。
+            hip.update_warehouse_state(60, 60, 0, log_partial=False)
+            self.assertTrue(hip.goal_done(), mode)
+
+    def test_goal_done_without_warehouse_slots_keeps_logs_fallback(self):
+        """没有仓库格数读数的离线旧桩：仍按入库原木数兜底。"""
+        for mode in ("fill_warehouse", "tech_and_fill_warehouse"):
+            hip = hippocampus.Hippocampus(path=False)
+            hip.set_goal(mode, 640, batch_logs=140)
+            if mode == "tech_and_fill_warehouse":
+                hip.mark_science_built(True)
+            self.assertIsNone(hip.goal.get("warehouse_free_slots"))
+            self.assertFalse(hip.goal_done())
+            hip.record_deposit(640)
+            self.assertTrue(hip.goal_done(), mode)
+
     def test_goal_done_logs_mode_is_unchanged(self):
         hip = hippocampus.Hippocampus(path=False)
         hip.set_goal("wood", 40, batch_logs=40)

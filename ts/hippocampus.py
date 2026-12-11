@@ -416,10 +416,12 @@ class Hippocampus(object):
             return False
         if mode in ("fill_warehouse", "tech_and_fill_warehouse"):
             free = _opt_int(self.goal.get("warehouse_free_slots"))
-            if (free is not None and free <= 0
-                    and not self.goal.get("warehouse_log_partial")):
-                return True
-            # 仓库读不到（或还有残组原木没补满）时退回按入库原木数兜底。
+            if free is not None:
+                # 读到真实仓库格数就只认它。target_logs 只是参考估数：腾格后
+                # 累计 deposited_logs 可能早已越过 640，仓库还有空位就不算完成。
+                return bool(free <= 0
+                            and not self.goal.get("warehouse_log_partial"))
+            # 完全没有仓库格数读数（离线旧桩）才退回按入库原木数兜底。
             return self._logs_done()
         return self._logs_done()
 
