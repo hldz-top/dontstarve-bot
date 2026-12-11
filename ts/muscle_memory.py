@@ -139,6 +139,16 @@ def _map_stop(code):
     return "BLOCKED" if code else "BLOCKED"
 
 
+# WoodcutSkill 砍倒了却没捡到原木时的固定文案：树倒了，但松果/树桩抢走了交互焦点。
+# 这不是「这片林子没树」，一棵没捡到不该把旁边七八棵活树一起判死。
+_ZERO_WOOD_MARK = skill_pack.WOOD_ZERO_LOG_REASON
+
+
+def _zero_wood(result):
+    """这一刀是不是「只砍倒、0 原木」。只看 NO_TARGET + 那句固定原因。"""
+    return _code(result) == "NO_TARGET" and _ZERO_WOOD_MARK in _reason(result)
+
+
 def _off_route(walked):
     return isinstance(walked, dict) and walked.get("off_route") is True
 
@@ -712,6 +722,9 @@ class Cerebellum(object):
             explore_budget = 2
         chopped = 0
         fails = 0
+        # 连着几棵「砍倒却 0 原木」。只有连到 2 棵才按原来的失败退出，
+        # 免得一棵树被松果抢了焦点就把旁边整片活树林丢掉。
+        zero_log_streak = 0
         log_gain = 0
         stumps = 0
         last_fail = "NO_TARGET"
@@ -888,6 +901,7 @@ class Cerebellum(object):
                 continue
             if self._chop_succeeded(result):
                 fails = 0
+                zero_log_streak = 0
                 chopped += 1
                 gain, dug = self._note_chop(result, dig_stumps)
                 log_gain += gain
@@ -908,6 +922,17 @@ class Cerebellum(object):
             fails += 1
             last_fail = _map_stop(_code(result)) or "BLOCKED"
             self._sync_explorer()
+            if _zero_wood(result):
+                zero_log_streak += 1
+                if zero_log_streak < 2:
+                    # 树倒了、原木被松果/树桩抢了焦点：先刷一次视野把倒下的树换掉，
+                    # 旁边还有活树就接着砍下一棵，不为一棵 0 木收队。
+                    obs = self._observe(force=True) or obs
+                    trees_left = obs.get("choppable_trees")
+                    if isinstance(trees_left, list) and trees_left:
+                        continue
+            else:
+                zero_log_streak = 0
             if fails >= 2:
                 # 批砍模式斧头不离手，树桩全堆到最后。连着两棵砍不成也要先把
                 # 身边的安全树桩清掉再收尾，别白丢一地能挖出原木的树桩。

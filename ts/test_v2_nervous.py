@@ -3738,6 +3738,61 @@ class PlanAFastHostileReflexTests(unittest.TestCase):
         both = _healthy(hp=0, hp_drop=30, hostiles=[], nearby=[])
         self.assertEqual(self.shield.evaluate(both).action, "player_dead")
 
+    def test_light_drop_without_hostiles_does_not_flee_home(self):
+        """Phase 7a：守夜结束跨轮残留 1 次 -10，满血、视野干净时不回城。"""
+        tree = {"prefab": "evergreen", "actions": [5], "dist": 3.0,
+                "x": 3.0, "z": 0.0}
+        # 10 <= drop < 20、hp>=110、nearby 非空、14 格内 0 活怪：不触发逃跑。
+        for drop in (10, 15, 19):
+            self.assertIsNone(self.shield.evaluate(
+                _healthy(hp=130, hp_drop=drop, hostiles=[], nearby=[tree],),
+            ), drop)
+        # hostiles 里只有 14 格外的怪，同样放行。
+        far = {"prefab": "spider", "dist": 20.0, "x": 20.0, "z": 0.0}
+        self.assertIsNone(self.shield.evaluate(
+            _healthy(hp=130, hp_drop=10, hostiles=[far], nearby=[tree])))
+        # 真机 read_states(units=True) 的 nearby 混着玩家自己/地皮/装饰这类
+        # 无名实体（prefab=None 或 ""，dist 常 <5）：它们不是活怪，不许把
+        # 轻伤放行整体判死。hostiles 里的匿名敌怪则仍严格算怪。
+        nameless = [
+            {"prefab": None, "dist": 1.0},
+            {"prefab": "", "dist": 2.0},
+            tree,
+        ]
+        self.assertIsNone(self.shield.evaluate(
+            _healthy(hp=130, hp_drop=10, hostiles=[], nearby=nameless)))
+        self.assertEqual(self.shield.evaluate(
+            _healthy(hp=130, hp_drop=10, hostiles=[{"dist": 2.0}],
+                     nearby=nameless)).action, "escape_home")
+
+        # 重击（-20）仍然秒撤，轻伤新规不碰重击。
+        act = self.shield.evaluate(
+            _healthy(hp=130, hp_drop=20, hostiles=[], nearby=[tree]))
+        self.assertEqual(act.action, "escape_home")
+        self.assertEqual(act.params.get("hp_drop"), 20)
+        # 血线不够（hp=90）仍按突发掉血秒撤。
+        act = self.shield.evaluate(
+            _healthy(hp=90, hp_drop=10, hostiles=[], nearby=[tree]))
+        self.assertEqual(act.action, "escape_home")
+        self.assertEqual(act.params.get("hp_drop"), 10)
+        # 盲区：nearby 空列表 / 缺失都不放行。
+        self.assertEqual(self.shield.evaluate(
+            _healthy(hp=130, hp_drop=10, hostiles=[], nearby=[])).action,
+            "escape_home")
+        blind = _healthy(hp=130, hp_drop=10, hostiles=[])
+        blind.pop("nearby")
+        self.assertEqual(self.shield.evaluate(blind).action, "escape_home")
+        # 14 格内有怪：仍立刻撤离。
+        near = {"prefab": "spider", "dist": 12.0, "x": 12.0, "z": 0.0}
+        act = self.shield.evaluate(
+            _healthy(hp=130, hp_drop=10, hostiles=[near], nearby=[tree]))
+        self.assertEqual(act.action, "escape_home")
+        # 距离读不出来的怪按「在圈内」保守处理。
+        unknown = {"prefab": "spider", "x": 30.0, "z": 0.0}
+        self.assertEqual(self.shield.evaluate(
+            _healthy(hp=130, hp_drop=10, hostiles=[unknown],
+                     nearby=[tree])).action, "escape_home")
+
 
 class PlanAMoveAbortTests(unittest.TestCase):
     def test_walk_to_aborts_before_next_drag(self):
@@ -4934,6 +4989,63 @@ class PlanBSpiderWoodcutTests(unittest.TestCase):
             btn_fn=lambda name: (1904, 660) if name == "chop" else (1980, 845),
         )
 
+    def test_woodcut_skips_twiggy_and_still_chops_evergreen(self):
+        """Phase 7a：多枝树 twiggy 只掉树枝，砍它等于白烧斧头耐久。"""
+        twiggy = _unit(60, "twiggy", 2.0, 0.0, 2.0, actions=[5])
+        twiggy_build = _unit(61, "twiggy_tree_build", -2.0, 0.0, 2.0, actions=[5])
+        evergreen = _tree(62, 30.0, 0.0)
+        snap = {
+            "scene_kind": "sandbox",
+            "hp": 140,
+            "position": [0.0, 0.0, 0.0],
+            "equipped": {"prefab": "axe", "dur": 100},
+            "inventory": {"axe": 1, "log": 0},
+            "nearby": [],
+            "choppable_trees": [twiggy, twiggy_build, evergreen],
+        }
+        # is_choppable_tree 本身没改：twiggy 仍是「能砍」，只是 WoodcutSkill 不选。
+        self.assertTrue(domain_kb.is_choppable_tree(twiggy))
+        state = {"swings": 0, "log": 0}
+
+        def read_fast(st):
+            return {
+                "scene_kind": "sandbox", "hp": 140,
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "tree_present": st["swings"] < 5,
+            }
+
+        def read_full(st):
+            fallen = st["swings"] >= 5
+            return {
+                "scene_kind": "sandbox", "position": [0.0, 0.0, 0.0],
+                "equipped": {"prefab": "axe", "dur": 100 - st["swings"]},
+                "inventory": {"axe": 1, "log": st["log"]},
+                "choppable_trees": [] if fallen else [evergreen],
+                "nearby": [{"prefab": "log", "x": 30.4, "z": 0.0, "dist": 0.4}]
+                if fallen else [],
+            }
+
+        walk = _WoodWalk()
+        skill = self._skill(snap, state, read_fast, read_full, walk=walk)
+        result = skill.execute(dict(snap))
+        self.assertTrue(result.ok, result)
+        self.assertEqual(state["log"], 1)
+        # 只朝 30 格外的常青树走，两棵多枝树一下都不砍。
+        self.assertEqual(walk.calls[0], (30.0, 0.0))
+        self.assertNotIn((2.0, 0.0), walk.calls)
+        self.assertNotIn((-2.0, 0.0), walk.calls)
+
+        # 视野里只有多枝树：一下都不砍，宁可漫游找真林子也不烧斧头。
+        only_twiggy = dict(snap)
+        only_twiggy["choppable_trees"] = [twiggy, twiggy_build]
+        state2 = {"swings": 0, "log": 0}
+        walk2 = _WoodWalk()
+        skill2 = self._skill(only_twiggy, state2, read_fast, read_full, walk=walk2)
+        skill2.execute(dict(only_twiggy))
+        self.assertEqual(state2["swings"], 0)
+        self.assertNotIn((2.0, 0.0), walk2.calls)
+        self.assertNotIn((-2.0, 0.0), walk2.calls)
+
     def test_woodcut_skips_trees_near_nest_and_monster(self):
         near_cocoon = _tree(1, 2, 0)
         near_spider = _tree(2, -2, 0)
@@ -5132,6 +5244,50 @@ class PlanBSpiderWoodcutTests(unittest.TestCase):
         self.assertEqual(got_low.reflex.action, "escape_home")
         self.assertEqual(len(escape_low.calls), 1)
         self.assertIn("hp=55", got_low.reflex.reason)
+
+    def test_harvest_forest_light_drop_with_clean_view_does_not_escape_home(self):
+        """Phase 7a：-10 + 满血 + 视野干净 0 怪，只收这一刀，不跑 3 分钟回家。"""
+        trees = [_tree(1, 2, 0), _tree(2, 3, 0)]
+        clean = _World(_sandbox(
+            hp=130,
+            choppable_trees=list(trees),
+            # 视野读到了东西（非空 nearby），但里面没有活怪。
+            nearby=[_unit(90, "sapling", 1, 1, 1.0)],
+            inventory={"axe": 1, "log": 0, "twigs": 10, "flint": 10, "cutgrass": 10},
+        ))
+        calls = {"n": 0}
+
+        def wood_fn(snap=None, **kwargs):
+            calls["n"] += 1
+            return _res(
+                False, "UNDER_ATTACK", "砍树途中掉血/低血(hp=130)，立刻中断保命",
+                delta={"swings": 5, "hp": 130, "hp_drop": 10},
+            )
+
+        escape = _FnSkill(name="escape_home")
+        cb, _hip = _cb(
+            clean, {"woodcut": _FnSkill(wood_fn, "woodcut"), "escape_home": escape},
+        )
+        got = cb.harvest_forest(target_logs=40, max_trees=5)
+        # 轻伤无怪：脊髓不接管，绝不点回家（这正是实机 ~35 分钟的假逃跑损耗）。
+        self.assertIsNone(got.reflex)
+        self.assertEqual(escape.calls, [])
+        self.assertEqual(calls["n"], 1)
+
+        # 同样 -10 但视野全盲：照旧立刻回家。
+        blind = _World(_sandbox(
+            hp=130,
+            choppable_trees=list(trees),
+            inventory={"axe": 1, "log": 0, "twigs": 10, "flint": 10, "cutgrass": 10},
+        ))
+        escape_blind = _FnSkill(name="escape_home")
+        cb_blind, _hip2 = _cb(
+            blind,
+            {"woodcut": _FnSkill(wood_fn, "woodcut"), "escape_home": escape_blind},
+        )
+        got_blind = cb_blind.harvest_forest(target_logs=40, max_trees=5)
+        self.assertEqual(got_blind.reflex.action, "escape_home")
+        self.assertEqual(len(escape_blind.calls), 1)
 
     def test_woodcut_max_batches_picks_ground_logs_then_timeout(self):
         target = _tree(1, 3, 0)
@@ -6637,7 +6793,7 @@ class WoodcutFallenLogWaitTests(unittest.TestCase):
 
     def _rig(self):
         state = {
-            "swings": 0, "log": 0, "pinecone_picks": 0,
+            "swings": 0, "log": 0, "pinecone_picks": 0, "extra_taps": 0,
             "nearby_reads": 0, "logs_on_ground": False,
         }
         moves = []
@@ -6646,10 +6802,14 @@ class WoodcutFallenLogWaitTests(unittest.TestCase):
             if (x, y) == (1904, 660):
                 state["swings"] += 1
             elif (x, y) == (1980, 845):
-                if state["logs_on_ground"]:
+                if not state["logs_on_ground"]:
+                    state["pinecone_picks"] += 1
+                elif state["log"] == 0:
                     state["log"] += 1
                 else:
-                    state["pinecone_picks"] += 1
+                    # 圆木已进包。旁边松果/树桩在 2 格内时，Phase 7a 会为这堆
+                    # 原木补点第 2 下交互防焦点被抢；这一下在真机上落到松果。
+                    state["extra_taps"] += 1
 
         def read_fast():
             # 真机快门快照：没有 equipped / axe_dur，也没有 nearby。
@@ -6720,6 +6880,8 @@ class WoodcutFallenLogWaitTests(unittest.TestCase):
         self.assertEqual(state["log"], 1)
         # 落地前那一帧没去点松果；等动画落地后重读视野，走近 0.9 格再捡。
         self.assertEqual(state["pinecone_picks"], 0)
+        # 这堆原木 2 格内有松果/树桩：捡木时补点第 2 下，防交互焦点被抢。
+        self.assertEqual(state["extra_taps"], 1)
         self.assertGreaterEqual(state["nearby_reads"], 2)
         self.assertEqual(moves[-1], 0.9)
 
@@ -6825,6 +6987,87 @@ class HarvestFailsDigStumpsTests(unittest.TestCase):
         self.assertTrue(callable(wood.digs[0]["reflex"]))
         self.assertEqual(got.delta["stumps_dug"], 2)
         self.assertEqual(got.delta["log"], 5)
+
+
+class HarvestZeroLogContinuesTests(unittest.TestCase):
+    """Phase 7a：一棵树 0 原木 ≠ 这片林子没树。
+
+    实机 8 次「树倒了但背包圆木没有增加」都因为松果/树桩抢了交互焦点，
+    旧逻辑连着两次就收队，把旁边七八棵活树一起丢掉。现在只砍倒没捡到不算
+    死路：刷一次视野接着砍下一棵，连着 2 棵 0 木才按原逻辑停。
+    """
+
+    def _rig(self, trees, chop_fn):
+        snap = _sandbox(
+            choppable_trees=list(trees),
+            inventory={
+                "axe": 1, "shovel": 1, "log": 0,
+                "twigs": 20, "flint": 20, "cutgrass": 20,
+            },
+        )
+        wood = _FnSkill(chop_fn, "woodcut")
+        cb, _hip = _cb(_World(snap), {"woodcut": wood})
+        return cb, wood, snap
+
+    def test_single_zero_log_tree_keeps_chopping_next_tree(self):
+        trees = [_tree(1, 2.0, 0.0), _tree(2, 3.0, 0.0), _tree(3, 4.0, 0.0)]
+        calls = {"n": 0}
+
+        def chop(snap=None, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # 第 1 棵砍倒了，松果抢焦点，原木一根没进包。
+                snap["choppable_trees"] = trees[1:]
+                return _res(ok=False, code="NO_TARGET",
+                            reason="树倒了但背包圆木没有增加")
+            snap["choppable_trees"] = []
+            inv = snap.setdefault("inventory", {})
+            inv["log"] = int(inv.get("log") or 0) + 2
+            return _res(reason="砍倒并捡木 +2", delta={"log": 2})
+
+        cb, wood, snap = self._rig(trees, chop)
+        # max_trees=2：第 1 棵 0 木后接着砍第 2 棵，砍完正好用完本轮额度。
+        got = cb.harvest_forest(target_logs=40, max_trees=2)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.stop_reason, "DONE")
+        self.assertEqual(calls["n"], 2)          # 第 2 棵照砍，没被第 1 棵打断
+        self.assertEqual(got.delta["trees"], 1)
+        self.assertEqual(got.delta["log"], 2)
+
+    def test_two_zero_log_trees_in_a_row_stop_the_round(self):
+        trees = [_tree(1, 2.0, 0.0), _tree(2, 3.0, 0.0), _tree(3, 4.0, 0.0)]
+        calls = {"n": 0}
+
+        def chop(snap=None, **kwargs):
+            calls["n"] += 1
+            snap["choppable_trees"] = trees[calls["n"]:]
+            return _res(ok=False, code="NO_TARGET",
+                        reason="树倒了但背包圆木没有增加")
+
+        cb, wood, snap = self._rig(trees, chop)
+        got = cb.harvest_forest(target_logs=40, max_trees=3)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.stop_reason, "NO_TARGET")
+        # 连续 2 棵 0 木才停：第 3 棵不再试。
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(got.delta["trees"], 0)
+
+    def test_timeout_zero_log_is_still_two_fails(self):
+        """TIMEOUT 版「树倒了但背包圆木没有增加」不享受轻放行。"""
+        trees = [_tree(1, 2.0, 0.0), _tree(2, 3.0, 0.0)]
+        calls = {"n": 0}
+
+        def chop(snap=None, **kwargs):
+            calls["n"] += 1
+            snap["choppable_trees"] = trees[calls["n"]:]
+            return _res(ok=False, code="TIMEOUT",
+                        reason="树倒了但背包圆木没有增加")
+
+        cb, wood, snap = self._rig(trees, chop)
+        got = cb.harvest_forest(target_logs=40, max_trees=3)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.stop_reason, "BLOCKED")
+        self.assertEqual(calls["n"], 2)
 
 
 class UrgentEscapeTests(unittest.TestCase):
@@ -9523,6 +9766,53 @@ class Phase5TechFillWarehouseTests(unittest.TestCase):
         )
         plan = cortex.fallback_plan(sandbox, hip)
         self.assertEqual([s["tool"] for s in plan["plan"]], ["harvest_forest"])
+
+    def test_harvest_step_big_batch_only_in_fill_modes_with_room(self):
+        """Phase 7a：满仓模式仓空充足时一趟至少 80 根 / 16 棵，残组仍 20 / 8。"""
+        for mode in ("fill_warehouse", "tech_and_fill_warehouse"):
+            hip = hippocampus.Hippocampus(path=False)
+            hip.set_goal(mode, 640, batch_logs=40)
+            if mode == "tech_and_fill_warehouse":
+                hip.mark_science_built(True)
+            args = cortex._harvest_step(hip)["args"]
+            self.assertEqual(args["target_logs"], 80, mode)
+            self.assertEqual(args["max_trees"], 16, mode)
+            self.assertTrue(args["dig_stumps"] and args["sweep"])
+
+        # 默认满仓目标 batch=140：只往上抬，绝不把已定目标压到 80 以下。
+        wide = hippocampus.Hippocampus(path=False)
+        wide.set_goal("fill_warehouse", 640, batch_logs=140)
+        args = cortex._harvest_step(wide)["args"]
+        self.assertEqual(args["target_logs"], 140)
+        self.assertEqual(args["max_trees"], 16)
+
+        # 仓库只剩 1~3 格：不放大，回到原来的 8 棵小批量。
+        tight = hippocampus.Hippocampus(path=False)
+        tight.set_goal("fill_warehouse", 640, batch_logs=40)
+        tight.update_warehouse_state(58, 60, 2, log_partial=False)
+        args = cortex._harvest_step(tight)["args"]
+        self.assertEqual(args["target_logs"], 40)
+        self.assertEqual(args["max_trees"], 8)
+
+        # 残组收尾（60/60 + 有残组原木）：仍是一趟 20 / 8。
+        partial = hippocampus.Hippocampus(path=False)
+        partial.set_goal("fill_warehouse", 640, batch_logs=140)
+        partial.update_warehouse_state(60, 60, 0, log_partial=True)
+        args = cortex._harvest_step(partial)["args"]
+        self.assertEqual(args["target_logs"], 20)
+        self.assertEqual(args["max_trees"], 8)
+
+        # 旧 logs 目标保持原逻辑：40 目标就是 40，不受满仓批量影响。
+        logs = hippocampus.Hippocampus(path=False)
+        logs.set_goal("wood_2_stacks", 40, batch_logs=40)
+        args = cortex._harvest_step(logs)["args"]
+        self.assertEqual(args["target_logs"], 40)
+        self.assertEqual(args["max_trees"], 8)
+
+        # SYSTEM_PROMPT 里要明确写出「仓空充足就派 60~80 / 12~16」。
+        text = cortex.SYSTEM_PROMPT
+        self.assertIn("target_logs=60~80", text)
+        self.assertIn("max_trees=12~16", text)
 
     def test_cortex_new_macros_and_prompt(self):
         self.assertIn("mine_boulders", cortex.MACRO_NAMES)

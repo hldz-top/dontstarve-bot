@@ -217,6 +217,40 @@ class TallbirdEnginePrefab(unittest.TestCase):
             {"prefab": "tallbird_egg", "cls": "UnitItem", "actions": [8, 22, 328]}))
 
 
+class WalrusHouseIsNotALivingHostile(unittest.TestCase):
+    """Phase 7a：秋季空海象巢 walrus_house 是静态巢屋，不是活体敌怪。
+
+    实机 225 分钟日志里一小队活体海象没在，静止的空巢仍被 is_hostile 判成怪，
+    触发一次「怪物贴脸 walrus_house@6.387」的假逃跑。活体 walrus 仍必须是怪。
+    """
+
+    def test_walrus_house_is_not_a_living_hostile(self):
+        for name in ("walrus_house", "WALRUS_HOUSE", "walrus_house_build",
+                     "ds_walrus_house_basic"):
+            self.assertFalse(D.is_hostile(name), name)
+        # 活体 walrus / little_walrus / icehound 一个都不能误伤。
+        for name in ("walrus", "walrus_build", "walrus_basic", "ds_walrus_basic",
+                     "icehound", "icehound_build"):
+            self.assertTrue(D.is_hostile(name), name)
+        # 原有的房子/巢穴判定不变：鱼人屋仍是巢穴，猪人屋/兔人屋不是活怪。
+        self.assertTrue(D.is_hostile_nest("mermhouse"))
+        for name in ("mermhouse", "pighouse", "rabbithouse", "home_house"):
+            self.assertFalse(D.is_hostile(name), name)
+        # 海象掉落物照旧不算怪。
+        for name in ("walrus_tusk", "walrushat", "walrushard"):
+            self.assertFalse(D.is_hostile(name), name)
+
+    def test_walrus_house_camp_item_is_not_a_mobile_hostile(self):
+        house = {"prefab": "walrus_house", "cls": "UnitCampItem",
+                 "actions": [6], "dist": 6.4, "x": 6.4, "z": 0.0}
+        # 带攻击码的 UnitCampItem 是巢穴口径，不是会咬人的活怪。
+        self.assertFalse(D.is_hostile_unit(house))
+        self.assertTrue(D.is_hostile_nest_unit(house))
+        walrus = {"prefab": "walrus", "cls": "UnitCreature",
+                  "actions": [6], "dist": 6.4, "x": 6.4, "z": 0.0}
+        self.assertTrue(D.is_hostile_unit(walrus))
+
+
 class MiningAndScience(unittest.TestCase):
     """2026-12-10 实机标定：MINE=10，rock2 是金矿，researchlab 是科学机器。"""
 

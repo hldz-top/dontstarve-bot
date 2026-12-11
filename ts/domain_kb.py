@@ -476,10 +476,12 @@ HOSTILE_PREFIXES = (
 )
 # 前缀对上之后再看尾巴：战利品、装备、蓝图、建筑不是活怪。
 # 没有这一层，walrus_tusk / bearger_fur / houndwhistle 躺在地上也会被当成怪。
+# "_house" 收的是静态巢屋：秋季空海象巢 walrus_house 不咬人，别把房子当活体敌怪。
+# 活体 walrus / little_walrus / icehound 不带 house，仍按活怪处理。
 LOOT_TAIL_KEYS = (
     "_bait", "_fur", "_tusk", "_eyeball", "_hat", "_head", "_tooth", "whistle",
     "sack", "vest", "hard", "chest", "furnace", "_health", "hole", "whip",
-    "blueprint", "gem", "_silk", "_meat", "_gland", "_horn",
+    "blueprint", "gem", "_silk", "_meat", "_gland", "_horn", "_house",
 )
 # 高速追击怪。实测约 10 单位/秒，预警线和禁区半径都要比普通怪提前。
 # 唯一事实来源：脊髓的逃跑距离和小脑的禁区半径都查这一份。

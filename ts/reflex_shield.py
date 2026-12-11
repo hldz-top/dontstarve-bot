@@ -2,6 +2,8 @@
 """0-token 脊髓快反射。只保命，不写回仓、家园休息或任何前置策略。
 
 R0 沙盒痛觉：怪贴脸或低血撤离；突然掉血也算贴脸级危险。
+但轻伤（-10~-19）+ 血还在 110 以上 + 视野完整（nearby 非空）+ 14 格内 0 活怪时
+不撤：守夜结束跨轮残留的一次擦伤不值得 3 分钟回城，重击/盲区/有怪仍秒撤。
 猎犬/猎犬变种/爬行暗影怪这类高速追击的怪，12 格就开始撤，别等它咬上来。
 hp<=0 是幽灵界面，直接 player_dead 停手，不点回家。
 低理智/低饥饿只吃人类安全食物。树枝、草、木头等原料即使配置表标了饥饿值也不吃。
@@ -31,6 +33,11 @@ FAST_HOSTILE_FLEE_DIST = 12.0
 FAST_HOSTILE_PREFABS = domain_kb.FAST_HOSTILE_PREFABS
 # 一次快读就掉这么多血，按贴脸处理，不等 hp 掉到红线。
 ACUTE_HP_DROP = 10
+# 轻伤假逃跑：-10~-19 但血还在 110 以上、视野完整且 14 格内 0 活怪时，
+# 多半是守夜结束跨轮残留的一次小擦伤，3 分钟回城纯属浪费。
+LIGHT_DROP_MAX = 20
+LIGHT_DROP_MIN_HP = 110
+LIGHT_DROP_THREAT_RADIUS = 14.0
 HP_RED = 60
 SANITY_RED = 45
 HUNGER_RED = 25
@@ -99,6 +106,11 @@ class ReflexShield:
             )
         drop = _num(obs.get("hp_drop"))
         acute = drop is not None and drop >= ACUTE_HP_DROP and _in_sandbox(obs)
+        if acute and _is_light_false_alarm(obs, hp, drop):
+            # 轻伤 + 满血 + 视野完整 + 14 格内 0 活怪：这一次掉血不撤回城。
+            # 真被啃（有怪）或看不清（nearby 缺失/空列表）时 acute 保持 True，
+            # 仍按原来的「突发掉血 -N」立刻 escape_home。
+            acute = False
         flee, why, threat_pos = _face(obs)
         # 自卫反杀：只在掉血/贴脸报警时评估，五条硬门槛全过才换矛开打。
         # 未跌破 HP_RED 才评估；hp<=60 连评估都不做，直接撤。
@@ -367,6 +379,82 @@ def _face(obs):
         if d is not None and d <= _flee_limit(u):
             return True, "%s@%s" % (u.get("prefab"), d), _threat_pos(u)
     return False, None, None
+
+
+def _unit_dist(obs, unit):
+    """这条单位的距离。没有 dist 就用 x/z 跟人算，两样都缺返回 None。"""
+    d = _num(unit.get("dist"))
+    if d is not None:
+        return d
+    try:
+        ux, uz = float(unit.get("x")), float(unit.get("z"))
+        pos = obs.get("position") or []
+        px, pz = float(pos[0]), float(pos[2])
+    except (TypeError, ValueError, IndexError):
+        return None
+    return ((ux - px) ** 2 + (uz - pz) ** 2) ** 0.5
+
+
+def _is_threat_row(unit, from_hostiles):
+    """这一行算不算活体敌怪。
+
+    hostiles 是上游已经过滤过的敌怪表：没有 prefab 的旧匿名敌怪仍算敌怪，
+    带名字但 domain_kb 判成中立/巢穴/掉落物的跳过。
+
+    nearby 是整张视野，真机 `read_states(units=True)` 里混着玩家自己、地皮、
+    装饰这类 prefab 为 None 或 "" 的无名实体（dist 常常 <5）。它们必须跳过：
+    否则「14 格内无名 1.0 格活怪」永远成立，轻伤放行在真机上等于没写。
+    """
+    if not from_hostiles:
+        return _known_hostile(unit)
+    if not unit.get("prefab"):
+        return True
+    return _known_hostile(unit)
+
+
+def _has_hostile_within(obs, radius):
+    """radius 格内有没有活怪。hostiles 与 nearby 都算，但口径不同。
+
+    距离读不出来时按「在圈内」保守处理：看不见的威胁一律不放行。
+    静态巢穴/掉落物由 domain_kb 判成非活怪，不在这里拦人；nearby 里的无名
+    场景实体（prefab 缺失/为空）同样不算活怪。
+    """
+    limit = _num(radius)
+    if limit is None:
+        limit = LIGHT_DROP_THREAT_RADIUS
+    for key in ("hostiles", "nearby"):
+        rows = obs.get(key) if isinstance(obs, dict) else None
+        if not isinstance(rows, (list, tuple)):
+            continue
+        from_hostiles = key == "hostiles"
+        for unit in rows:
+            if not isinstance(unit, dict):
+                continue
+            if not _is_threat_row(unit, from_hostiles):
+                continue
+            dist = _unit_dist(obs, unit)
+            if dist is None or dist <= limit:
+                return True
+    return False
+
+
+def _is_light_false_alarm(obs, hp, drop):
+    """这一下轻伤是不是无怪假警报。只有四条全满足才跳过这次 escape_home。
+
+    1) 10 <= hp_drop < 20：重击（>=20）永远按贴脸处理；
+    2) hp >= 110：血线还不低，掉这一下不是要命；
+    3) nearby 是非空列表：视野读到了东西，不是盲区；
+    4) 14 格内 0 活怪：hostiles 为空或全部在 14 格外。
+    夜间守夜结束跨轮残留的一次 -10 擦伤就走这条放行。
+    """
+    if drop is None or drop < ACUTE_HP_DROP or drop >= LIGHT_DROP_MAX:
+        return False
+    if hp is None or hp < LIGHT_DROP_MIN_HP:
+        return False
+    nearby = obs.get("nearby")
+    if not isinstance(nearby, list) or not nearby:
+        return False
+    return not _has_hostile_within(obs, LIGHT_DROP_THREAT_RADIUS)
 
 
 def _threat_pos(unit):

@@ -39,6 +39,13 @@ _HIGH_AXE_DUR = 20.0
 _FILL_MODES = ("fill_warehouse", "tech_and_fill_warehouse")
 # 满仓只差残组时，一趟沙盒最多带这么多原木回来补满（残组最多缺 19 根）。
 _ENDGAME_TRIP_LOGS = 20
+# 仓库空位充足时的单趟批量：80 根原木正好 4 组，16 棵树够装满一包，
+# 靠 bag_free_slots<=2 满包自然回城，少跑几趟切图 + 家园整备。
+_FILL_TRIP_LOGS = 80
+_FILL_TRIP_TREES = 16
+# 仓库至少还剩这么多格才值得放大单趟。只剩 1~3 格时多砍的木头没处放。
+_FILL_TRIP_MIN_FREE = 4
+_ENDGAME_TRIP_TREES = 8
 _DROP_KEYS = {
     "nearby", "visited_cells", "blocked_cells", "inventory_items",
     "equipped_items", "hotbar_items", "choppable_trees", "diggable_stumps",
@@ -65,7 +72,7 @@ SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思�
 - travel: {"dest":"sandbox"|"home"}。在家园要执行沙盒宏，第 1 步必须是 travel({"dest":"sandbox"})。在沙盒要回仓，第 1 步必须是 travel({"dest":"home"})。
 - home_pitstop: {"deposit_logs":true,"clear_junk":true,"rest":true}。仅 scene="home"。
 - explore_and_replenish: {"mode":"replenish"|"forest","focus":["cutgrass","twigs","flint"],"max_steps":8}。仅 scene="sandbox"。
-- harvest_forest: {"target_logs":40,"dig_stumps":true,"sweep":true,"max_trees":8}。仅 scene="sandbox"。
+- harvest_forest: {"target_logs":40,"dig_stumps":true,"sweep":true,"max_trees":8}。仅 scene="sandbox"。仓库空位充足（warehouse_free_slots ≥ 4 或读不到）时尽量派 target_logs=60~80、max_trees=12~16，满包（bag_free_slots≤2）再回城，少跑低效往返；仓库只剩 1~3 格才按小批量派。target_logs 必须大于随身已带原木数，否则宏会在循环头立刻 BATCH_REACHED 空转。
 - goto_landmark: {"xy":{"x":0,"z":0},"sweep":true}。仅 scene="sandbox"。
 - craft_gear: {"items":["axe"|"torch"|"shovel"|"spear"|"armorwood"|"pickaxe"]}。家园和沙盒都可以，背包原料够才造。
 - mine_boulders: {"target_gold":4,"target_rocks":6,"max_rocks":6,"prefer_gold":true}。仅 scene="sandbox"。缺鹤嘴锄会自动造；视野没矿会自己探路找矿区。
@@ -476,12 +483,36 @@ def _need_logs(hippocampus):
     return 8
 
 
+def _fill_trip_big(hippocampus):
+    """这一趟要不要按满包批量派（80 原木 / 16 棵树）。
+
+    只在满仓/科技满仓模式的正常推进段放大：残组收尾仍是一趟 20；
+    仓库空位读不到按充足算，读到 1~3 格则不放大，别砍没处放的木头。
+    """
+    if _goal_mode(hippocampus) not in _FILL_MODES:
+        return False
+    if _partial_endgame_goal(hippocampus):
+        return False
+    raw = _goal(hippocampus).get("warehouse_free_slots")
+    if raw is None:
+        return True
+    return _as_int(raw, -1) < 0 or _as_int(raw, -1) >= _FILL_TRIP_MIN_FREE
+
+
 def _harvest_step(hippocampus):
+    # 单趟派单：满仓模式仓空充足时至少按 80 根 / 16 棵派，靠满包自然回城。
+    # 只往上抬、不压低 _need_logs 的原值：目标一旦低于随身已带原木，
+    # harvest_forest 会在循环头立刻 BATCH_REACHED，皮层原地派单空转。
+    target_logs = _need_logs(hippocampus)
+    max_trees = _ENDGAME_TRIP_TREES
+    if _fill_trip_big(hippocampus):
+        target_logs = max(target_logs, _FILL_TRIP_LOGS)
+        max_trees = _FILL_TRIP_TREES
     return _step("harvest_forest", {
-        "target_logs": _need_logs(hippocampus),
+        "target_logs": target_logs,
         "dig_stumps": True,
         "sweep": True,
-        "max_trees": 8,
+        "max_trees": max_trees,
     })
 
 

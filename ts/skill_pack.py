@@ -63,6 +63,9 @@ WOOD_HP_DROP = 10.0
 # 树倒后倒地动画约 0.9s 才把圆木吐到地上。这之前视野里只有松果，
 # 急着捡会先点松果，然后误判「树倒了但背包圆木没有增加」。
 WOOD_LOG_FALL_S = 0.9
+# 砍倒却一根原木都没进包时的固定文案（多半是松果/树桩抢走交互焦点）。
+# 小脑靠这句话判「这棵树是白砍的，不是这片林子没树」，跨模块共用同一份。
+WOOD_ZERO_LOG_REASON = "树倒了但背包圆木没有增加"
 
 
 def _res(ok, code, reason, retryable, delta=None, t0=None, next_panel=None):
@@ -2109,6 +2112,11 @@ class WoodcutSkill:
             _tap(self.tap_fn, interact_at)
             # swing_sleep==0 是离线单测，不睡。真机默认 0.65，捡木间隔 0.35。
             if self.swing_sleep:
+                if self._litter_near(full, lg):
+                    # 这堆原木 2 格内有松果/树枝/树桩：第 1 下可能被抢走焦点，
+                    # 隔 0.3s 补第 2 下，别让「树倒了但圆木没增加」白砍一棵树。
+                    time.sleep(0.3)
+                    _tap(self.tap_fn, interact_at)
                 time.sleep(0.35)
         after = None
         if self.read_inv_fn is not None:
@@ -2160,7 +2168,7 @@ class WoodcutSkill:
                 )
             return _res(False, "TIMEOUT", "砍到上限树还在", True,
                         delta={"swings": swings}, t0=t0)
-        reason = "砍倒并捡木 +%s" % delta_log if delta_log > 0 else "树倒了但背包圆木没有增加"
+        reason = "砍倒并捡木 +%s" % delta_log if delta_log > 0 else WOOD_ZERO_LOG_REASON
         if stumps_dug > 0 and delta_log > 0:
             reason = "砍倒挖根并捡木 +%s" % delta_log
         return _res(
@@ -2506,6 +2514,10 @@ class WoodcutSkill:
                 continue
             if not D.is_choppable_tree(u):
                 continue
+            # 多枝树 twiggy 只掉树枝不掉原木：砍它等于白烧斧头耐久。
+            # 只在这里跳过，domain_kb.is_choppable_tree 保持原样（它是「能砍」不是「值得砍」）。
+            if "twiggy" in str(u.get("prefab") or "").lower():
+                continue
             uid = _uid(u)
             exp = self.blacklist.get(uid)
             if exp is not None and now < exp:
@@ -2558,6 +2570,33 @@ class WoodcutSkill:
             rows.append((rank, u))
         rows.sort(key=lambda r: r[0])
         return [u for _d, u in rows[:8]]
+
+    def _litter_near(self, full, log_unit, radius=2.0):
+        """这堆原木 radius 格内有没有别的掉落物（松果/树枝/树桩）。
+
+        真机交互焦点是一堆里随机锁一个：站着捡木时旁边的松果会把第一下抢走，
+        delta_log 就变成 0。有杂物贴着就补点第 2 下交互，别只赌一次。
+        距离都读不出来时按「没有杂物」处理，不凭猜补点。
+        """
+        lz = _xyz(log_unit)
+        if lz is None:
+            return False
+        try:
+            limit = float(radius)
+        except (TypeError, ValueError):
+            limit = 2.0
+        for u in (full or {}).get("nearby") or []:
+            if not isinstance(u, dict):
+                continue
+            if str(u.get("prefab") or "").lower() == "log":
+                continue
+            uz = _xyz(u)
+            if uz is None:
+                continue
+            d = _xz_dist(lz, uz)
+            if d is not None and d <= limit:
+                return True
+        return False
 
     def _fast(self):
         if not self.read_fast_fn:
