@@ -797,7 +797,22 @@ def _sandbox_plan(obs, hippocampus, last_result):
         lows = []
     missing_axe = (not has_axe) and (twigs < 1 or flint < 1)
     fruitless = _fruitless_waterline(last_result)
-    if missing_axe or (lows and not fruitless):
+    # Run #42 实机：草只差 1 根（9/10）、火把够用（2 根，或 1 根 + 草 ≥4）、
+    # 斧头在手上、视野/海马体又有树可砍时，别为了补这一根草派专程漫游的
+    # explore_and_replenish（真机曾为此 25 分钟一棵树没砍，一路逛进猎犬冢）。
+    # 直接落到下面的 harvest_forest / goto_landmark：两者都带 sweep=True，
+    # 砍树路上顺手就把草补了。其余补料条件保持原样，零回归。
+    torch_cnt = _carried_torch_count(obs)
+    torch_ok = torch_cnt >= 2 or (torch_cnt >= 1 and grass >= 4)
+    grass_only = lows == ["cutgrass"]
+    chop_ready = _tree_count(obs) >= 1 or (
+        _nearest_forest(hippocampus, _pos(obs)) is not None
+        and not _goto_blocked(last_result)
+    )
+    grass_pass_through = (
+        has_axe and not missing_axe and grass_only and torch_ok and chop_ready
+    )
+    if (missing_axe or (lows and not fruitless)) and not grass_pass_through:
         focus = list(lows)
         if missing_axe:
             for name, have in (("flint", flint), ("twigs", twigs)):

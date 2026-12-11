@@ -38,6 +38,10 @@ FIGHT_HP_MIN = 85
 FIGHT_FLEE_HP = 65.0
 FIGHT_MAX_HOSTILES = 2
 FIGHT_RADIUS = 12.0
+# 猎犬冢周围这个半径内禁止站桩反杀：巢穴会持续刷增援，站旁边打一只猎犬
+# 会被后续援军围死（Run #19 实机在矿区 houndmound 旁连咬 -60 暴毙）。
+HOUNDMOUND_SAFE_RADIUS = 24.0
+_HOUNDMOUND_NAMES = ("houndmound", "hound_mound")
 FIGHT_MAX_SWINGS = 30
 FIGHT_SWING_SLEEP = 0.45
 FIGHT_CHECK_EVERY = 3
@@ -347,6 +351,45 @@ def _owns_armor(obs):
     return False
 
 
+def _is_houndmound(unit):
+    """这只 nearby 条目是不是猎犬冢。引擎前后缀剥完再按两种写法兜底匹配。"""
+    if not isinstance(unit, dict):
+        return False
+    raw = str(unit.get("prefab") or unit.get("name") or "").strip().lower()
+    if not raw:
+        return False
+    stem = domain_kb.engine_prefab(raw)
+    if stem in _HOUNDMOUND_NAMES:
+        return True
+    return any(name in stem or name in raw for name in _HOUNDMOUND_NAMES)
+
+
+def _has_houndmound_near(obs, radius=HOUNDMOUND_SAFE_RADIUS):
+    """附近（默认 24 格）有没有猎犬冢。
+
+    猎犬冢会持续刷增援，站在旁边反杀一只猎犬会被后续援军围死（Run #19 实机
+    被连咬 -60 暴毙）。所以只要视线里出现猎犬冢，就别站桩开打。
+    距离优先用 dist，其次按玩家与巢穴 XZ 算；两样都读不到时，出现在 nearby
+    里即视为危险（宁可多撤一次，也不赌它其实很远）。
+    """
+    if not isinstance(obs, dict):
+        return False
+    try:
+        limit = float(radius)
+    except (TypeError, ValueError):
+        limit = HOUNDMOUND_SAFE_RADIUS
+    rows = obs.get("nearby")
+    if not isinstance(rows, (list, tuple)):
+        return False
+    for unit in rows:
+        if not _is_houndmound(unit):
+            continue
+        dist = _unit_dist(obs, unit)
+        if dist is None or dist <= limit + 1e-6:
+            return True
+    return False
+
+
 def evaluate_combat_gate(obs, hp, attack_ready=True):
     """五重安全硬门槛。全过返回 (active, why)，缺一条返回 None（调用方回退躲避撤离）。
 
@@ -355,7 +398,12 @@ def evaluate_combat_gate(obs, hp, attack_ready=True):
     3. 随身有长矛，且木甲/草甲已穿上或随身带着；
     4. 时间相位明确是 day/dusk（黑夜/临夜/None/unknown 一律不打，绝不熄火换矛）；
     5. 12 格内活跃敌怪 1~2 只，且每只都是猎犬系（混入树精/蜘蛛/角蛙/Boss 一律不打）。
+
+    另有一条否决项：24 格内出现猎犬冢一律不打 —— 巢穴会刷增援，在冢旁站桩反杀
+    必被后续援军围死（Run #19 实机被连咬 -60 暴毙）。
     """
+    if _has_houndmound_near(obs, HOUNDMOUND_SAFE_RADIUS):
+        return None
     if not attack_ready:
         return None
     if hp is None or hp < FIGHT_HP_MIN:
@@ -621,7 +669,8 @@ class CombatSkill:
 
     只有脊髓 R0 已经判过「五重门槛全过」时才会被点名。这里再守一层：
     攻击键未验证、没有护甲可穿、换矛失败、血掉到 65、临夜入夜、增援成 3 只以上、
-    冒出树精/蜘蛛/角蛙/触手/暗影怪/Boss、30 刀没清完 —— 一律返回 FLEE_ABORT 让小脑回家。
+    冒出树精/蜘蛛/角蛙/触手/暗影怪/Boss、靠近猎犬冢、30 刀没清完 —— 一律返回
+    FLEE_ABORT 让小脑回家。
     """
 
     name = "fight_hostile"
@@ -710,6 +759,13 @@ class CombatSkill:
             if not isinstance(view, dict):
                 # 视野读不到不能当成清空：继续按刀数打，刀数用完会熔断撤离。
                 continue
+            if _has_houndmound_near(view, HOUNDMOUND_SAFE_RADIUS):
+                # 打着打着走进猎犬冢刷怪范围：别等增援成型，立刻脱战回家。
+                return _res(
+                    False, "FLEE_ABORT",
+                    "战斗中靠近猎犬冢(≤%s格)，熔断撤离" % _fmt_num(HOUNDMOUND_SAFE_RADIUS),
+                    False, delta={"swings": swings}, t0=t0,
+                )
             active = active_hostiles(view)
             if not active:
                 if _view_has_units(view):

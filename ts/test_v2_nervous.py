@@ -2319,6 +2319,97 @@ class CortexTests(unittest.TestCase):
         self.assertEqual(bad.timeout, 25.0)
 
 
+class SandboxGrassNineTorchTests(unittest.TestCase):
+    """Run #42：草只差 1 根（9/10）且火把够时，别再派专程漫游补草。
+
+    真机曾为补最后一根草 explore_and_replenish 逛 25 分钟一棵树没砍。有树可砍时
+    应直接落到 harvest_forest / goto_landmark（sweep=True 顺手补草）。
+    """
+
+    def _hip(self, forests=()):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        for pos, count in forests:
+            hip.record_forest(pos, count, now=100)
+        return hip
+
+    def _obs(self, trees=(1,), **over):
+        inv = {"axe": 1, "shovel": 1, "torch": 2, "cutgrass": 9,
+               "twigs": 20, "flint": 20, "log": 0}
+        inv.update(over.pop("inventory", {}))
+        return _sandbox(
+            inventory=inv,
+            choppable_trees=[_tree(uid, uid, 1) for uid in trees],
+            equipped={"prefab": "axe", "dur": 40},
+            bag_free_slots=8,
+            **over
+        )
+
+    def _plan(self, obs, hip=None, last_result=None):
+        got = cortex.fallback_plan(obs, hip or self._hip(), last_result)
+        return [step["tool"] for step in got["plan"]], got["plan"]
+
+    def test_grass_nine_two_torches_chops_instead_of_wandering(self):
+        tools, plan = self._plan(self._obs(inventory={"torch": 2, "cutgrass": 9}))
+        self.assertEqual(tools[0], "harvest_forest", plan)
+        self.assertNotIn("explore_and_replenish", tools)
+        self.assertTrue(plan[0]["args"].get("sweep"))
+
+    def test_grass_five_one_torch_chops_instead_of_wandering(self):
+        tools, plan = self._plan(self._obs(inventory={"torch": 1, "cutgrass": 5}))
+        self.assertEqual(tools[0], "harvest_forest", plan)
+        self.assertNotIn("explore_and_replenish", tools)
+        self.assertTrue(plan[0]["args"].get("sweep"))
+
+    def test_known_forest_goes_goto_with_sweep_when_view_has_no_tree(self):
+        hip = self._hip(forests=(([10, 0, 20], 5),))
+        tools, plan = self._plan(self._obs(trees=()), hip=hip)
+        self.assertEqual(tools[0], "goto_landmark", plan)
+        self.assertEqual(plan[0]["args"]["xy"]["x"], 10)
+        self.assertTrue(plan[0]["args"].get("sweep"))
+        self.assertNotIn("explore_and_replenish", tools)
+
+    def test_grass_two_one_torch_still_replenishes_grass(self):
+        tools, plan = self._plan(self._obs(inventory={"torch": 1, "cutgrass": 2}))
+        self.assertEqual(tools, ["explore_and_replenish"], plan)
+        self.assertEqual(plan[0]["args"]["mode"], "replenish")
+        self.assertIn("cutgrass", plan[0]["args"]["focus"])
+
+    def test_no_torch_still_keeps_old_replenish(self):
+        # 草只有 1 根，连现场造火把都不够：不跳过补料，仍专程补草。
+        tools, plan = self._plan(self._obs(inventory={"torch": 0, "cutgrass": 1}))
+        self.assertEqual(tools, ["explore_and_replenish"], plan)
+        self.assertEqual(plan[0]["args"]["mode"], "replenish")
+        self.assertIn("cutgrass", plan[0]["args"]["focus"])
+
+    def test_twigs_or_flint_shortage_still_replenishes(self):
+        for inv, want in (
+            ({"torch": 2, "cutgrass": 9, "twigs": 5}, "twigs"),
+            ({"torch": 2, "cutgrass": 9, "flint": 1}, "flint"),
+        ):
+            tools, plan = self._plan(self._obs(inventory=inv))
+            self.assertEqual(tools, ["explore_and_replenish"], (inv, plan))
+            self.assertEqual(plan[0]["args"]["mode"], "replenish", inv)
+            self.assertIn(want, plan[0]["args"]["focus"], inv)
+
+    def test_no_tree_and_no_known_forest_keeps_old_replenish(self):
+        # 火把再足，视野没树、海马体也没已知树林时，还是原来的补料路径。
+        tools, plan = self._plan(self._obs(trees=(), inventory={"torch": 2}))
+        self.assertEqual(tools, ["explore_and_replenish"], plan)
+        self.assertEqual(plan[0]["args"]["mode"], "replenish")
+        self.assertIn("cutgrass", plan[0]["args"]["focus"])
+
+    def test_blocked_goto_does_not_pass_through(self):
+        # 最近树林上次已经 BLOCKED：有树可砍这个前提不成立，别假装能砍。
+        hip = self._hip(forests=(([10, 0, 20], 5),))
+        tools, plan = self._plan(
+            self._obs(trees=(), inventory={"torch": 2}), hip=hip,
+            last_result={"tool": "goto_landmark", "stop": "BLOCKED"},
+        )
+        self.assertEqual(tools, ["explore_and_replenish"], plan)
+        self.assertEqual(plan[0]["args"]["mode"], "replenish")
+
+
 class _SimWorld(object):
     """0 斧家园残局。采集靠小脑顺手采的 +1，砍树和昼夜由这里推进。"""
 

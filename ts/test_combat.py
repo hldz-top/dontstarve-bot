@@ -203,6 +203,51 @@ class EvaluateCombatGateTests(unittest.TestCase):
         self.assertEqual(spider.action, "escape_home")
 
 
+class HoundmoundGateTests(unittest.TestCase):
+    """猎犬冢旁边不许站桩反杀：巢穴会刷增援，站旁边打一只会被围死。"""
+
+    def test_single_hound_next_to_houndmound_is_refused(self):
+        obs = _combat_obs(
+            hostiles=[_unit("hound", 6.0, 4.0, 3.0, uid=1)],
+            nearby=[{"prefab": "houndmound", "cls": "UnitCampItem",
+                     "actions": [6], "dist": 15.0}],
+        )
+        self.assertIsNone(combat.evaluate_combat_gate(obs, 140))
+
+    def test_houndmound_at_radius_edge_is_refused(self):
+        for dist in (0.0, 15.0, combat.HOUNDMOUND_SAFE_RADIUS):
+            obs = _combat_obs(
+                nearby=[_unit("houndmound", dist, uid=3)],
+            )
+            self.assertIsNone(combat.evaluate_combat_gate(obs, 140), dist)
+
+    def test_far_houndmound_still_allows_self_defense(self):
+        obs = _combat_obs(
+            nearby=[_unit("houndmound", combat.HOUNDMOUND_SAFE_RADIUS + 10.0, uid=3)],
+        )
+        self.assertIsNotNone(combat.evaluate_combat_gate(obs, 140))
+
+    def test_engine_suffix_and_underscore_names_are_recognized(self):
+        for prefab in ("ds_hound_mound_build", "HOUND_MOUND", "houndmound"):
+            obs = _combat_obs(nearby=[_unit(prefab, 12.0, uid=3)])
+            self.assertIsNone(combat.evaluate_combat_gate(obs, 140), prefab)
+
+    def test_no_dist_uses_xz_and_blind_entry_counts_as_danger(self):
+        obs = _combat_obs(
+            position=[0.0, 0.0, 0.0],
+            nearby=[{"prefab": "houndmound", "x": 20.0, "z": 0.0}],
+        )
+        self.assertIsNone(combat.evaluate_combat_gate(obs, 140))
+        far = _combat_obs(
+            position=[0.0, 0.0, 0.0],
+            nearby=[{"prefab": "houndmound", "x": 40.0, "z": 0.0}],
+        )
+        self.assertIsNotNone(combat.evaluate_combat_gate(far, 140))
+        # dist 和坐标都读不到：出现在 nearby 里就按危险处理。
+        blind = _combat_obs(nearby=[{"prefab": "houndmound"}])
+        self.assertIsNone(combat.evaluate_combat_gate(blind, 140))
+
+
 class ShouldUrgentEscapeTests(unittest.TestCase):
     """逃跑分级：12 格内高速怪绝不徒步赛跑；盲掉血中轻伤原地读条，重击才先跑 15 格。"""
 
@@ -754,6 +799,24 @@ class CombatSkillTests(unittest.TestCase):
         self.assertFalse(got.ok)
         self.assertEqual(got.code, "FLEE_ABORT")
         self.assertIn("增援或强敌", got.reason)
+
+    def test_houndmound_in_range_aborts_midfight(self):
+        # Run #19 实机：在猎犬冢旁打一只猎犬，巢穴刷增援连咬 -60 暴毙。
+        skill = combat.CombatSkill(
+            tap_fn=lambda x, y: None,
+            read_fast_fn=lambda: {"hp": 140, "time_phase": "day"},
+            read_nearby_fn=lambda: {
+                "position": [0.0, 0.0, 0.0],
+                "hostiles": [{"id": 1, "prefab": "hound", "dist": 5.0}],
+                "nearby": [{"prefab": "houndmound", "dist": 15.0}],
+            },
+            equip_skill=_EquipRecorder(), swing_sleep=0.0,
+        )
+        got = skill.execute(snap=_fight_snap())
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "FLEE_ABORT")
+        self.assertIn("猎犬冢", got.reason)
+        self.assertEqual(got.delta.get("swings"), combat.FIGHT_CHECK_EVERY)
 
     def test_spider_reinforcement_aborts(self):
         skill = combat.CombatSkill(
