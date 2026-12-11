@@ -112,6 +112,16 @@ def _num_val(value):
         return None
 
 
+def _int_val(value, default=None):
+    """安全转 int。None / bool / 非数字一律 default，别让半份读数冒充真实数量。"""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _hp_of(snap):
     """快照里的血量。hp 优先，没有再看 health。读不到就是 None。"""
     if not isinstance(snap, dict):
@@ -701,6 +711,9 @@ CRAFT_CATEGORY = {
     "armorwood": ("craft_tab_gear", "craft_cat_armor", "craft_slot_armorwood"),
     # 科技页→科技第1行是科学机器（金块1+木头4+石头4），2026-12-10 实机点验。
     "researchlab": ("craft_tab_science", "craft_cat_science", "craft_slot_researchlab"),
+    # 科技页→精炼第2行是木板（1 木板 = 4 原木，10 块/叠 = 40 原木/格），
+    # 2026-12-11 实机点验：详情 842/4 并实造 2 块。仓库 2 倍空间压缩靠它。
+    "boards": ("craft_tab_science", "craft_cat_refine", "craft_slot_boards"),
 }
 # 沙盒右列没有家园顶格绿植花，火页上移到第 1 格，装备页也跟着上移。
 # 左栏分类和格子与家园相同。
@@ -3105,7 +3118,14 @@ def _torches(snap):
 
 
 class WarehouseSkill:
-    """家园仓库存木。坐标没 verified 就拒绝，绝不盲点。"""
+    """家园仓库存木/存木板。坐标没 verified 就拒绝，绝不盲点。
+
+    默认 targets=None 仍然只存原木（旧行为 100% 不变）。显式传
+    targets=["boards"] 或 ["log","boards"] 才会把背包里的木板也点进仓库，
+    木板不在 PROTECTED_PREFABS 里，不会被当成受保护装备拦掉。
+    存木板必须靠 inventory_items 的 slot 现算格子：warehouse_deposit_log
+    那颗是原木专用落点，不能拿来点木板。
+    """
 
     name = "warehouse_deposit"
 
@@ -3388,6 +3408,339 @@ class WarehouseSkill:
         return None
 
     def _full(self):
+        try:
+            return self.read_full_fn()
+        except Exception:
+            return None
+
+
+# 木板压原木的换算：1 木板 = 4 原木，每组叠 10 块 = 40 原木/格。
+# 仓库 60 格里原本装 60×20=1200 根原木，压成木板后同格能装 2400 根等价，
+# 这就是 Phase 7b 的 2 倍空间压缩；压板只在家园科学机器旁做。
+LOGS_PER_BOARD = 4
+BOARDS_PER_STACK = 10
+# 至少留这么多原木不压：木甲 8 根、建筑 4~8 根，再加一点损耗余量。
+COMPRESS_KEEP_LOGS = 40
+# 家园仓库快没格时先压板腾空间：这么少空格已经塞不下下一趟原木。
+COMPRESS_FREE_TRIGGER = 10
+
+
+class CompressLogsSkill:
+    """家园把仓库原木批量压成木板（2 倍空间压缩），绝不盲点。
+
+    路径：配方 → 科技页 → 精炼 → 木板 → 数量 + → 建造。
+    want = min(max_batch, (随身+仓库原木 - keep_logs) // 4)，留给木甲/建筑。
+    坐标没 verified 一律 UNVERIFIED_COORDS；want<=0 直接 NO_TARGET 不开面板。
+    settle_s>0 才等合成落袋（最多 min(30, want*1.8+2) 秒），看到 boards 涨够
+    就提前收工；离线 settle_s==0 立即返回，单测不睡。
+    """
+
+    name = "compress_logs"
+
+    def __init__(self, tap_fn=None, read_full_fn=None, read_inv_fn=None,
+                 coords=None, settle_s=0.0, keep_logs=COMPRESS_KEEP_LOGS,
+                 max_batch=BOARDS_PER_STACK):
+        self.tap_fn = tap_fn
+        self.read_full_fn = read_full_fn
+        self.read_inv_fn = read_inv_fn
+        self.coords = coords
+        self.settle_s = settle_s
+        self.keep_logs = keep_logs
+        self.max_batch = max_batch
+
+    def execute(self, snap=None, **kwargs):
+        t0 = time.time()
+        coords = kwargs.get("coords")
+        if coords is None:
+            coords = self.coords
+        if not isinstance(snap, dict) or not snap:
+            snap = self._full() or self._inv() or {}
+        scene = snap.get("scene_kind")
+        if scene != "home":
+            return _res(
+                False, "WRONG_SCENE",
+                "木板只在家园压（当前 scene_kind=%s）" % scene,
+                False, t0=t0,
+            )
+        keep = _int_val(kwargs.get("keep_logs"), self.keep_logs)
+        keep = max(0, COMPRESS_KEEP_LOGS if keep is None else keep)
+        batch = _int_val(kwargs.get("max_batch"), self.max_batch)
+        batch = max(0, BOARDS_PER_STACK if batch is None else batch)
+        total = self._available_logs(snap)
+        want = min(batch, max(0, (total - keep) // LOGS_PER_BOARD))
+        if want <= 0:
+            return _res(
+                False, "NO_TARGET",
+                "可用原木 %s 根，保留 %s 根后不够压一块木板" % (total, keep),
+                True, delta={"logs_available": total, "keep_logs": keep}, t0=t0,
+            )
+        keys = ["btn_craft", "craft_tab_science", "craft_cat_refine",
+                "craft_slot_boards", "craft_confirm", "panel_close"]
+        if want > 1:
+            keys.append("craft_qty_plus")
+        missing = [key for key in keys if not _verified_xy(coords, key)[0]]
+        if missing:
+            return _res(
+                False, "UNVERIFIED_COORDS",
+                "压板坐标未验证，拒绝盲点: " + ",".join(missing),
+                False, t0=t0,
+            )
+        before_boards = _count(snap, "boards")
+        # 页 → 子分类 → 木板格，每步都要等面板切过去再点下一个。
+        for key in ("btn_craft", "craft_tab_science", "craft_cat_refine",
+                    "craft_slot_boards"):
+            _tap(self.tap_fn, _verified_xy(coords, key)[1])
+            self._pause()
+        if want > 1:
+            plus_xy = _verified_xy(coords, "craft_qty_plus")[1]
+            for _i in range(want - 1):
+                _tap(self.tap_fn, plus_xy)
+                self._tap_pause()
+        _tap(self.tap_fn, _verified_xy(coords, "craft_confirm")[1])
+        gained = self._wait_boards(want, before_boards) if self.settle_s else 0
+        made = gained if gained > 0 else want
+        _tap(self.tap_fn, _verified_xy(coords, "panel_close")[1])
+        self._refresh_bag(coords)
+        return _res(
+            True, "OK",
+            "压木板 %s 块（消耗原木 %s）" % (made, made * LOGS_PER_BOARD),
+            False,
+            delta={
+                "boards_crafted": made,
+                "logs_consumed": made * LOGS_PER_BOARD,
+            },
+            t0=t0,
+        )
+
+    @staticmethod
+    def _available_logs(snap):
+        """随身 + 仓库的原木总量。仓库没读到按 0 算，只压眼前确定的量。"""
+        carried = _log_of(snap)
+        if carried is None:
+            carried = _count(snap, "log")
+        house = _warehouse_count(snap, "log")
+        return max(0, _int_val(carried, 0) or 0) + max(0, _int_val(house, 0) or 0)
+
+    def _wait_boards(self, want, before):
+        """等合成落袋：最多 min(30, want*1.8+2) 秒，boards 涨够就提前收工。"""
+        try:
+            timeout = min(30.0, float(want) * 1.8 + 2.0)
+        except (TypeError, ValueError):
+            timeout = 30.0
+        deadline = time.time() + timeout
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                break
+            time.sleep(min(float(self.settle_s), left))
+            got = self._read_boards()
+            if got is not None and got - before >= want:
+                return got - before
+        got = self._read_boards()
+        if got is None:
+            return 0
+        return max(0, got - before)
+
+    def _read_boards(self):
+        """先读轻量背包（~0.55s），没有再退回全量。都读不到返回 None。"""
+        for fn in (self.read_inv_fn, self.read_full_fn):
+            if fn is None:
+                continue
+            try:
+                snap = fn()
+            except Exception:
+                snap = None
+            if isinstance(snap, dict) and snap:
+                return _count(snap, "boards")
+        return None
+
+    def _refresh_bag(self, coords=None):
+        """造完开合一次背包，逼 CInventory.itemLst 刷新出新木板。
+
+        真机造完新件先进 slot 0，不刷新内存读不到；读不到就没法把木板存回仓库，
+        会背着板子进沙盒。只在家园真机、btn_bag 与 panel_close 都 verified 时动，
+        离线单测（tap_fn=None / DS_COORDS_NO_PROBE）一律跳过。
+        """
+        if self.tap_fn is None or os.environ.get("DS_COORDS_NO_PROBE"):
+            return False
+        coords = coords if coords is not None else self.coords
+        bag_ok, bag_xy = _verified_xy(coords, "btn_bag")
+        close_ok, close_xy = _verified_xy(coords, "panel_close")
+        if not bag_ok or not close_ok:
+            return False
+        _tap(self.tap_fn, bag_xy)
+        if self.settle_s:
+            time.sleep(min(0.8, float(self.settle_s)))
+        _tap(self.tap_fn, close_xy)
+        if self.settle_s:
+            time.sleep(min(0.4, float(self.settle_s)))
+        return True
+
+    def _full(self):
+        if self.read_full_fn is None:
+            return None
+        try:
+            return self.read_full_fn()
+        except Exception:
+            return None
+
+    def _inv(self):
+        if self.read_inv_fn is None:
+            return None
+        try:
+            return self.read_inv_fn()
+        except Exception:
+            return None
+
+    def _pause(self):
+        if self.settle_s:
+            time.sleep(float(self.settle_s))
+
+    def _tap_pause(self):
+        """连点数量 + 只留一帧让 UI 记数，不能每下都整段 settle。"""
+        if self.settle_s:
+            time.sleep(min(0.25, float(self.settle_s)))
+
+
+class UpgradeWarehouseSkill:
+    """家园仓库/家园升星。点了升级必须看到仓库容量上升，绝不假报成功。
+
+    升级键只在仓库/家园之门旁边出现，有 move_skill 且 home_stock 还在 4 格外
+    就先走过去再点。流程：升级键 → 建筑升级面板 → 确认 → 关闭红叉 → 重读全量。
+    容量读数拿不到（面板懒加载/读失败）也按失败收，宁可下一轮再试。
+    """
+
+    name = "upgrade_warehouse"
+    STOCK_PREFABS = ("home_stock", "warehouse", "home_warehouse")
+    # 有些全量读会给升级结果标志；有这个就不用等仓库容量重新落盘。
+    SUCCESS_FLAGS = ("warehouse_upgraded", "home_upgrade_ok", "upgrade_ok")
+
+    def __init__(self, tap_fn=None, read_full_fn=None, move_skill=None,
+                 coords=None, settle_s=0.0):
+        self.tap_fn = tap_fn
+        self.read_full_fn = read_full_fn
+        self.move_skill = move_skill
+        self.coords = coords
+        self.settle_s = settle_s
+
+    def execute(self, snap=None, **kwargs):
+        t0 = time.time()
+        coords = kwargs.get("coords")
+        if coords is None:
+            coords = self.coords
+        if not isinstance(snap, dict) or not snap:
+            snap = self._full() or {}
+        scene = snap.get("scene_kind")
+        if scene != "home":
+            return _res(
+                False, "WRONG_SCENE",
+                "仓库升级只在家园（当前 scene_kind=%s）" % scene,
+                False, t0=t0,
+            )
+        keys = ("btn_home_upgrade", "dlg_upgrade_confirm", "dlg_upgrade_close")
+        missing = [key for key in keys if not _verified_xy(coords, key)[0]]
+        if missing:
+            return _res(
+                False, "UNVERIFIED_COORDS",
+                "仓库升级坐标未验证，拒绝盲点: " + ",".join(missing),
+                False, t0=t0,
+            )
+        before = _int_val(snap.get("warehouse_capacity"))
+        self._approach_stock(snap)
+        _tap(self.tap_fn, _verified_xy(coords, "btn_home_upgrade")[1])
+        # 建筑升级面板有 0.5~1s 弹出动画，确认键要等它铺开再点。
+        self._pause(2.0)
+        _tap(self.tap_fn, _verified_xy(coords, "dlg_upgrade_confirm")[1])
+        self._pause()
+        _tap(self.tap_fn, _verified_xy(coords, "dlg_upgrade_close")[1])
+        after_snap = self._full()
+        after = _int_val((after_snap or {}).get("warehouse_capacity"))
+        delta = {}
+        if before is not None:
+            delta["warehouse_capacity_before"] = before
+        if after is not None:
+            delta["warehouse_capacity_after"] = after
+        if before is not None and after is not None and after > before:
+            return _res(
+                True, "OK",
+                "仓库升级成功：容量 %s→%s" % (before, after),
+                False, delta=delta, t0=t0,
+            )
+        if self._success_flag(after_snap):
+            return _res(
+                True, "OK",
+                "仓库升级面板回报成功（容量 %s→%s）" % (before, after),
+                False, delta=delta, t0=t0,
+            )
+        return _res(
+            False, "STUCK",
+            "点了仓库升级但容量没有上升（%s→%s），不假报成功" % (before, after),
+            False, delta=delta, t0=t0,
+        )
+
+    def _approach_stock(self, snap):
+        """仓库/家园之门在 4 格外就先走过去，升级键只有靠近才出现。"""
+        if self.move_skill is None:
+            return None
+        target = self._stock_xyz(snap)
+        if target is None:
+            return None
+        dist = _xz_dist(_xyz_pos(snap.get("position")), target)
+        if dist is not None and dist <= 4.0:
+            return None
+        return _walk(
+            self.move_skill, snap.get("position"), target, arrive=3.5,
+            pos_fn=self._pos_fn(snap.get("position")),
+        )
+
+    def _pos_fn(self, fallback):
+        """走路途中重读坐标。全量读 ~3.6s，隔 1.5s 才刷一次，别把一步拖成整读。
+
+        读不到就退回静态兜底：方向仍然对，最坏靠 max_steps 收尾。
+        """
+        if self.read_full_fn is None:
+            return None
+        cache = {"ts": 0.0, "pos": fallback}
+
+        def fn():
+            now = time.time()
+            if now - cache["ts"] < 1.5:
+                return cache["pos"]
+            cache["ts"] = now
+            snap = self._full()
+            pos = snap.get("position") if isinstance(snap, dict) else None
+            if isinstance(pos, (list, tuple)) and len(pos) >= 2:
+                cache["pos"] = list(pos)
+            return cache["pos"]
+
+        return fn
+
+    @classmethod
+    def _stock_xyz(cls, snap):
+        for unit in snap.get("nearby") or []:
+            if not isinstance(unit, dict):
+                continue
+            pref = str(unit.get("prefab") or "")
+            if pref not in cls.STOCK_PREFABS and "stock" not in pref:
+                continue
+            if unit.get("x") is None or unit.get("z") is None:
+                continue
+            return [unit.get("x"), 0.0, unit.get("z")]
+        return None
+
+    @classmethod
+    def _success_flag(cls, snap):
+        if not isinstance(snap, dict):
+            return False
+        return any(snap.get(key) is True for key in cls.SUCCESS_FLAGS)
+
+    def _pause(self, scale=1.0):
+        if self.settle_s:
+            time.sleep(float(self.settle_s) * float(scale))
+
+    def _full(self):
+        if self.read_full_fn is None:
+            return None
         try:
             return self.read_full_fn()
         except Exception:
@@ -4735,6 +5088,16 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
         tap_fn=tap_fn, read_fast_fn=read_fast_fn, read_full_fn=read_full_fn,
         move_skill=move_skill, coords=coords, settle_s=settle,
     )
+    # 2 倍空间压缩：家园把仓库原木批量压成木板。合成落袋比普通 UI 切页慢，
+    # 真机最多等 min(30, want*1.8+2) 秒；离线无 tap_fn 时 settle=0 立即返回。
+    compress = CompressLogsSkill(
+        tap_fn=tap_fn, read_full_fn=read_full_fn, read_inv_fn=read_inv_fn,
+        coords=coords, settle_s=kwargs.get("compress_settle_s", settle),
+    )
+    upgrade = UpgradeWarehouseSkill(
+        tap_fn=tap_fn, read_full_fn=read_full_fn, move_skill=move_skill,
+        coords=coords, settle_s=settle,
+    )
     # 多余半残火把丢地上，不占仓库格。grab_fn 用来动态找菜单第 3 颗黄按钮「丢弃」。
     drop_surplus = DropSurplusSkill(
         tap_fn=tap_fn, read_full_fn=read_full_fn, read_inv_fn=read_inv_fn,
@@ -4764,6 +5127,8 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
     reg.register("place_building", place)
     reg.register("night_hold", night)
     reg.register("warehouse_deposit", house)
+    reg.register("compress_logs", compress)
+    reg.register("upgrade_warehouse", upgrade)
     reg.register("return_home_deposit", deposit)
     reg.register("clear_panel", clear)
     reg.register("eat_recovery", recover)

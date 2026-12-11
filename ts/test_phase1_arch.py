@@ -760,6 +760,410 @@ class WarehouseTests(unittest.TestCase):
         self.assertEqual(result.delta["deposited"], 20)
         self.assertNotIn("warehouse_log_before", result.delta)
 
+    BOARDS_COORDS = {
+        "warehouse_open": {"x": 585, "y": 860, "verified": True},
+        "warehouse_deposit_log": {"x": 1860, "y": 214, "verified": True},
+        "warehouse_close_left": {"x": 934, "y": 74, "verified": True},
+        "panel_close": {"x": 2205, "y": 55, "verified": True},
+    }
+
+    def test_boards_can_be_deposited_with_explicit_targets(self):
+        """Phase 7b：木板也允许存家园仓库（不是受保护装备，不该被拦）。"""
+        before = {
+            "scene_kind": "home", "position": [0, 0, 8],
+            "inventory": {"boards": 20},
+            "inventory_items": [
+                {"prefab": "boards", "slot": 0, "num": 20, "bag_type": 1},
+            ],
+        }
+        after = {"scene_kind": "home", "inventory": {"boards": 0}}
+        taps = []
+        skill = SP.WarehouseSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_full_fn=lambda: after,
+        )
+        got = skill.execute(
+            snap=before, coords=self.BOARDS_COORDS, targets=["boards"],
+        )
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["junk"], {"boards": 20})
+        self.assertIn("boards", SP.CRAFT_CATEGORY)
+        self.assertNotIn("boards", SP.PROTECTED_PREFABS)
+        # slot 0 落在背包首格；默认原木落点(1860,214)不该在存板这趟被点。
+        self.assertIn((1591, 216), taps)
+        self.assertNotIn((1860, 214), taps)
+
+    def test_log_and_boards_targets_together(self):
+        before = {
+            "scene_kind": "home", "position": [0, 0, 8],
+            "inventory": {"log": 20, "boards": 10},
+            "inventory_items": [
+                {"prefab": "log", "slot": 0, "num": 20, "bag_type": 1},
+                {"prefab": "boards", "slot": 1, "num": 10, "bag_type": 1},
+            ],
+            "warehouse": {"log": 40},
+        }
+        after = {
+            "scene_kind": "home", "inventory": {"log": 0, "boards": 0},
+            "warehouse": {"log": 60, "boards": 10},
+        }
+        taps = []
+        skill = SP.WarehouseSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_full_fn=lambda: after,
+        )
+        got = skill.execute(
+            snap=before, coords=self.BOARDS_COORDS, targets=["log", "boards"],
+        )
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["deposited"], 20)
+        self.assertEqual(got.delta["junk"], {"boards": 10})
+        self.assertIn((1591, 216), taps)     # log slot 0
+        self.assertIn((1725, 216), taps)     # boards slot 1
+
+    def test_default_targets_still_only_deposit_log(self):
+        """默认 targets=None 100% 保持只存原木，绝不顺手把木板点进仓库。"""
+        before = {
+            "scene_kind": "home", "position": [0, 0, 8],
+            "inventory": {"boards": 20},
+            "inventory_items": [
+                {"prefab": "boards", "slot": 0, "num": 20, "bag_type": 1},
+            ],
+        }
+        taps = []
+        skill = SP.WarehouseSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_full_fn=lambda: dict(before),
+        )
+        got = skill.execute(snap=before, coords=self.BOARDS_COORDS)
+        self.assertFalse(got.ok, got)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertNotIn((1591, 216), taps)
+        self.assertEqual(got.delta["deposited"], 0)
+
+
+_COMPRESS_COORDS = {
+    "btn_craft": {"x": 1992, "y": 347, "verified": True},
+    "craft_tab_science": {"x": 2230, "y": 705, "verified": True},
+    "craft_cat_refine": {"x": 2065, "y": 480, "verified": True},
+    "craft_slot_boards": {"x": 1650, "y": 215, "verified": True},
+    "craft_confirm": {"x": 1665, "y": 635, "verified": True},
+    "craft_qty_plus": {"x": 1820, "y": 545, "verified": True},
+    "panel_close": {"x": 2205, "y": 55, "verified": True},
+}
+
+
+class CompressLogsSkillTests(unittest.TestCase):
+    """Phase 7b：家园把原木批量压成木板（1 板 = 4 原木，10 块/格 = 2 倍压缩）。"""
+
+    HOME = {
+        "scene_kind": "home",
+        "inventory": {"log": 60},
+        "warehouse": {"log": 840},
+        "warehouse_used": 60, "warehouse_capacity": 60,
+        "warehouse_free_slots": 0, "warehouse_log_partial": False,
+    }
+
+    def _skill(self, taps, **kwargs):
+        return SP.CompressLogsSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            coords=kwargs.pop("coords", _COMPRESS_COORDS),
+            **kwargs
+        )
+
+    def test_compress_ten_boards_in_one_batch(self):
+        taps = []
+        got = self._skill(taps).execute(snap=dict(self.HOME))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertEqual(got.delta["boards_crafted"], 10)
+        self.assertEqual(got.delta["logs_consumed"], 40)
+        # 页 → 子分类 → 木板格 → 9 次数量+ → 建造 → 关面板
+        self.assertEqual(len(taps), 4 + 9 + 1 + 1)
+        self.assertEqual(taps[0], (1992, 347))
+        self.assertEqual(taps[1], (2230, 705))
+        self.assertEqual(taps[2], (2065, 480))
+        self.assertEqual(taps[3], (1650, 215))
+        self.assertEqual(taps[4], (1820, 545))
+        self.assertEqual(taps[-2], (1665, 635))
+        self.assertEqual(taps[-1], (2205, 55))
+
+    def test_single_board_skips_qty_plus(self):
+        """want==1 时 craft_qty_plus 未验证也必须放行：一下都不该点 +。"""
+        coords = dict(_COMPRESS_COORDS)
+        coords.pop("craft_qty_plus")
+        taps = []
+        snap = {"scene_kind": "home", "inventory": {"log": 44}, "warehouse": {}}
+        got = self._skill(taps, coords=coords).execute(snap=snap)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["boards_crafted"], 1)
+        self.assertEqual(len(taps), 4 + 1 + 1)
+        self.assertNotIn((1820, 545), taps)
+
+    def test_refuses_outside_home(self):
+        taps = []
+        got = self._skill(taps).execute(snap={
+            "scene_kind": "sandbox", "inventory": {"log": 900},
+        })
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "WRONG_SCENE")
+        self.assertEqual(taps, [])
+
+    def test_no_target_when_logs_under_keep_line(self):
+        taps = []
+        snap = {
+            "scene_kind": "home",
+            "inventory": {"log": 20},
+            "warehouse": {"log": 20},
+        }
+        got = self._skill(taps).execute(snap=snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "NO_TARGET")
+        self.assertEqual(got.delta["logs_available"], 40)
+        self.assertEqual(taps, [])          # 不开面板
+        self.assertTrue(got.retryable)
+
+    def test_unverified_coords_do_not_tap(self):
+        coords = dict(_COMPRESS_COORDS)
+        coords["craft_slot_boards"] = {"x": 1650, "y": 215, "verified": False}
+        taps = []
+        got = self._skill(taps, coords=coords).execute(snap=dict(self.HOME))
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "UNVERIFIED_COORDS")
+        self.assertIn("craft_slot_boards", got.reason)
+        self.assertFalse(got.retryable)
+        self.assertEqual(taps, [])
+
+    def test_offline_settle_zero_returns_immediately(self):
+        """settle_s==0 离线不睡：即使注入了 read_full 也不轮询等待。"""
+        reads = []
+
+        def read_full():
+            reads.append(1)
+            return {"scene_kind": "home", "inventory": {"log": 0, "boards": 10}}
+
+        taps = []
+        skill = SP.CompressLogsSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_full_fn=read_full,
+            coords=_COMPRESS_COORDS,
+            settle_s=0.0,
+        )
+        got = skill.execute(snap=dict(self.HOME))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["boards_crafted"], 10)
+        self.assertEqual(reads, [])
+
+    def test_real_machine_waits_and_uses_measured_gain(self):
+        """settle_s>0：轮询看到 boards 涨够就提前收工，delta 用实测增量。"""
+        state = {"boards": 0}
+
+        def read_inv():
+            state["boards"] = 10
+            return {"inventory": {"log": 900, "boards": state["boards"]}}
+
+        taps = []
+        skill = SP.CompressLogsSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_inv_fn=read_inv,
+            coords=_COMPRESS_COORDS,
+            settle_s=0.01,
+        )
+        got = skill.execute(snap=dict(self.HOME))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["boards_crafted"], 10)
+        self.assertEqual(taps[3], (1650, 215))
+
+    def test_real_machine_refreshes_bag_after_craft(self):
+        """真机造完开合一次背包，否则新木板读不到、存不回仓库。"""
+        old = os.environ.pop("DS_COORDS_NO_PROBE", None)
+        try:
+            coords = dict(_COMPRESS_COORDS)
+            coords["btn_bag"] = {"x": 2112, "y": 347, "verified": True}
+            frames = {"n": 0}
+
+            def read_inv():
+                frames["n"] += 1
+                return {"inventory": {"log": 900,
+                                      "boards": 10 if frames["n"] >= 2 else 0}}
+
+            taps = []
+            skill = SP.CompressLogsSkill(
+                tap_fn=lambda x, y=None: taps.append((x, y)),
+                read_inv_fn=read_inv,
+                coords=coords,
+                settle_s=0.01,
+            )
+            got = skill.execute(snap=dict(self.HOME))
+            self.assertTrue(got.ok, got)
+            # 关制作面板 → 开背包 → 关背包
+            self.assertEqual(taps[-3:], [(2205, 55), (2112, 347), (2205, 55)])
+        finally:
+            os.environ["DS_COORDS_NO_PROBE"] = "1"
+
+    def test_offline_never_opens_bag(self):
+        """离线（DS_COORDS_NO_PROBE）不点背包：单测绝不产生额外点击。"""
+        coords = dict(_COMPRESS_COORDS)
+        coords["btn_bag"] = {"x": 2112, "y": 347, "verified": True}
+        taps = []
+        got = self._skill(taps, coords=coords).execute(snap=dict(self.HOME))
+        self.assertTrue(got.ok, got)
+        self.assertNotIn((2112, 347), taps)
+        self.assertEqual(len(taps), 4 + 9 + 1 + 1)
+
+
+_UPGRADE_COORDS = {
+    "btn_home_upgrade": {"x": 2145, "y": 700, "verified": True},
+    "dlg_upgrade_confirm": {"x": 1515, "y": 855, "verified": True},
+    "dlg_upgrade_close": {"x": 1840, "y": 130, "verified": True},
+}
+
+
+class _WalkMove(object):
+    def __init__(self):
+        self.calls = []
+
+    def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+        self.calls.append((list(target), arrive_dist))
+        return {"ok": True, "arrived": True, "dist": 0.4}
+
+
+class UpgradeWarehouseSkillTests(unittest.TestCase):
+    """Phase 7b：家园仓库升星。容量没涨绝不假报成功。"""
+
+    BEFORE = {
+        "scene_kind": "home", "position": [0.0, 0.0, 0.0],
+        "warehouse_capacity": 60, "warehouse_free_slots": 0,
+    }
+
+    def _skill(self, after, taps=None, move=None):
+        return SP.UpgradeWarehouseSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_full_fn=lambda: dict(after),
+            move_skill=move,
+            coords=_UPGRADE_COORDS,
+            settle_s=0.0,
+        )
+
+    def test_upgrade_success_when_capacity_grows(self):
+        taps = []
+        got = self._skill({"scene_kind": "home", "warehouse_capacity": 70},
+                          taps).execute(snap=dict(self.BEFORE))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertEqual(got.delta["warehouse_capacity_before"], 60)
+        self.assertEqual(got.delta["warehouse_capacity_after"], 70)
+        self.assertEqual([x for x, _y in taps], [2145, 1515, 1840])
+
+    def test_no_fake_success_when_capacity_flat(self):
+        taps = []
+        got = self._skill({"scene_kind": "home", "warehouse_capacity": 60},
+                          taps).execute(snap=dict(self.BEFORE))
+        self.assertFalse(got.ok, got)
+        self.assertEqual(got.code, "STUCK")
+        self.assertIn("不假报成功", got.reason)
+        self.assertEqual(len(taps), 3)
+
+    def test_no_fake_success_when_capacity_unreadable(self):
+        taps = []
+        got = self._skill({"scene_kind": "home"}, taps).execute(snap=dict(self.BEFORE))
+        self.assertFalse(got.ok, got)
+        self.assertEqual(got.code, "STUCK")
+
+    def test_success_flag_from_full_read(self):
+        taps = []
+        got = self._skill({"scene_kind": "home", "warehouse_capacity": 60,
+                           "home_upgrade_ok": True}, taps).execute(snap=dict(self.BEFORE))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+
+    def test_walks_to_home_stock_before_tapping(self):
+        move = _WalkMove()
+        snap = dict(self.BEFORE)
+        snap["nearby"] = [
+            {"prefab": "home_stock", "x": 0.0, "z": 24.0, "dist": 24.0},
+        ]
+        self._skill({"scene_kind": "home", "warehouse_capacity": 70}, [],
+                    move=move).execute(snap=snap)
+        self.assertEqual(len(move.calls), 1)
+        self.assertEqual(move.calls[0][1], 3.5)
+        self.assertEqual(move.calls[0][0], [0.0, 0.0, 24.0])
+
+    def test_no_walk_when_already_at_stock(self):
+        move = _WalkMove()
+        snap = dict(self.BEFORE)
+        snap["nearby"] = [
+            {"prefab": "home_stock", "x": 0.0, "z": 2.0, "dist": 2.0},
+        ]
+        self._skill({"scene_kind": "home", "warehouse_capacity": 70}, [],
+                    move=move).execute(snap=snap)
+        self.assertEqual(move.calls, [])
+
+    def test_refuses_outside_home(self):
+        taps = []
+        got = self._skill({"scene_kind": "sandbox", "warehouse_capacity": 70},
+                          taps).execute(snap={"scene_kind": "sandbox"})
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "WRONG_SCENE")
+        self.assertEqual(taps, [])
+
+    def test_unverified_coords_do_not_tap(self):
+        coords = dict(_UPGRADE_COORDS)
+        coords["dlg_upgrade_confirm"] = {"x": 1515, "y": 855, "verified": False}
+        taps = []
+        skill = SP.UpgradeWarehouseSkill(
+            tap_fn=lambda x, y=None: taps.append((x, y)),
+            read_full_fn=lambda: {"scene_kind": "home", "warehouse_capacity": 70},
+            coords=coords,
+        )
+        got = skill.execute(snap=dict(self.BEFORE))
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "UNVERIFIED_COORDS")
+        self.assertEqual(taps, [])
+
+
+class Phase7bCoordsTests(unittest.TestCase):
+    """2026-12-11 实机标定的压板/升仓坐标。"""
+
+    @staticmethod
+    def _table():
+        with open(os.path.join(ROOT, "config", "coords.json"), encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_new_coords_verified_and_pixel_exact(self):
+        table = self._table()
+        expect = {
+            "craft_cat_refine": (2065, 480),
+            "craft_slot_boards": (1650, 215),
+            "craft_qty_plus": (1820, 545),
+            "btn_home_upgrade": (2145, 700),
+            "dlg_upgrade_confirm": (1515, 855),
+            "dlg_upgrade_close": (1840, 130),
+        }
+        for key, (x, y) in expect.items():
+            ent = table.get(key)
+            self.assertIsInstance(ent, dict, key)
+            self.assertIs(ent.get("verified"), True, key)
+            self.assertEqual(
+                (int(round(float(ent["xf"]) * 2400)),
+                 int(round(float(ent["yf"]) * 1080))),
+                (x, y), key,
+            )
+            self.assertIn("2026-12-11", ent.get("note", ""), key)
+
+    def test_registry_and_craft_path_wiring(self):
+        reg = SP.build_registry()
+        self.assertIsNotNone(reg.get("compress_logs"))
+        self.assertIsNotNone(reg.get("upgrade_warehouse"))
+        self.assertEqual(reg.get("compress_logs").name, "compress_logs")
+        self.assertEqual(reg.get("upgrade_warehouse").name, "upgrade_warehouse")
+        self.assertEqual(
+            SP._craft_path("boards", "home"),
+            ("craft_tab_science", "craft_cat_refine", "craft_slot_boards"),
+        )
+        self.assertIsNone(SP._craft_path("boards", "sandbox"))
+        self.assertEqual(SP.LOGS_PER_BOARD, 4)
+
 
 class BagSurplusTests(unittest.TestCase):
     """Run #12：BAG_FULL 乒乓的根因——杂物表漏了吃的，半残火把又无人精简。"""

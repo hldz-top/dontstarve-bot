@@ -38,11 +38,15 @@ _GOALS = {
     # 满仓目标：先挖金矿/石头 → 家园造科学机器提科技 → 砍木头把剩余空位塞满。
     "fill_warehouse": (640, 140),
     "tech_and_fill_warehouse": (640, 140),
+    # 1 万原木等价：仓库原木 + 木板×4。60~80 格仓库装不下，全靠家园压板（2 倍压缩）。
+    "wood_10k": (10000, 80),
 }
 # 目标名 → (海马体 goal mode, require_science)。表外旧目标仍是 logs 口径，行为不变。
 _GOAL_MODE_META = {
     "fill_warehouse": ("fill_warehouse", False),
     "tech_and_fill_warehouse": ("tech_and_fill_warehouse", True),
+    # 木板走精炼，不需要科学机器前置。
+    "wood_10k": ("wood_10k", False),
 }
 
 
@@ -612,12 +616,28 @@ class NervousRunner(object):
             return
         args = (obs.get("warehouse_used"), obs.get("warehouse_capacity"), free)
         kwargs = {"log_partial": obs.get("warehouse_log_partial")}
+        # wood_10k 的口径：仓库原木 + 木板×4。木板数量在仓库字典里，读到才透传，
+        # 读不到就保持旧值，不把 None 写成 0 冒充「仓里没板」。
+        house = obs.get("warehouse")
+        if isinstance(house, dict):
+            if house.get("log") is not None:
+                kwargs["warehouse_log"] = house.get("log")
+            if house.get("boards") is not None:
+                kwargs["warehouse_boards"] = house.get("boards")
         try:
             # 被动观察不做水合：家园没开仓库面板前的读数常是半份，只许不降。
             update(*args, allow_decrease=False, **kwargs)
         except TypeError:
+            # 旧签名 mock 不认 allow_decrease / 木板字段，逐级退回原签名。
+            for key in ("warehouse_boards", "warehouse_log"):
+                kwargs.pop(key, None)
             try:
-                update(*args, **kwargs)
+                update(*args, allow_decrease=False, **kwargs)
+            except TypeError:
+                try:
+                    update(*args, **kwargs)
+                except Exception:
+                    pass
             except Exception:
                 pass
         except Exception:

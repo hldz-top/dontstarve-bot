@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""小脑：0-token 肌肉记忆。6 个参数化宏 + 路过顺手采 + 步间脊髓快反射。
+"""小脑：0-token 肌肉记忆。10 个参数化宏 + 路过顺手采 + 步间脊髓快反射。
 
 不自己识图、不调 adb。空间记忆复用 skill_pack.MapExplorer / BlockedSectorMemory，
 动作复用注册表里已经验证过的技能。反射命中就干净停，把决定权交回上层。
@@ -23,6 +23,9 @@ MACRO_NAMES = (
     "travel",
     "mine_boulders",
     "build_science",
+    # wood_10k：家园把原木压成木板（2 倍压缩）与仓库升星。
+    "compress_logs",
+    "upgrade_warehouse",
 )
 _STOPS = {
     "DONE", "REFLEX", "PLAYER_DEAD", "BAG_FULL", "BATCH_REACHED", "WATERLINE_LOW",
@@ -1454,26 +1457,133 @@ class Cerebellum(object):
             _reason(got) or ("%s 已落地" % prefab), delta=delta,
         )
 
-    def home_pitstop(self, deposit_logs=True, clear_junk=True, rest=True, max_rest_polls=25):
+    def compress_logs(self, max_boards=20):
+        """家园把原木压成木板（1 板 = 4 原木，10 板/格 = 40 原木/格）后立刻存板。
+
+        压完绝不留木板在背包：下一步就是出门砍树，木板必须进仓库。
+        """
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != "home":
+            return self._finish(
+                "compress_logs", False, "WRONG_SCENE", "木板只在家园压",
+            )
+        skill = _skill(self.registry, "compress_logs")
+        if skill is None:
+            return self._finish(
+                "compress_logs", False, "NO_TOOL", "没有注册 compress_logs 技能",
+            )
+        batch = _num(max_boards)
+        try:
+            batch = max(1, int(batch if batch is not None else 20))
+        except (TypeError, ValueError):
+            batch = 20
+        got = _call(skill, "execute", snap=obs, max_batch=batch, keep_logs=40)
+        if not _ok(got):
+            return self._finish(
+                "compress_logs", False, _map_stop(_code(got)),
+                _reason(got) or "原木没压成木板", delta=_delta(got),
+            )
+        made = max(0, int(_num(_delta(got).get("boards_crafted"), 0) or 0))
+        deposited = 0
+        hydrated = False
+        if made > 0:
+            got_dep = self._deposit_boards(obs)
+            deposited = self._boards_deposit_actual(got_dep)
+            # 压板让仓库原木真的减少：只有开过仓库面板（水合）才允许落这个减少。
+            hydrated = self._panel_hydrated(got_dep)
+        obs = self._observe(force=True) or obs
+        self._sync_warehouse_slots(obs, allow_decrease=hydrated)
+        return self._finish(
+            "compress_logs", True, "DONE",
+            "压木板 %s 块并入库 %s 块" % (made, deposited),
+            delta={
+                "boards_crafted": made,
+                "logs_consumed": made * 4,
+                "boards_deposited": deposited,
+            },
+            steps=1,
+        )
+
+    def upgrade_warehouse(self):
+        """家园仓库/家园升星。容量没涨就不算成功，绝不假报。"""
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != "home":
+            return self._finish(
+                "upgrade_warehouse", False, "WRONG_SCENE", "仓库升级只在家园",
+            )
+        skill = _skill(self.registry, "upgrade_warehouse")
+        if skill is None:
+            return self._finish(
+                "upgrade_warehouse", False, "NO_TOOL", "没有注册 upgrade_warehouse 技能",
+            )
+        got = _call(skill, "execute", snap=obs)
+        if not _ok(got):
+            return self._finish(
+                "upgrade_warehouse", False, _map_stop(_code(got)),
+                _reason(got) or "仓库没升级成功", delta=_delta(got),
+            )
+        obs = self._observe(force=True) or obs
+        # 升级只碰容量，没开仓库面板：格数快照仍按「只许不降」写，别被半份读数倒退。
+        self._sync_warehouse_slots(obs, allow_decrease=False)
+        return self._finish(
+            "upgrade_warehouse", True, "DONE",
+            _reason(got) or "仓库升级完成", delta=_delta(got), steps=1,
+        )
+
+    def home_pitstop(self, deposit_logs=True, clear_junk=True, rest=True,
+                     max_rest_polls=25, compress_logs=None):
         obs = self._observe(force=True)
         if obs.get("scene_kind") != "home":
             return self._finish("home_pitstop", False, "WRONG_SCENE", "整备只在家园")
         # 家园主背包懒加载：先开合一次把 slot 1..9 唤醒，否则存仓会把半份快照当全部。
         obs = self._wake_home_bag(obs)
         deposited = 0
+        boards_deposited = 0
+        compressed = 0
         # 本轮是否真的开过家园仓库面板。开过之后的格数是水合值，增减都权威；
         # 没开过就只能读到懒加载半份，绝不许把海马体的真实值倒退覆写。
         hydrated = False
+        house = _skill(self.registry, "warehouse_deposit")
         if deposit_logs and waterline.carried_count(obs, "log") > 0:
-            house = _skill(self.registry, "warehouse_deposit")
             got = _call(house, "execute", snap=obs)
             deposited = self._deposit_actual(got)
             hydrated = self._panel_hydrated(got)
             if self.hippocampus is not None:
                 self.hippocampus.record_deposit(deposited)
             obs = self._observe(force=True) or obs
+        # 木板绝不背着下沙盒：木甲/建筑都不吃它，仓库才是它的家。
+        if waterline.carried_count(obs, "boards") > 0:
+            got_boards = self._deposit_boards(obs)
+            boards_deposited = self._boards_deposit_actual(got_boards)
+            hydrated = hydrated or self._panel_hydrated(got_boards)
+            if got_boards is not None:
+                obs = self._observe(force=True) or obs
         # 满仓收尾：仓库格数同步回海马体，快塞满时不再存杂物，别抢最后几个木头格。
         warehouse_free = self._sync_warehouse_slots(obs, allow_decrease=hydrated)
+        # wood_10k：仓库快满时把原木压成木板（10 块/格 = 40 原木/格，2 倍压缩）。
+        # 每批净腾 1 格，最多 3 批就该留出安全余量，压出来的板立刻存回仓库。
+        if self._wants_compression(compress_logs):
+            compress = _skill(self.registry, "compress_logs")
+            for _i in range(3):
+                if not self._compress_worth(obs, warehouse_free):
+                    break
+                got_zip = _call(
+                    compress, "execute", snap=obs,
+                    max_batch=skill_pack.BOARDS_PER_STACK,
+                    keep_logs=skill_pack.COMPRESS_KEEP_LOGS,
+                )
+                if not _ok(got_zip):
+                    break
+                compressed += max(0, int(_num(
+                    _delta(got_zip).get("boards_crafted"), 0) or 0))
+                obs = self._observe(force=True) or obs
+                if waterline.carried_count(obs, "boards") > 0:
+                    got_more = self._deposit_boards(obs)
+                    boards_deposited += self._boards_deposit_actual(got_more)
+                    # 只有真的开过仓库面板，之后的格数/存量才允许权威减少。
+                    hydrated = hydrated or self._panel_hydrated(got_more)
+                    obs = self._observe(force=True) or obs
+                warehouse_free = self._sync_warehouse_slots(obs, allow_decrease=hydrated)
         # 多余半残火把丢地上：地上不占仓库格，还顺手腾背包格装原木。
         # 所以哪怕仓库快满（free<=6）也照丢，这条不受下面的满仓保护线约束。
         # 只保留耐久最高的 2 根在背包里（DROP_SURPLUS_KEEP_MAX）。
@@ -1536,8 +1646,76 @@ class Cerebellum(object):
             self.hippocampus.mark_waterline_audit(self._now())
         return self._finish(
             "home_pitstop", True, "DONE", "家园整备完成",
-            delta={"deposited": deposited, "rested": rested},
+            delta={
+                "deposited": deposited,
+                "boards_deposited": boards_deposited,
+                "compressed": compressed,
+                "rested": rested,
+            },
         )
+
+    def _goal_mode(self):
+        """当前目标口径。没有海马体/旧桩一律按 logs。"""
+        hip = self.hippocampus
+        goal = getattr(hip, "goal", None) if hip is not None else None
+        if not isinstance(goal, dict):
+            return "logs"
+        return str(goal.get("mode") or "logs")
+
+    def _wants_compression(self, flag):
+        """wood_10k 自动压板；显式 compress_logs=True/False 覆盖默认。"""
+        if flag is False:
+            return False
+        if flag is True:
+            return True
+        return self._goal_mode() == "wood_10k"
+
+    @staticmethod
+    def _original_logs(obs):
+        """随身 + 仓库原木。仓库是懒加载时按已知的算，不虚报。"""
+        try:
+            carried = int(waterline.carried_count(obs, "log"))
+        except (TypeError, ValueError):
+            carried = 0
+        house = _house_count(obs, "log")
+        return max(0, carried) + max(0, int(house or 0))
+
+    def _compress_worth(self, obs, free_slots=None):
+        """仓库空位 <= 10 且总原木 >= keep40 + 40（够压 10 块板）才值得开面板。
+
+        没读到仓库空格时按「不压」处理：宁可不压，也不在空仓上白开一次面板。
+        """
+        free = _num(free_slots)
+        if free is None:
+            free = _num(obs.get("warehouse_free_slots")) if isinstance(obs, dict) else None
+        if free is None or free > skill_pack.COMPRESS_FREE_TRIGGER:
+            return False
+        # 压满一批 10 块板要 40 根原木，加上留给木甲/建筑的 40 根，至少 80 根。
+        need = (skill_pack.COMPRESS_KEEP_LOGS
+                + skill_pack.BOARDS_PER_STACK * skill_pack.LOGS_PER_BOARD)
+        return self._original_logs(obs) >= need
+
+    def _deposit_boards(self, obs):
+        """只存木板。技能不认 targets 就放弃，绝不退化成「顺手把原木也存了」。"""
+        house = _skill(self.registry, "warehouse_deposit")
+        fn = getattr(house, "execute", None) if house is not None else None
+        if not callable(fn):
+            return None
+        try:
+            return fn(snap=obs, targets=["boards"])
+        except Exception:
+            return None
+
+    @staticmethod
+    def _boards_deposit_actual(got):
+        """存板技能把木板记在 junk 桶里（不是原木进度），这里只取板数。"""
+        junk = _delta(got).get("junk")
+        if not isinstance(junk, dict):
+            return 0
+        try:
+            return max(0, int(junk.get("boards") or 0))
+        except (TypeError, ValueError):
+            return 0
 
     def _goal_needs_warehouse(self):
         """当前目标是不是「把仓库塞满」。旧 logs 目标完全不走新分支。"""
@@ -1579,15 +1757,32 @@ class Cerebellum(object):
             return None
         args = (obs.get("warehouse_used"), obs.get("warehouse_capacity"), free)
         kwargs = {"log_partial": obs.get("warehouse_log_partial")}
+        # wood_10k 口径：仓库原木/木板跟着格数一起同步。压板后原木真的变少，
+        # 只有开过仓库面板（allow_decrease=True）才允许落这个减少。
+        house = obs.get("warehouse")
+        if isinstance(house, dict):
+            if house.get("log") is not None:
+                kwargs["warehouse_log"] = house.get("log")
+            if house.get("boards") is not None:
+                kwargs["warehouse_boards"] = house.get("boards")
         written = None
         try:
             written = hip.update_warehouse_state(
                 *args, allow_decrease=allow_decrease, **kwargs
             )
         except TypeError:
-            # 旧 mock 的海马体不认 allow_decrease，退回原签名。
+            # 旧 mock 的海马体不认 allow_decrease / 木板字段，逐级退回原签名。
+            for key in ("warehouse_boards", "warehouse_log"):
+                kwargs.pop(key, None)
             try:
-                written = hip.update_warehouse_state(*args, **kwargs)
+                written = hip.update_warehouse_state(
+                    *args, allow_decrease=allow_decrease, **kwargs
+                )
+            except TypeError:
+                try:
+                    written = hip.update_warehouse_state(*args, **kwargs)
+                except Exception:
+                    return None
             except Exception:
                 return None
         except Exception:

@@ -26,10 +26,12 @@ _STAT_KEYS = (
 )
 
 
-_GOAL_MODES = ("logs", "fill_warehouse", "tech_and_fill_warehouse")
+_GOAL_MODES = ("logs", "fill_warehouse", "tech_and_fill_warehouse", "wood_10k")
 # 造科学机器 researchlab 的家园配方：金块1 + 原木4 + 石头4。多攒一点抗损耗。
 _DEFAULT_GOLD = 4
 _DEFAULT_ROCKS = 6
+# 1 木板 = 4 原木等价。wood_10k 的通关口径是仓库原木 + 木板×4，不是本轮入库数。
+LOGS_PER_BOARD = 4
 
 
 def _empty_goal():
@@ -38,6 +40,7 @@ def _empty_goal():
         "mode": "logs", "require_science": False,
         "warehouse_used": None, "warehouse_capacity": None,
         "warehouse_free_slots": None, "warehouse_log_partial": None,
+        "warehouse_log": None, "warehouse_boards": None, "wood_equivalent": None,
         "target_gold": _DEFAULT_GOLD, "target_rocks": _DEFAULT_ROCKS,
     }
 
@@ -157,7 +160,8 @@ class Hippocampus(object):
                  require_science=None, target_gold=None, target_rocks=None):
         """同名保留已入库与统计；换目标名才清这两项。空间记忆不动。
 
-        mode 默认按目标名推（tech_and_fill_warehouse / fill_warehouse / logs）。
+        mode 默认按目标名推（tech_and_fill_warehouse / fill_warehouse /
+        wood_10k / logs）。wood_10k 不需要科技，通关口径是 wood_equivalent。
         仓库格数是可读可不可读的实机快照：同名沿用旧值，换目标才清零。
         """
         name = str(name or "")
@@ -170,16 +174,23 @@ class Hippocampus(object):
             capacity = _opt_int(self.goal.get("warehouse_capacity"))
             free = _opt_int(self.goal.get("warehouse_free_slots"))
             partial = self.goal.get("warehouse_log_partial")
+            wh_log = _opt_int(self.goal.get("warehouse_log"))
+            wh_boards = _opt_int(self.goal.get("warehouse_boards"))
+            equivalent = _opt_int(self.goal.get("wood_equivalent"))
         else:
             deposited = 0
             self.stats = _empty_stats()
             batch = target
             used = capacity = free = None
             partial = None
+            wh_log = wh_boards = equivalent = None
         if batch_logs is not None:
             batch = _as_int(batch_logs, batch)
         mode = _goal_mode(name, mode)
-        if require_science is None:
+        if mode == "wood_10k":
+            # 木板走精炼，不需要科学机器前置；require_science 不许被刷新成真。
+            require_science = False
+        elif require_science is None:
             require_science = mode == "tech_and_fill_warehouse"
         self.goal = {
             "name": name,
@@ -192,6 +203,9 @@ class Hippocampus(object):
             "warehouse_capacity": capacity,
             "warehouse_free_slots": free,
             "warehouse_log_partial": partial,
+            "warehouse_log": wh_log,
+            "warehouse_boards": wh_boards,
+            "wood_equivalent": equivalent,
             "target_gold": _as_int(target_gold, _DEFAULT_GOLD),
             "target_rocks": _as_int(target_rocks, _DEFAULT_ROCKS),
         }
@@ -199,17 +213,25 @@ class Hippocampus(object):
         return dict(self.goal)
 
     def update_warehouse_state(self, used, capacity, free_slots, log_partial=None,
-                               allow_decrease=True):
+                               allow_decrease=True, warehouse_log=None,
+                               warehouse_boards=None):
         """把最新仓库格数快照写进 goal 并落盘。读到 None 的项保持旧值。
 
         满仓判定只看这里：`free_slots <= 0 且没有残组原木`。
-        allow_decrease=False 时忽略 used 倒退（家园/沙盒仓库面板没打开前的
-        懒加载半份读数，实机会把水合过的 30/60 倒退成 19/60），保持原 goal 不落盘。
+        allow_decrease=False 时忽略 used / warehouse_log 倒退（家园/沙盒仓库
+        面板没打开前的懒加载半份读数，实机会把水合过的 30/60 倒退成 19/60），
+        保持原 goal 不落盘。
+        warehouse_log / warehouse_boards 是 wood_10k 的口径来源：
+        wood_equivalent = 仓库原木 + 木板×4。两个都不给就完全不动旧字段。
         """
         new_used = _opt_int(used)
         old_used = _opt_int(self.goal.get("warehouse_used"))
-        if (not allow_decrease and old_used is not None and new_used is not None
-                and new_used < old_used):
+        new_log = _opt_int(warehouse_log)
+        old_log = _opt_int(self.goal.get("warehouse_log"))
+        if not allow_decrease and (
+            (old_used is not None and new_used is not None and new_used < old_used)
+            or (old_log is not None and new_log is not None and new_log < old_log)
+        ):
             return dict(self.goal)
         for key, val in (("warehouse_used", used),
                          ("warehouse_capacity", capacity),
@@ -219,6 +241,15 @@ class Hippocampus(object):
                 self.goal[key] = num
         if log_partial is not None:
             self.goal["warehouse_log_partial"] = bool(log_partial)
+        if new_log is not None:
+            self.goal["warehouse_log"] = new_log
+        new_boards = _opt_int(warehouse_boards)
+        if new_boards is not None:
+            self.goal["warehouse_boards"] = new_boards
+        if new_log is not None or new_boards is not None:
+            cur_log = _opt_int(self.goal.get("warehouse_log")) or 0
+            cur_boards = _opt_int(self.goal.get("warehouse_boards")) or 0
+            self.goal["wood_equivalent"] = cur_log + cur_boards * LOGS_PER_BOARD
         self.save()
         return dict(self.goal)
 
@@ -409,8 +440,16 @@ class Hippocampus(object):
         return dict(self.waterline_audit)
 
     def goal_done(self):
-        """满仓模式看仓库格数；旧 logs 模式仍是 deposited_logs >= target_logs。"""
+        """满仓模式看仓库格数；wood_10k 看原木等价；旧 logs 模式看入库原木。"""
         mode = str(self.goal.get("mode") or "logs")
+        if mode == "wood_10k":
+            # 1 万根原木塞不满 60~80 格仓库，通关口径是仓库原木 + 木板×4。
+            equivalent = _opt_int(self.goal.get("wood_equivalent"))
+            if equivalent is not None:
+                target = _as_int(self.goal.get("target_logs"), 0)
+                return target > 0 and equivalent >= target
+            # 从没读到仓库（离线旧桩）才退回按本轮入库原木数兜底。
+            return self._logs_done()
         if mode == "tech_and_fill_warehouse" and not self.science_machine_built:
             # 科技没提上来，仓再满也不算完成。
             return False
@@ -445,21 +484,29 @@ class Hippocampus(object):
             }
         swept = dict((self.stats.get("swept") or {}))
         crafted = dict((self.stats.get("crafted") or {}))
+        goal_view = {
+            "name": self.goal.get("name") or "",
+            "mode": self.goal.get("mode") or "logs",
+            "require_science": bool(self.goal.get("require_science")),
+            "target_logs": _as_int(self.goal.get("target_logs"), 0),
+            "batch_logs": _as_int(self.goal.get("batch_logs"), 0),
+            "deposited_logs": _as_int(self.goal.get("deposited_logs"), 0),
+            "warehouse_used": _opt_int(self.goal.get("warehouse_used")),
+            "warehouse_capacity": _opt_int(self.goal.get("warehouse_capacity")),
+            "warehouse_free_slots": _opt_int(self.goal.get("warehouse_free_slots")),
+            "warehouse_log_partial": self.goal.get("warehouse_log_partial"),
+            "done": self.goal_done(),
+        }
+        # wood_10k 的两个口径字段有值才带，旧目标简报一个字都不多。
+        boards = _opt_int(self.goal.get("warehouse_boards"))
+        if boards is not None:
+            goal_view["warehouse_boards"] = boards
+        equivalent = _opt_int(self.goal.get("wood_equivalent"))
+        if equivalent is not None:
+            goal_view["wood_equivalent"] = equivalent
         brief = {
             "science_machine_built": bool(self.science_machine_built),
-            "goal": {
-                "name": self.goal.get("name") or "",
-                "mode": self.goal.get("mode") or "logs",
-                "require_science": bool(self.goal.get("require_science")),
-                "target_logs": _as_int(self.goal.get("target_logs"), 0),
-                "batch_logs": _as_int(self.goal.get("batch_logs"), 0),
-                "deposited_logs": _as_int(self.goal.get("deposited_logs"), 0),
-                "warehouse_used": _opt_int(self.goal.get("warehouse_used")),
-                "warehouse_capacity": _opt_int(self.goal.get("warehouse_capacity")),
-                "warehouse_free_slots": _opt_int(self.goal.get("warehouse_free_slots")),
-                "warehouse_log_partial": self.goal.get("warehouse_log_partial"),
-                "done": self.goal_done(),
-            },
+            "goal": goal_view,
             "forest_count": len(living),
             "nearest_forest": near_view,
             "visited_count": len(self.visited_cells),
@@ -538,6 +585,8 @@ class Hippocampus(object):
         fresh["warehouse_log_partial"] = goal.get("warehouse_log_partial")
         if fresh["warehouse_log_partial"] is not None:
             fresh["warehouse_log_partial"] = bool(fresh["warehouse_log_partial"])
+        for key in ("warehouse_log", "warehouse_boards", "wood_equivalent"):
+            fresh[key] = _opt_int(goal.get(key))
         fresh["target_gold"] = _as_int(goal.get("target_gold"), _DEFAULT_GOLD)
         fresh["target_rocks"] = _as_int(goal.get("target_rocks"), _DEFAULT_ROCKS)
         self.goal = fresh
