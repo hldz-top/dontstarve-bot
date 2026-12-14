@@ -1424,7 +1424,7 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
         settle_s=1.2,
         equip_settle_s=1.0,
         enter_settle_s=1.2,
-        escape_settle_s=0.6,
+        escape_settle_s=1.0,
         # 真机 EquipSkill 靠这一帧动态定位物品菜单的「装备」按钮：
         # slot=0 长矛的按钮在 (2004, 261)，静态 bag_menu_equip 会点空。
         grab_fn=hud_locator._screencap,

@@ -8778,6 +8778,129 @@ class WaitHomeLoadingSceneTests(unittest.TestCase):
         self.assertIn(2.4, sleeps)
 
 
+class EscapeHomeRetryTapTests(unittest.TestCase):
+    """顶栏「回家」首击被系统手势区吞掉时，_wait_home 必须自己补点，不许干等 45 秒。
+
+    实机缺陷：btn_home_top 旧落点 (1910, 42) 落在 Android 横屏顶部 <48px 手势拦截区，
+    input swipe 被吞 → 「是否确认离开世界？」不弹 → 沙盒原地发呆 45 秒被猎犬/树精打死。
+    """
+
+    def _patch_time(self):
+        sleeps = []
+        clock = {"t": 1000.0}
+
+        def _sleep(sec):
+            sleeps.append(sec)
+            clock["t"] = clock["t"] + float(sec or 0.0)
+
+        orig_sleep, orig_time = SP.time.sleep, SP.time.time
+        SP.time.sleep, SP.time.time = _sleep, lambda: clock["t"]
+        return sleeps, clock, orig_sleep, orig_time
+
+    def test_missed_first_tap_retaps_ok_home_ok_and_returns_home(self):
+        sleeps, clock, orig_sleep, orig_time = self._patch_time()
+        taps = []
+        sandbox = {
+            "hp": 140, "in_world": True, "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+        }
+
+        def read_fast():
+            # 补点齐（首击 2 下 + 补点 3 下）之前都算弹窗没出、人还在沙盒。
+            if len(taps) >= 5:
+                return {
+                    "hp": 140, "in_world": True, "scene_kind": "home",
+                    "position": [8.0, 0.0, 8.0],
+                }
+            return dict(sandbox)
+
+        try:
+            skill = SP.RecoverSkill(
+                tap_fn=lambda x, y: taps.append((x, y)),
+                read_fast_fn=read_fast, settle_s=1.0,
+            )
+            got = skill.escape_home(
+                snap={"scene_kind": "sandbox", "position": [0.0, 0.0, 0.0]},
+            )
+        finally:
+            SP.time.sleep, SP.time.time = orig_sleep, orig_time
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        # 无 coords 兜底默认也必须是图标中心 (1910, 60) + 弹窗确定 (1426, 610)。
+        self.assertEqual(taps[:2], [(1910, 60), (1426, 610)])
+        # poll_i==3 补一拍：先补确定、再补回家、再补确定，正好 3 下。
+        self.assertEqual(taps[2:], [(1426, 610), (1910, 60), (1426, 610)])
+        self.assertEqual(len(taps), 5)
+        # 补点节奏：先 0.4s 让上一拍弹窗就绪，再等满 settle 后补确定。
+        self.assertIn(0.4, sleeps)
+        self.assertIn(1.0, sleeps)
+        self.assertIn(2.4, sleeps)  # 确认到家后照常等家园淡入
+        self.assertLess(clock["t"] - 1000.0, 45.0)
+
+    def test_saw_loading_skips_retap(self):
+        sleeps, clock, orig_sleep, orig_time = self._patch_time()
+        taps, reads = [], []
+
+        def read_fast():
+            reads.append(1)
+            if len(reads) == 1:
+                return {
+                    "hp": 140, "in_world": True, "scene_kind": "sandbox",
+                    "position": [0.0, 0.0, 0.0],
+                }
+            if len(reads) == 2:
+                # 这一下其实点中了，已经在切图加载。
+                return {
+                    "hp": 140, "in_world": False, "scene_kind": "unknown",
+                    "position": [0.0, 0.0, 0.0],
+                }
+            if len(reads) <= 3:
+                return {
+                    "hp": 140, "in_world": True, "scene_kind": "sandbox",
+                    "position": [0.0, 0.0, 0.0],
+                }
+            return {
+                "hp": 140, "in_world": True, "scene_kind": "home",
+                "position": [8.0, 0.0, 8.0],
+            }
+
+        try:
+            skill = SP.RecoverSkill(
+                tap_fn=lambda x, y: taps.append((x, y)),
+                read_fast_fn=read_fast, settle_s=1.0,
+            )
+            got = skill._wait_home(
+                [0.0, 0.0, 0.0], clock["t"],
+                home_xy=(1910, 60), ok_xy=(1426, 610),
+            )
+        finally:
+            SP.time.sleep, SP.time.time = orig_sleep, orig_time
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        # 已经见过加载帧（saw_loading=True）：哪怕正好到 poll_i==3 也不误补点 home。
+        self.assertEqual(taps, [])
+        self.assertEqual(sleeps[:2], [2.0, 2.0])
+        self.assertNotIn(0.4, sleeps)
+
+
+class HomeButtonTopCoordTests(unittest.TestCase):
+    """顶栏「回家」落点必须在 Android 横屏顶部手势区之下，否则真机点击被吞。"""
+
+    def test_btn_home_top_sits_below_gesture_strip(self):
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "config", "coords.json",
+        )
+        with open(path, encoding="utf-8") as handle:
+            table = json.load(handle)
+        row = table["btn_home_top"]
+        self.assertTrue(row["verified"])
+        # 基准 2400×1080：yf*1080 必须 >= 52，避开顶部 <48px 系统手势区。
+        self.assertGreaterEqual(round(row["yf"] * 1080), 52)
+        self.assertEqual(round(row["xf"] * 2400), 1910)
+        self.assertEqual(round(row["yf"] * 1080), 60)
+
+
 class SandboxBagWakeupTests(unittest.TestCase):
     """进沙盒后主背包也是懒加载：确认进沙盒后再开合一次背包唤醒 slot 0..9。"""
 

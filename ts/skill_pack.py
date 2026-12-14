@@ -3977,7 +3977,7 @@ class RecoverSkill:
                     False, t0=t0,
                 )
         else:
-            home_xy = (1910, 42)
+            home_xy = (1910, 60)
             ok_xy = (1426, 610)
         before = (snap or {}).get("position")
         before_zone = (snap or {}).get("zone_id")
@@ -3986,7 +3986,10 @@ class RecoverSkill:
             time.sleep(self.settle_s)
         _tap(self.tap_fn, ok_xy)
         if self.settle_s > 0:
-            return self._wait_home(before, t0, before_zone=before_zone)
+            return self._wait_home(
+                before, t0, before_zone=before_zone,
+                home_xy=home_xy, ok_xy=ok_xy,
+            )
         after = None
         if self.read_fast_fn:
             try:
@@ -3998,7 +4001,7 @@ class RecoverSkill:
             return _res(False, "STUCK", "点了回家但坐标没变", True, t0=t0)
         return _res(True, "OK", "顶栏回家并确认", False, t0=t0)
 
-    def _wait_home(self, before, t0, before_zone=None):
+    def _wait_home(self, before, t0, before_zone=None, home_xy=None, ok_xy=None):
         """真机加载要几十秒。离线 settle_s=0 不会进这里。
 
         快读读不到 nearby：回家过加载帧或大瞬移后 _fast_scene 会把场景清成
@@ -4031,7 +4034,7 @@ class RecoverSkill:
                 last, before, before_zone, saw_loading, poll_i, jumped,
             ):
                 # 回城加载瞬间仓库列表可能还挂在主背包上。固定等 2.4 秒：
-                # 真机 escape_settle_s=0.6 时 min(2.5, 0.6*2) 只剩 1.2s，
+                # 旧实现 min(2.5, settle_s*2) 在 settle_s=0.6 时只剩 1.2s，
                 # 家园淡入还没完成就点背包，主背包 slot 1..9 会懒加载漏读。
                 time.sleep(2.4)
                 # 家园主背包懒加载：不开合一次，CInventory.itemLst 可能只剩残缺快照。
@@ -4043,6 +4046,37 @@ class RecoverSkill:
                     _tap(self.tap_fn, close_xy)
                     time.sleep(0.4)
                 return _res(True, "OK", "顶栏回家并确认，已回到家园", False, t0=t0)
+            # 真机首击常被 Android 顶部手势区吞掉：「是否确认离开世界？」没弹，
+            # 只等 45 秒就是原地挨打。仍在沙盒活态且还没切图时，poll_i 3/6 各补
+            # 一拍：先补确定（上一拍弹窗可能已开但确定点早了），再补回家 + 确定。
+            hp_now = _hp_of(last)
+            if (self.tap_fn and home_xy and ok_xy
+                    and poll_i in (3, 6)
+                    and not saw_loading and not jumped
+                    and last.get("in_world") is True
+                    and last.get("scene_kind") == "sandbox"
+                    and (hp_now is None or hp_now > 0)):
+                settle = float(self.settle_s or 0.0)
+                _tap(self.tap_fn, ok_xy)
+                time.sleep(min(0.4, max(0.0, settle)))
+                probe = {}
+                if self.read_fast_fn:
+                    try:
+                        probe = self.read_fast_fn() or {}
+                    except Exception:
+                        probe = {}
+                if not isinstance(probe, dict):
+                    probe = {}
+                probe_hp = _hp_of(probe)
+                left = (
+                    probe.get("in_world") is not True
+                    or probe.get("scene_kind") != "sandbox"
+                    or (probe_hp is not None and probe_hp <= 0)
+                )
+                if not left:
+                    _tap(self.tap_fn, home_xy)
+                    time.sleep(max(0.8, settle))
+                    _tap(self.tap_fn, ok_xy)
             if time.time() >= deadline:
                 break
             time.sleep(2.0)
