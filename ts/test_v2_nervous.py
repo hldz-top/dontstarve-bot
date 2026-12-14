@@ -9337,6 +9337,75 @@ class CraftPanelCleanupTests(unittest.TestCase):
         self.assertEqual(equip.calls[0][1].get("prefab"), "armorwood")
 
 
+class WearBodyArmorSwapTests(unittest.TestCase):
+    """残甲换穿：穿着 <50% 木甲、包里有新甲时必须换上，别每趟回城白造一件。
+
+    真机全量读会把装备栏并进 inventory_items（bag_type=3 / equip_slot=2），
+    所以身上那件残甲也会出现在「背包」明细里，两个坑都要顶住。
+    """
+
+    def _home_with_armor(self, worn_dur, bag_dur):
+        snap = _home()
+        snap["body_armor"] = {"prefab": "armorwood", "dur": worn_dur,
+                              "left": worn_dur, "equip_slot": 2, "bag_type": 3}
+        # 身上这件也会出现在装备栏明细里（真机全量读的口径）。
+        snap["equipped_items"] = [dict(snap["body_armor"])]
+        snap["inventory_items"] = [
+            {"prefab": "armorwood", "num": 1, "dur": bag_dur, "left": bag_dur,
+             "bag_type": 1, "slot": 3},
+        ]
+        if bag_dur is not None and bag_dur >= 50:
+            snap["inventory"] = dict(snap["inventory"], armorwood=1)
+        return snap
+
+    def test_worn_46_swaps_in_fresh_wood_armor(self):
+        world = _World(self._home_with_armor(46, 100))
+        equip = _FnSkill(name="equip")
+        cb, _hip = _cb(world, {"equip": equip})
+        self.assertTrue(cb._wear_body_armor(world.snap))
+        self.assertEqual(len(equip.calls), 1)
+        self.assertEqual(equip.calls[0][1].get("prefab"), "armorwood")
+
+    def test_worn_80_skips_equip(self):
+        world = _World(self._home_with_armor(80, 100))
+        equip = _FnSkill(name="equip")
+        cb, _hip = _cb(world, {"equip": equip})
+        self.assertFalse(cb._wear_body_armor(world.snap))
+        self.assertEqual(equip.calls, [])
+
+    def test_worn_dur_unknown_keeps_old_skip_behavior(self):
+        """旧快照只写 prefab 不写耐久：不能凭猜测脱甲重穿。"""
+        snap = _home(inventory=dict(_home()["inventory"], armorwood=1))
+        snap["body_armor"] = {"prefab": "armorwood"}
+        world = _World(snap)
+        equip = _FnSkill(name="equip")
+        cb, _hip = _cb(world, {"equip": equip})
+        self.assertFalse(cb._wear_body_armor(world.snap))
+        self.assertEqual(equip.calls, [])
+
+    def test_worn_46_without_bag_spare_does_not_equip(self):
+        snap = self._home_with_armor(46, 46)
+        snap["inventory_items"] = []
+        world = _World(snap)
+        equip = _FnSkill(name="equip")
+        cb, _hip = _cb(world, {"equip": equip})
+        self.assertFalse(cb._wear_body_armor(world.snap))
+        self.assertEqual(equip.calls, [])
+
+
+class WoodcutMaxBatchesWiringTests(unittest.TestCase):
+    """真机 turbo 砍树：7 批透传，离线默认仍是 5 批。"""
+
+    def test_registry_passes_max_batches_through(self):
+        self.assertEqual(SP.build_registry(max_batches=7).get(
+            "woodcut").max_batches, 7)
+        self.assertEqual(SP.build_registry().get("woodcut").max_batches, 5)
+
+    def test_live_stack_uses_seven_batches(self):
+        src = inspect.getsource(run_brain.build_live_stack)
+        self.assertIn("max_batches=7", src)
+
+
 class FightCoordsTests(unittest.TestCase):
     def test_new_fight_coords_verified_and_shop_slot_still_false(self):
         import actions

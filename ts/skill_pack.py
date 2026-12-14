@@ -5907,6 +5907,9 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
         tap_fn=tap_fn, read_fast_fn=read_fast_fn, read_full_fn=read_full_fn,
         move_skill=move_skill, craft_skill=craft_skill, btn_fn=btn_fn,
         equip_skill=equip, swing_sleep=kwargs.get("swing_sleep", 0.65),
+        # 真机 turbo 砍树加批数配 swing_sleep=0.30：树倒立即退出，多给的批次
+        # 只在「砍到上限树还站着」的大树上才用得到。离线默认仍是 5 批。
+        max_batches=kwargs.get("max_batches", 5),
         coords=coords, explorer=explorer, walls=walls,
         read_inv_fn=read_inv_fn, read_nearby_fn=read_nearby_fn,
     )

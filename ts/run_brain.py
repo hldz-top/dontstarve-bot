@@ -1436,6 +1436,10 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
         # 砍树热循环：默认 0.65 太慢。真机 0.30，叠加 tap ~0.25s 后约 0.55s/下，
         # 5 刀一批的挨咬检测从 ~4.5s 收到 ~2.7s。WoodcutSkill 离线默认仍是 0.65。
         swing_sleep=0.30,
+        # 5 批 × 5 刀 × ~0.55s/下 只有 ~13.7 秒，3 阶常青树要 ~15 秒才倒，
+        # 大号树连着两轮砍到上限还站着。7 批给到 ~19 秒；树倒立刻退出，
+        # 中小树一秒都不多花。
+        max_batches=7,
     )
     # 真机没标定开背包吃食物。家园 ≤5 级回城约 5 秒免费回满，关掉进食避免空点卡死。
     # 传 coords：btn_attack 未验证时脊髓绝不放行自卫反杀。

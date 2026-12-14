@@ -2291,11 +2291,24 @@ class Cerebellum(object):
         self._invalidate()
 
     def _wear_body_armor(self, obs):
-        """造完木甲补穿一次。已经穿着/包里没有/换装失败都静默，不覆盖造装成功。"""
+        """造完木甲补穿一次。已经穿着耐用的/包里没有/换装失败都静默，不覆盖造装成功。
+
+        身上那件木甲耐久 <50（残甲）而背包主槽里有新甲时必须换穿：皮层
+        `_home_plan` 只看 combat.needs_armor_replenish，残甲会被判成「要补甲」，
+        所以每趟回城都白造一件（8 根原木 + 55 秒 + 仓库格）。之前这里看到
+        body_armor 已经是 armorwood 就直接返回，新甲永远留在包里，下一趟
+        仍是 46% 又造一件。耐久读不到（旧快照只有 prefab）就当「够用」，保持旧行为。
+        """
         try:
+            spare, spare_dur = _bag_armorwood(obs)
             if _body_armor_prefab(obs) == "armorwood":
-                return False
-            if waterline.carried_count(obs, "armorwood") <= 0:
+                worn = _worn_armor_dur(obs)
+                if worn is None or worn >= _ARMOR_SWAP_DUR:
+                    return False
+                # 包里那件并不比身上这件新：换穿无收益，还会两件来回倒。
+                if not spare or (spare_dur is not None and spare_dur <= worn):
+                    return False
+            elif not spare and waterline.carried_count(obs, "armorwood") <= 0:
                 return False
             got = _call(_skill(self.registry, "equip"), "execute",
                         snap=obs, prefab="armorwood")
@@ -3828,6 +3841,85 @@ def _body_armor_prefab(snap):
             if slot == 2:
                 return str(it.get("prefab") or it.get("name") or "")
     return ""
+
+
+# 身体护甲槽。数值同 gamestate_fast.BODY_EQUIP_SLOT / BAG_EQUIP：这里只做
+# 快照上的轻量判定，不为了两个常量把整条内存拆包链路 import 进小脑。
+_ARMOR_BODY_SLOT = 2
+_ARMOR_BAG_EQUIP = 3
+_ARMOR_DUR_KEYS = ("dur", "left", "useLeft", "durability", "uses")
+# 残甲线：和 combat.ARMOR_REPLENISH_DUR / 皮层 _home_plan 的 50 同一口径。
+_ARMOR_SWAP_DUR = 50.0
+
+
+def _armor_row_dur(row):
+    """一条护甲记录上的耐久。各版本字段名不同（dur / left / useLeft），读不到就 None。"""
+    if not isinstance(row, dict):
+        return None
+    for key in _ARMOR_DUR_KEYS:
+        if row.get(key) is not None:
+            return _num(row.get(key))
+    return None
+
+
+def _armor_equip_slot(row):
+    if not isinstance(row, dict):
+        return None
+    try:
+        return int(row.get("equip_slot"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _worn_armor_dur(snap):
+    """身体槽上那件护甲的耐久。没穿/旧快照没有耐久字段都返回 None。"""
+    if not isinstance(snap, dict):
+        return None
+    body = snap.get("body_armor")
+    if isinstance(body, dict):
+        dur = _armor_row_dur(body)
+        if dur is not None:
+            return dur
+    rows = snap.get("equipped_items")
+    if isinstance(rows, list):
+        for it in rows:
+            if _armor_equip_slot(it) == _ARMOR_BODY_SLOT:
+                return _armor_row_dur(it)
+    return None
+
+
+def _bag_armorwood(snap):
+    """背包主槽里的木甲：(有没有, 最高耐久或 None)。
+
+    真机全量读把装备栏也并进 inventory_items（gamestate_fast.BAG_EQUIP /
+    equip_slot=2），所以必须先把身体槽那行剔掉，否则身上这件 46% 残甲会被
+    当成「包里还有一件新甲」，换穿判断形同虚设。
+    """
+    if not isinstance(snap, dict):
+        return False, None
+    items = snap.get("inventory_items")
+    if not isinstance(items, list):
+        return False, None
+    has = False
+    best = None
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        if str(it.get("prefab") or it.get("name") or "") != "armorwood":
+            continue
+        if _armor_equip_slot(it) == _ARMOR_BODY_SLOT:
+            continue
+        try:
+            bag_type = int(it.get("bag_type"))
+        except (TypeError, ValueError):
+            bag_type = None
+        if bag_type == _ARMOR_BAG_EQUIP:
+            continue
+        has = True
+        dur = _armor_row_dur(it)
+        if dur is not None and (best is None or dur > best):
+            best = dur
+    return has, best
 
 
 def _bag_looks_lazy(snap):
