@@ -10634,6 +10634,65 @@ class CortexFightGearPlanTests(unittest.TestCase):
                          ["craft_gear", "travel"])
         self.assertEqual(plan["plan"][0]["args"]["items"], ["axe"])
 
+    def test_home_plan_zero_axe_still_crafts_armorwood_before_heading_out(self):
+        """0 斧残局 + flint=0 + 火把够：出门补燧石前先造木甲，绝不裸奔。"""
+        obs = _home(
+            inventory={"axe": 0, "torch": 2, "log": 0, "flint": 0,
+                       "cutgrass": 37, "twigs": 6},
+            warehouse={"log": 518},
+            equipped=None,
+            bag_free_slots=10,
+        )
+        plan = cortex._home_plan(obs)
+        self.assertEqual([step["tool"] for step in plan["plan"]],
+                         ["craft_gear", "travel"])
+        self.assertEqual(plan["plan"][0]["args"]["items"], ["armorwood"])
+        self.assertEqual(plan["plan"][1]["args"]["dest"], "sandbox")
+        # 刚回城仓库还没展开（warehouse=None），只靠海马体记过的入库原木也认。
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood", 40, batch_logs=40)
+        hip.record_deposit(8)
+        obs_no_house = _home(
+            inventory={"axe": 0, "torch": 2, "log": 0, "flint": 0,
+                       "cutgrass": 37, "twigs": 6},
+            warehouse=None,
+            equipped=None,
+            bag_free_slots=10,
+        )
+        plan_no_house = cortex._home_plan(obs_no_house, hip)
+        self.assertEqual([step["tool"] for step in plan_no_house["plan"]],
+                         ["craft_gear", "travel"])
+        self.assertEqual(plan_no_house["plan"][0]["args"]["items"], ["armorwood"])
+        self.assertEqual(plan_no_house["plan"][1]["args"]["dest"], "sandbox")
+
+    def test_home_plan_zero_axe_skips_armor_craft_when_one_worn_one_spare(self):
+        """已有 1 穿 + 1 备木甲：0 斧残局也不再重复造甲，直接出门。"""
+        obs = _home(
+            inventory={"axe": 0, "torch": 2, "log": 0, "flint": 0,
+                       "cutgrass": 37, "twigs": 6, "armorwood": 2},
+            warehouse={"log": 518},
+            equipped=None,
+            body_armor={"prefab": "armorwood", "equip_slot": 2},
+            bag_free_slots=10,
+        )
+        plan = cortex._home_plan(obs)
+        self.assertEqual([step["tool"] for step in plan["plan"]], ["travel"])
+        self.assertEqual(plan["plan"][0]["args"]["dest"], "sandbox")
+
+    def test_home_plan_zero_axe_no_torch_no_grass_still_enters_sandbox(self):
+        """0 斧 + 没火把 + 没草：保持原样直接走 0 斧残局进沙盒。"""
+        obs = _home(
+            inventory={"axe": 0, "torch": 0, "log": 0, "flint": 0,
+                       "cutgrass": 0, "twigs": 0},
+            warehouse={"log": 518},
+            equipped=None,
+            bag_free_slots=10,
+        )
+        plan = cortex._home_plan(obs)
+        self.assertEqual([step["tool"] for step in plan["plan"]], ["travel"])
+        self.assertEqual(plan["plan"][0]["args"]["dest"], "sandbox")
+        self.assertIn("0 斧残局也进沙盒", plan["thought"])
+
     def test_home_plan_tops_up_to_two_torches_before_fight_gear(self):
         # 出门契约：先保证斧头，再保证 2 根火把，最后才谈长矛+木甲。
         obs = _home(

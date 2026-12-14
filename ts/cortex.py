@@ -836,9 +836,12 @@ def _home_plan(obs, hippocampus=None, last_result=None):
             _step("travel", {"dest": "sandbox"}),
             _harvest_step(hippocampus),
         ])
-    # 斧头和火把都齐了才谈防身：缺矛就补矛，缺甲就补甲。料不够不动，保持旧路径。
-    if _has_any(obs, _AXES) and torch_cnt > 0:
+    # 出门前备防身：有斧缺矛就补矛、缺甲就补甲；0 斧残局只补不耗燧石的木甲。
+    if torch_cnt > 0:
         need = _home_fight_gear(obs, hippocampus)
+        if not _has_any(obs, _AXES):
+            # 0 斧残局出门补燧石前同样先造木甲（不耗燧石），避免裸奔撞猎犬。
+            need = [item for item in need if item == "armorwood"]
         if need:
             return _pack("出门前备齐长矛+木甲（1 穿 + 1 备）", "continue", [
                 _step("craft_gear", {"items": need}),
