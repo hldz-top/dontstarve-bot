@@ -3125,10 +3125,10 @@ class Cerebellum(object):
         """天亮了还举着火把，包里有斧就切回去，省火把耐久。失败静默。"""
         return self._sheath_torch(obs, force_refresh=True)
 
-    def _step_frontier(self, obs, max_attempts=3, max_steps=6):
+    def _step_frontier(self, obs, max_attempts=6, max_steps=6):
         """撞海崖当场标封锁并换向，同一步最多 max_attempts 个方向。
 
-        白天默认 3 次尝试 × 6 步；黑夜夜探传 (1, 3) 只走一段短步，
+        白天默认 6 次尝试 × 6 步；黑夜夜探传 (1, 3) 只走一段短步，
         走完立刻回去复查火把耐久。
         """
         now = self._now()
@@ -3136,7 +3136,7 @@ class Cerebellum(object):
         try:
             attempts = max(1, int(max_attempts))
         except (TypeError, ValueError):
-            attempts = 3
+            attempts = 6
         try:
             steps = max(1, int(max_steps))
         except (TypeError, ValueError):

@@ -13207,5 +13207,79 @@ class FloatingPlaceButtonTests(unittest.TestCase):
         self.assertEqual(SP.WOOD_LOG_FALL_S, 0.6)
 
 
+class OceanFrontierLineTests(unittest.TestCase):
+    def test_next_frontier_skips_sea_behind_blocked_cliff(self):
+        ex = SP.MapExplorer(cell_size=16.0)
+        c0 = (0, -6)
+        ex.blocked = {(-1, -5), (0, -5), (1, -5)}
+        ex.visited = {(-1, -6), (1, -6), (-1, -7), (0, -7), (1, -7)}
+        # 墙后的第 2 圈海格确实会被直线遮挡判定拦住。
+        for cell in ((0, -4), (-1, -4), (1, -4)):
+            self.assertTrue(ex._line_hits_blocked(c0, cell))
+        dest = ex.next_frontier([0.0, 0.0, -6.0 * 16.0], max_ring=4)
+        self.assertIsNotNone(dest)
+        cell = ex.cell_of(dest)
+        self.assertNotIn(cell, {(0, -4), (-1, -4), (1, -4)})
+        self.assertNotIn(cell, ex.blocked)
+        self.assertNotIn(cell, ex.visited)
+        self.assertFalse(ex._line_hits_blocked(c0, cell))
+
+    def test_next_frontier_dead_end_peninsula_retreats_along_bridge(self):
+        ex = SP.MapExplorer(cell_size=16.0)
+        c0 = (0, -6)
+        ex.visited = {(0, -7), (0, -8)}
+        blocked = {
+            (-1, -5), (0, -5), (1, -5),
+            (-1, -6), (1, -6),
+            (-1, -7), (1, -7),
+        }
+        for dz in range(-8, -3):
+            for dx in range(-2, 3):
+                if max(abs(dx), abs(dz - (-6))) != 2:
+                    continue
+                cell = (dx, dz)
+                if cell != (0, -8):
+                    blocked.add(cell)
+        ex.blocked = blocked
+        # 第一圈四面无路，第二圈也全封；清空 visited 后只能沿南向陆桥回撤。
+        dest = ex.next_frontier([0.0, 0.0, -6.0 * 16.0], max_ring=2)
+        self.assertEqual(dest, ex.center_of((0, -7)))
+        self.assertNotIn((0, -4), ex.visited)
+        self.assertFalse(ex._line_hits_blocked(c0, ex.cell_of(dest)))
+
+    def test_step_frontier_default_tries_six_and_keeps_explicit_one(self):
+        class _FlakyMove(object):
+            def __init__(self, world, fails):
+                self.world = world
+                self.fails = fails
+                self.calls = []
+
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                z = target[2] if len(target) > 2 else target[1]
+                point = [float(target[0]), float(z)]
+                self.calls.append(point)
+                if len(self.calls) <= self.fails:
+                    return {
+                        "ok": False, "arrived": False,
+                        "off_route": True, "dist": 12.0,
+                    }
+                self.world.snap["position"] = [point[0], 0.0, point[1]]
+                return {"ok": True, "arrived": True, "dist": 0.4}
+
+        world = _World(_sandbox(position=[0.0, 0.0, 0.0]))
+        move = _FlakyMove(world, fails=4)
+        cb, _hip = _cb(world, {}, move=move, now=5000.0,
+                       explorer=SP.MapExplorer(cell_size=16.0))
+        self.assertTrue(cb._step_frontier(world.snap))
+        self.assertEqual(len(move.calls), 5)
+
+        world2 = _World(_sandbox(position=[0.0, 0.0, 0.0]))
+        move2 = _FlakyMove(world2, fails=4)
+        cb2, _hip2 = _cb(world2, {}, move=move2, now=5000.0,
+                         explorer=SP.MapExplorer(cell_size=16.0))
+        self.assertFalse(cb2._step_frontier(world2.snap, max_attempts=1))
+        self.assertEqual(len(move2.calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

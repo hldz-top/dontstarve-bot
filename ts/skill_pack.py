@@ -1836,6 +1836,8 @@ class MapExplorer:
             for cell in self._ring(c0, r):
                 if cell in self.visited or cell in self.blocked:
                     continue
+                if self._line_hits_blocked(c0, cell):
+                    continue
                 center = self.center_of(cell)
                 if self._wall_blocks(walls, cur_xz, center, now):
                     continue
@@ -1856,6 +1858,25 @@ class MapExplorer:
                     best_dist = dist
                     best_key = key
         return best
+
+    def _line_hits_blocked(self, origin, cell):
+        """从当前格走到外环格会不会直线穿过已封锁格。"""
+        if not self.blocked:
+            return False
+        dx = cell[0] - origin[0]
+        dz = cell[1] - origin[1]
+        steps = max(abs(dx), abs(dz))
+        if steps <= 1:
+            return False
+        for k in range(1, steps):
+            t = float(k) / float(steps)
+            mid = (
+                int(round(origin[0] + dx * t)),
+                int(round(origin[1] + dz * t)),
+            )
+            if mid != origin and mid != cell and mid in self.blocked:
+                return True
+        return False
 
     def _wall_blocks(self, walls, cur_xz, center, now):
         if walls is None or not hasattr(walls, "is_blocked"):
