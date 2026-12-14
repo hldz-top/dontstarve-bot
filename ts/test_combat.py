@@ -79,7 +79,8 @@ class CombatConstantsTests(unittest.TestCase):
         self.assertEqual(combat.BLIND_TREEGUARD_DROP, 40.0)
         self.assertEqual(muscle_memory._URGENT_FAST_RADIUS,
                          combat.URGENT_FAST_RADIUS)
-        for prefab in ("leif", "leif_sparse", "treeguard", "frog", "spider",
+        for prefab in ("leif", "leif_sparse", "leif_lumpy", "leif_lumpy_build",
+                       "treeguard", "frog", "spider",
                        "spider_warrior", "tentacle", "deerclops", "bearger",
                        "dragonfly", "crawlinghorror", "terrorbeak"):
             self.assertIn(prefab, combat.AVOID_ONLY_HOSTILES, prefab)
@@ -87,6 +88,23 @@ class CombatConstantsTests(unittest.TestCase):
 
 class EngageableHostileTests(unittest.TestCase):
     """平时躲怪不打：只有猎犬系在自卫场景可以反杀。"""
+
+    def test_leif_lumpy_build_is_avoid_only_and_never_fights(self):
+        """黑夜营火续砍偷袭的那只树精守卫：明确只躲不打，绝不开打。"""
+        guard = _unit("leif_lumpy_build", 4.0, 3.0, 2.0, uid=7)
+        self.assertTrue(combat.is_avoid_only_hostile(guard))
+        self.assertFalse(combat.is_engageable_hostile(guard))
+        # 引擎前后缀/大小写变体都要认得（leif_ 前缀兜住新长出来的变体）。
+        for name in ("leif_lumpy", "ds_leif_lumpy_build", "LEIF_LUMPY_BUILD",
+                     "leif_sparse_build", "treeguard_build", "leif"):
+            self.assertTrue(combat.is_avoid_only_hostile(_unit(name, 5.0)), name)
+            self.assertFalse(combat.is_engageable_hostile(_unit(name, 5.0)), name)
+        # 满血满装 + 白天也不许开打：单只和混编都回退躲避。
+        self.assertIsNone(combat.evaluate_combat_gate(
+            _combat_obs(hostiles=[guard]), 140))
+        self.assertIsNone(combat.evaluate_combat_gate(
+            _combat_obs(hostiles=[_unit("hound", 8.0, 6.0, 6.0, uid=1), guard]),
+            140))
 
     def test_hound_family_is_engageable(self):
         for prefab in ("hound", "hound_build", "firehound", "firehound_build",

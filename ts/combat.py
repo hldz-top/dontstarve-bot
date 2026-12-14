@@ -27,12 +27,18 @@ import waterline
 # 树精/蜘蛛/角蛙/Boss 绝不主动打，连名单都不进。
 ENGAGE_HOSTILES = ("hound", "firehound", "icehound")
 # 只躲不打。认识它们是为了绕开、撤离，不是为了开打。
+# leif_lumpy_build 是 Run 里黑夜营火续砍偷袭的那只树精守卫：真机 prefab 带
+# _build 后缀，去掉后是 leif_lumpy，prefix 匹配同样兜住 leif_sparse_build。
 AVOID_ONLY_HOSTILES = (
-    "leif", "leif_sparse", "treeguard", "frog", "spider", "spider_warrior",
+    "leif", "leif_sparse", "leif_lumpy", "leif_lumpy_build", "treeguard",
+    "frog", "spider", "spider_warrior",
     "tentacle", "tallbird", "deerclops", "bearger", "dragonfly", "moose",
     "bishop", "knight", "rook", "crawlinghorror", "terrorbeak", "krampus",
     "walrus", "merm", "killerbee",
 )
+# 树精一系的引擎变体（leif_lumpy_build / leif_sparse_build / treeguard_build）
+# 按前缀认，别让新长出来的名字掉出「只躲不打」名单。
+AVOID_ONLY_PREFIXES = ("leif_", "treeguard_")
 # 自卫反杀五重门槛：血线、矛+甲、怪数上限、战场半径、攻击键。缺一条一律撤离。
 FIGHT_HP_MIN = 85
 FIGHT_FLEE_HP = 65.0
@@ -292,6 +298,24 @@ def _hp_drop_of(obs, act=None):
     return max(valid) if valid else None
 
 
+def is_avoid_only_hostile(unit):
+    """是不是「只躲不打」的树精守卫/其它高危怪。
+
+    先按原名精确查（leif_lumpy_build 这类带引擎后缀的真机名），再按
+    domain_kb.engine_prefab 去掉 ds_/_build/_basic 前后缀查一次；树精一系
+    还额外认 leif_ / treeguard_ 前缀，免得新变体掉出只躲不打名单。
+    """
+    if not isinstance(unit, dict):
+        return False
+    raw = str(unit.get("prefab") or unit.get("name") or "").strip().lower()
+    if raw and raw in AVOID_ONLY_HOSTILES:
+        return True
+    stem = domain_kb.engine_prefab(raw)
+    if not stem:
+        return False
+    return stem in AVOID_ONLY_HOSTILES or stem.startswith(AVOID_ONLY_PREFIXES)
+
+
 def is_engageable_hostile(unit):
     """能不能自卫反杀：活体敌怪（非巢穴）且去引擎后缀后属于猎犬系。
 
@@ -300,6 +324,8 @@ def is_engageable_hostile(unit):
     if not isinstance(unit, dict):
         return False
     if not domain_kb.is_hostile_unit(unit) or domain_kb.is_hostile_nest_unit(unit):
+        return False
+    if is_avoid_only_hostile(unit):
         return False
     stem = domain_kb.engine_prefab(unit.get("prefab") or unit.get("name"))
     return bool(stem) and stem in ENGAGE_HOSTILES

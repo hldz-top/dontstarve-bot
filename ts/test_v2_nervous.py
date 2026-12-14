@@ -7498,6 +7498,143 @@ class NightCampfireChopTests(unittest.TestCase):
         self.assertEqual(wood.calls, [])
 
 
+class _NightAttackSens(object):
+    """砍树被偷袭时只许内存快读：全量截屏 / 轮盘 OCR 都记一次账，用断言卡死。"""
+
+    def __init__(self, world, view):
+        self.world = world
+        self.view = view
+        self.observe_calls = 0
+        self.clock_calls = 0
+
+    def observe(self, force=False, ttl=8.0, check_clock=True):
+        self.observe_calls += 1
+        return self.world.observe(force=force)
+
+    def check_clock_only(self):
+        self.clock_calls += 1
+        return self.world.check_clock_only()
+
+    def read_nearby(self):
+        return dict(self.view)
+
+    def read_inventory(self):
+        out = {}
+        for key in ("inventory", "inventory_items", "equipped", "equipped_items",
+                    "body_armor", "bag_free_slots"):
+            if self.view.get(key) is not None:
+                out[key] = self.view[key]
+        return out
+
+    def read_fast(self):
+        return {"hp": 120, "position": [0.0, 0.0, 0.0]}
+
+
+class NightCampfireUnderAttackTests(unittest.TestCase):
+    """Run：黑夜营火续砍被树精守卫（leif_lumpy_build）偷袭，站桩 4 秒全量
+    截屏 + 读表盘，第二掌直接拍死。收到 UNDER_ATTACK 必须零截屏立刻跑。
+    """
+
+    def _rig(self, view, wood_fn, phase="night"):
+        snap = _sandbox(
+            time_phase=phase,
+            hp=140,
+            equipped={"prefab": "axe", "dur": 40},
+            inventory={"cutgrass": 5, "twigs": 5, "log": 4, "torch": 1, "axe": 1},
+            nearby=[{"id": 90, "prefab": "campfire", "x": 2.0, "z": 0.0}],
+            choppable_trees=[_tree(1, 4.0, 0.0)],
+        )
+        world = _World(snap, phase=phase)
+        sens = _NightAttackSens(world, view)
+        night = _FnSkill(name="night_hold")
+        escape = _FnSkill(name="escape_home")
+        wood = _FnSkill(name="woodcut", fn=wood_fn)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(),
+            hippocampus.Hippocampus(path=False),
+            _Reg(night_hold=night, place_building=_FnSkill("place_building"),
+                 woodcut=wood, escape_home=escape),
+            move_skill=_Move(world), now_fn=lambda: 1000.0,
+            night_poll_s=0.0, rest_poll_s=0.0, sweep_settle_s=0.0,
+            coords=_NIGHT_CAMPFIRE_COORDS, max_night_polls=2,
+        )
+        return cb, snap, night, wood, escape, sens
+
+    def test_under_attack_never_screenshots_and_escapes_immediately(self):
+        guard = {"id": 51, "prefab": "leif_lumpy_build", "dist": 3.0,
+                 "x": 3.0, "z": 0.0}
+        view = {
+            "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+            "nearby": [
+                {"id": 90, "prefab": "campfire", "x": 2.0, "z": 0.0},
+                dict(guard),
+            ],
+            "hostiles": [dict(guard)],
+            "choppable_trees": [_tree(1, 4.0, 0.0)],
+            "inventory": {"cutgrass": 5, "twigs": 5, "log": 4, "torch": 1, "axe": 1},
+        }
+        cb, snap, night, wood, escape, sens = self._rig(
+            view,
+            lambda snap=None, **kw: _res(
+                code="UNDER_ATTACK", reason="被树精守卫拍",
+                delta={"hp": 120, "hp_drop": 20},
+            ),
+        )
+        self.assertTrue(cb._night_campfire_chop_step(snap, night))
+        self.assertEqual(len(wood.calls), 1)
+        # 零截屏极速保命：不 observe(force=True)、不读轮盘、不再举火把砍下一棵。
+        self.assertEqual(sens.observe_calls, 0)
+        self.assertEqual(sens.clock_calls, 0)
+        self.assertEqual(night.calls, [])
+        self.assertEqual(len(escape.calls), 1)
+        self.assertEqual(escape.calls[0][0], "escape_home")
+
+    def test_under_attack_without_visible_hostile_still_escapes(self):
+        """脊髓没命中（视野还没刷出怪）也不许站桩：兜底直接撤离收摊。"""
+        view = {
+            "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+            "nearby": [{"id": 90, "prefab": "campfire", "x": 2.0, "z": 0.0}],
+            "hostiles": [],
+            "choppable_trees": [_tree(1, 4.0, 0.0)],
+            "inventory": {"cutgrass": 5, "twigs": 5, "log": 4, "torch": 1, "axe": 1},
+        }
+        cb, snap, night, wood, escape, sens = self._rig(
+            view,
+            lambda snap=None, **kw: _res(
+                code="UNDER_ATTACK", reason="被拍但视野没刷出怪",
+                delta={"hp": 120, "hp_drop": 0},
+            ),
+        )
+        self.assertTrue(cb._night_campfire_chop_step(snap, night))
+        self.assertEqual(sens.observe_calls, 0)
+        self.assertEqual(sens.clock_calls, 0)
+        self.assertEqual(night.calls, [])
+        self.assertEqual(len(escape.calls), 1)
+
+    def test_clean_chop_keeps_light_refresh_without_full_observe(self):
+        """正常砍完一棵仍走轻量刷新：视野+背包都在就不全量截屏。"""
+        view = {
+            "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+            "nearby": [{"id": 90, "prefab": "campfire", "x": 2.0, "z": 0.0}],
+            "hostiles": [],
+            "choppable_trees": [_tree(1, 4.0, 0.0), _tree(2, 5.0, 0.0)],
+            "inventory": {"cutgrass": 5, "twigs": 5, "log": 6, "torch": 1, "axe": 1},
+        }
+        cb, snap, night, wood, escape, sens = self._rig(
+            view,
+            lambda snap=None, **kw: _res(reason="砍倒并捡木", delta={"log": 2}),
+        )
+        self.assertFalse(cb._night_campfire_chop_step(snap, night))
+        self.assertEqual(sens.observe_calls, 0)
+        # 天亮判定仍要看表盘；砍完这一棵还没入夜逻辑结束，必须查一次。
+        self.assertEqual(sens.clock_calls, 1)
+        self.assertEqual(escape.calls, [])
+        self.assertEqual(snap.get("inventory", {}).get("log"), 6)
+
+
 class HarvestBatchCerebellumTests(unittest.TestCase):
     """小脑批砍：去掉循环头二次全量读，判空后本地批挖 + 自己开图找新林。"""
 
@@ -9509,6 +9646,9 @@ class FightHostileReflexTests(unittest.TestCase):
         # 平时躲怪不打：树精/蜘蛛/角蛙一律只躲不打（新策略，旧断言是反的）。
         avoid_cases = [
             ("leif", [{"id": 1, "prefab": "leif", "dist": 6.0, "x": 5.0, "z": 3.0}]),
+            # 黑夜营火续砍偷袭的树精守卫：满血满装也绝不 fight_hostile。
+            ("leif_lumpy_build", [{"id": 9, "prefab": "leif_lumpy_build",
+                                   "dist": 4.0, "x": 3.0, "z": 2.0}]),
             ("treeguard", [{"id": 1, "prefab": "treeguard_build", "dist": 6.0,
                             "x": 5.0, "z": 3.0}]),
             ("frog", [{"id": 1, "prefab": "FROG_BUILD", "dist": 4.0,

@@ -287,6 +287,16 @@ def _free_slots(obs):
     return _num(obs.get("bag_free_slots"))
 
 
+def _still_alive_in_sandbox(obs):
+    """人物还在沙盒且没死。读不到 hp 按活人处理（宁可回城，不站桩挨第二掌）。"""
+    if not isinstance(obs, dict):
+        return False
+    if obs.get("scene_kind") != "sandbox" or obs.get("in_world") is False:
+        return False
+    hp = _num(obs.get("hp", obs.get("health")))
+    return hp is None or hp > 0
+
+
 def _harvest_clock_only(obs, chopped, clock_skip):
     """白天距夜还远时，连续 2 棵树跳过表盘 OCR。返回 (clock_only, new_skip)。
 
@@ -2492,8 +2502,9 @@ class Cerebellum(object):
     def _night_campfire_chop_step(self, obs, night_skill):
         """营火圈内砍 1 棵树。True=守夜收摊，False=继续守夜轮询。
 
-        生火失败本夜不再重试；每次砍完立即全量复检，营火消失/圈内无树/背包满
-        或掉血风险都先把火把举回来，绝不摸黑站着。
+        生火失败本夜不再重试；砍完复检（优先轻量读，缺视野/背包才回退全量），
+        营火消失/圈内无树/背包满或掉血风险都先把火把举回来，绝不摸黑站着。
+        被偷袭（UNDER_ATTACK）例外：立刻走零截屏保命通道收摊，绝不站桩复检。
         """
         fire_xyz = None
         fire = self._campfire_anchor(obs)
@@ -2517,10 +2528,21 @@ class Cerebellum(object):
             wood, obs, dig_stump=False,
             anchor_xyz=fire_xyz, max_anchor_dist=_CAMPFIRE_LIGHT_DIST,
         )
-        # 每次砍完立即强制复检：先重读全量，再查血量/敌怪/时间。
-        fresh = self._observe(force=True)
-        if isinstance(fresh, dict) and fresh:
-            obs = self._merge_obs(obs, fresh)
+        if _code(result) == "UNDER_ATTACK":
+            # 黑夜营火续砍被树精守卫（leif_lumpy_build）偷袭：这一口掉血先并进
+            # 观测，立刻走白天 harvest_forest 同一条零截屏极速保命通道。全量
+            # observe(force=True) 要截屏 + 读轮盘（真机 ~4 秒），树精第二掌就会
+            # 把人拍死在营火旁，所以这里既不截屏也不读表盘。
+            obs = self._sync_attack(result, obs)
+            hit = self._check_r0_only(obs)
+            if hit is None and _still_alive_in_sandbox(obs):
+                # 脊髓没命中（视野还没刷出怪/血量还够）也不许接着砍：直接撤离。
+                # 读不到 hp 时按活人处理，宁可白跑一趟回城，也不站桩等第二掌。
+                self._escape(obs)
+            # 本夜守夜到此为止：不再举火把、不再砍下一棵，交给下一夜重评估。
+            return True
+        # 每次砍完立即复检：能走轻量读就不截全屏，缺视野/背包才回退全量。
+        obs = self._refresh_harvest_obs(obs)
         self._note_chop_drop(obs, result)
         scene = obs.get("scene_kind")
         if (scene and scene != "sandbox") or obs.get("in_world") is False:
