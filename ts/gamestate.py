@@ -83,6 +83,19 @@ def untag(p):
     return p & TAG_MASK
 
 
+def _is_not_klass_block(buf):
+    """分配器/类型缓存里的 `~klass` 假块，不是真对象。
+
+    冷启动扫早期匿名段（实测 0x71f0000000 的 4MB 块）会命中：
+      +0  == klass 指针，+8(monitor) == 0，+48 == ~klass（klass 按位取反）。
+    它满足 `+0==class and +8==0` 的对象起始判定，但 +P_SELF 是脏值/0；
+    真对象的 +48 是 castClass/declaringType 一类指针，不会恰好等于 ~klass。
+    """
+    if len(buf) < 56:
+        return False
+    return u64(buf, 48) == ((~u64(buf, 0)) & 0xFFFFFFFFFFFFFFFF)
+
+
 def adb(*args, binary=False):
     r = subprocess.run([ADB, "-s", DEVICE] + list(args), capture_output=True)
     return r.stdout if binary else r.stdout.decode("utf-8", "replace")
@@ -444,8 +457,11 @@ class Il2Cpp(object):
                     if ti is None or len(out[ti]) >= limit:
                         continue
                     a = base + i
-                    b = read_mem(self.pid, a, 16)
-                    if len(b) == 16 and untag(struct.unpack_from("<Q", b, 0)[0]) \
+                    # 读 56 字节：+48 用来识别分配器/类型缓存的 ~klass 假块
+                    b = read_mem(self.pid, a, 56)
+                    if len(b) < 16 or _is_not_klass_block(b):
+                        continue
+                    if untag(struct.unpack_from("<Q", b, 0)[0]) \
                             == self.classes[ti][0] and struct.unpack_from("<Q", b, 8)[0] == 0:
                         out[ti].append(a)
                 if all(out[t] for t in need):
@@ -464,8 +480,10 @@ class Il2Cpp(object):
         out = []
         for _ti, slot in got.items():
             a = untag(slot)
-            b = read_mem(self.pid, a, 16)
-            if len(b) == 16 and untag(struct.unpack_from("<Q", b, 0)[0]) == cls \
+            b = read_mem(self.pid, a, 56)
+            if len(b) < 16 or _is_not_klass_block(b):
+                continue
+            if untag(struct.unpack_from("<Q", b, 0)[0]) == cls \
                     and struct.unpack_from("<Q", b, 8)[0] == 0:
                 out.append(a)
                 if len(out) >= limit:
@@ -522,10 +540,18 @@ def read_state(ic):
         insts = inst_map.get(ti, [])
         st["unit_manager_instances"] = len(insts)
         if insts:
-            um = obj_at(ic, insts[0])
+            # 冷启动可能先命中过假块；这里再按 <Self> 指针挑第一个真 UnitManager，
+            # 全都挑不出来才退回 insts[0]。
+            um_addr = insts[0]
+            for a in insts:
+                b = read_mem(ic.pid, a, P_SELF + 8)
+                if len(b) >= P_SELF + 8 and untag(u64(b, P_SELF)) > 0x1000:
+                    um_addr = a
+                    break
+            um = obj_at(ic, um_addr)
             st["user_obj_id"] = i32(um, 84)
             st["current_unit_id"] = i32(um, 104)
-            st["unit_manager_addr"] = hex(insts[0])
+            st["unit_manager_addr"] = hex(um_addr)
             # 静态字段（class+0xb8）
             sf = ic.static_fields(ti)
             if sf:

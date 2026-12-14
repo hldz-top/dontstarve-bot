@@ -1,5 +1,5 @@
 """离线重构回归。不点屏幕、不扫堆、不连 jev。"""
-import json, os, sys, unittest
+import json, os, struct, sys, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -112,6 +112,145 @@ class FuseTests(unittest.TestCase):
             self.assertNotEqual(r["inventory"], {})
         finally:
             GF._read_fast, GF._cache_load, GF._LAST_DISCOVER_TS = saved
+
+
+class _FakeMeta(object):
+    def type_index_of(self, name, namespace=None):
+        return {"UnitManager": 11, "ZoneInfo": 22}.get(name)
+
+
+class _FakeIc(object):
+    """gamestate.Il2Cpp 的只内存替身：不扫堆、不调 adb。"""
+
+    def __init__(self, instances):
+        self.pid = 1
+        self.meta = _FakeMeta()
+        self.classes = {11: (0x7100001000, "UnitManager", ""),
+                        22: (0x7100001100, "ZoneInfo", "")}
+        self._insts = list(instances)
+
+    def discover_classes(self, tis):
+        pass
+
+    def instances_multi(self, tis, limit=64, budget_mb=1000):
+        return {t: (list(self._insts) if t == 11 else []) for t in tis}
+
+    def static_fields(self, ti):
+        return 0
+
+
+class GamestateKlassBlockTests(unittest.TestCase):
+    """冷启动 ~klass 假块回归（2026-12-14 实测 player_self=null 的根因）。"""
+
+    KLASS = 0x7100001000
+
+    def _patch_read_mem(self, G, table):
+        saved = G.read_mem
+
+        def fake(pid, addr, size, *a, **kw):
+            return table.get(addr, b"")[:size]
+
+        G.read_mem = fake
+        self.addCleanup(setattr, G, "read_mem", saved)
+
+    def test_is_not_klass_block(self):
+        import gamestate as G
+        fake = bytearray(56)
+        struct.pack_into("<Q", fake, 0, self.KLASS)
+        struct.pack_into("<Q", fake, 48, (~self.KLASS) & 0xFFFFFFFFFFFFFFFF)
+        self.assertTrue(G._is_not_klass_block(bytes(fake)))
+
+        real = bytearray(56)
+        struct.pack_into("<Q", real, 0, self.KLASS)
+        struct.pack_into("<Q", real, 48, 0x7100009000)
+        self.assertFalse(G._is_not_klass_block(bytes(real)))
+        # 短缓冲（读不满 56 字节）不能误判成假块
+        self.assertFalse(G._is_not_klass_block(bytes(real)[:16]))
+
+    def test_instances_multi_filters_klass_block(self):
+        import gamestate as G
+        base = 0x7100000000
+        fake_addr, real_addr = base + 0x100, base + 0x400
+        fake = bytearray(56)
+        struct.pack_into("<Q", fake, 0, self.KLASS)
+        struct.pack_into("<Q", fake, 48, (~self.KLASS) & 0xFFFFFFFFFFFFFFFF)
+        real = bytearray(56)
+        struct.pack_into("<Q", real, 0, self.KLASS)
+        struct.pack_into("<Q", real, 48, 0x7100009000)
+        region = bytearray(G.PAGE * 4)
+        struct.pack_into("<Q", region, 0x100, self.KLASS)
+        struct.pack_into("<Q", region, 0x400, self.KLASS)
+        table = {base: bytes(region), fake_addr: bytes(fake), real_addr: bytes(real)}
+        self._patch_read_mem(G, table)
+
+        ic = G.Il2Cpp.__new__(G.Il2Cpp)
+        ic.pid = 1
+        ic.classes = {7: (self.KLASS, "UnitManager", "")}
+        ic._regions = lambda kind="object": [(base, base + G.PAGE * 4, "")]
+
+        got = ic.instances_multi([7])
+        # 假块在扫描顺序里更靠前；过滤后不能提前 return 掉后面的真实例
+        self.assertEqual(got[7], [real_addr])
+
+    def test_instances_filters_klass_block(self):
+        import gamestate as G
+        fake_addr, real_addr = 0x7100003000, 0x7100004000
+        fake = bytearray(56)
+        struct.pack_into("<Q", fake, 0, self.KLASS)
+        struct.pack_into("<Q", fake, 48, (~self.KLASS) & 0xFFFFFFFFFFFFFFFF)
+        real = bytearray(56)
+        struct.pack_into("<Q", real, 0, self.KLASS)
+        struct.pack_into("<Q", real, 48, 0x7100009000)
+        table = {fake_addr: bytes(fake), real_addr: bytes(real)}
+        self._patch_read_mem(G, table)
+
+        ic = G.Il2Cpp.__new__(G.Il2Cpp)
+        ic.pid = 1
+        ic.classes = {7: (self.KLASS, "UnitManager", "")}
+        ic._scan = lambda needles, kind="object": ({0: fake_addr}, 1)
+        self.assertEqual(ic.instances(7), [])
+        ic._scan = lambda needles, kind="object": ({0: real_addr}, 1)
+        self.assertEqual(ic.instances(7), [real_addr])
+
+    def _read_state_memory(self, G):
+        klass = self.KLASS
+        inst0, inst1, self_obj = 0x7100003000, 0x7100004000, 0x7100005000
+        um0 = bytearray(0x400)
+        struct.pack_into("<Q", um0, 0, klass)
+        struct.pack_into("<i", um0, 84, -1275068299)   # 假块/残片上的脏值
+        um1 = bytearray(0x400)
+        struct.pack_into("<Q", um1, 0, klass)
+        struct.pack_into("<Q", um1, G.P_SELF, self_obj)
+        struct.pack_into("<i", um1, 84, 42)
+        struct.pack_into("<i", um1, 104, 7)
+        ps = bytearray(0x400)
+        struct.pack_into("<i", ps, G.F_HP, 140)
+        struct.pack_into("<i", ps, G.F_HUNGER, 160)
+        struct.pack_into("<i", ps, G.F_SANITY, 140)
+        mem = {inst0: bytes(um0), inst1: bytes(um1), self_obj: bytes(ps)}
+        return mem, inst0, inst1, self_obj
+
+    def test_read_state_picks_instance_with_self(self):
+        import gamestate as G
+        mem, inst0, inst1, self_obj = self._read_state_memory(G)
+        self._patch_read_mem(G, mem)
+        st = G.read_state(_FakeIc([inst0, inst1]))
+        self.assertEqual(st["unit_manager_instances"], 2)
+        self.assertEqual(st["unit_manager_addr"], hex(inst1))
+        self.assertEqual(st["player_self_addr"], hex(self_obj))
+        self.assertEqual(st["health"], 140)
+        self.assertEqual(st["hunger"], 160)
+        self.assertEqual(st["sanity"], 140)
+        self.assertEqual(st["user_obj_id"], 42)
+        self.assertEqual(st["current_unit_id"], 7)
+
+    def test_read_state_falls_back_to_first_instance(self):
+        import gamestate as G
+        mem, inst0, _inst1, _self_obj = self._read_state_memory(G)
+        self._patch_read_mem(G, mem)
+        st = G.read_state(_FakeIc([inst0]))
+        self.assertEqual(st["unit_manager_addr"], hex(inst0))
+        self.assertNotIn("player_self_addr", st)
 
 
 class ActionStateTests(unittest.TestCase):
