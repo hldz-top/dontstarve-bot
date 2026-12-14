@@ -930,6 +930,15 @@ class WarehouseTests(unittest.TestCase):
         self.assertTrue(real["panel_close"]["verified"])
         self.assertTrue(real["bag_menu_equip"]["verified"])
 
+    def test_real_warehouse_open_is_star3_fourth_slot(self):
+        real = json.load(open(os.path.join(ROOT, "config", "coords.json"), encoding="utf-8"))
+        wh = real["warehouse_open"]
+        self.assertIs(wh["verified"], True)
+        self.assertGreaterEqual(wh["xf"], 0.43)
+        self.assertLessEqual(wh["xf"], 0.49)
+        self.assertAlmostEqual(wh["xf"], 0.458333, places=5)
+        self.assertNotAlmostEqual(wh["xf"], 0.24375, places=3)
+
     def test_verified_books_actual_bag_delta(self):
         state = {"log": 40}
         taps = []
