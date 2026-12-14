@@ -6393,6 +6393,107 @@ class DailyPopupCloseXTests(unittest.TestCase):
         self.assertIsNone(clock.close_x_coord_key(None))
 
 
+class AnnouncementPopupCloseXTests(unittest.TestCase):
+    """04:00《开服公告》红叉在 (1970,142)，盖在签到弹窗《探险启程》之上。"""
+
+    @staticmethod
+    def _announcement_xf():
+        return 1970.0 / 2400.0
+
+    @staticmethod
+    def _announcement_yf():
+        return 142.0 / 1080.0
+
+    def test_constants_match_verified_pixels(self):
+        self.assertEqual(int(round(clock.ANNOUNCEMENT_POPUP_CLOSE_XF * 2400)), 1970)
+        self.assertEqual(int(round(clock.ANNOUNCEMENT_POPUP_CLOSE_YF * 1080)), 142)
+
+    def test_announcement_popup_x_detected_and_keyed(self):
+        arr = _paint_red_x(
+            _world_frame("grass"), self._announcement_xf(), self._announcement_yf(),
+        )
+        self.assertTrue(clock.has_announcement_popup_close_x(arr))
+        # 它离 panel_close 和签到红叉都远，其它关闭叉检测必须还是 False。
+        self.assertFalse(clock.has_red_close_x(arr))
+        self.assertFalse(clock.has_daily_popup_close_x(arr))
+        self.assertFalse(clock.has_bag_close_x(arr))
+        self.assertEqual(clock.close_x_coord_key(arr), "popup_announcement_close")
+        self.assertTrue(clock.has_close_x(arr))
+
+    def test_clean_world_has_no_announcement_popup(self):
+        for kind in ("black", "grass", "minimap"):
+            arr = _world_frame(kind)
+            self.assertFalse(clock.has_announcement_popup_close_x(arr), kind)
+            self.assertFalse(clock.has_close_x(arr), kind)
+            self.assertIsNone(clock.close_x_coord_key(arr), kind)
+
+    def test_small_red_dot_is_not_announcement_popup(self):
+        """干净三星家园右上角活跃红点实测鲜红占比 0.0689，远低于 0.14 门槛。"""
+        import numpy as np
+        arr = _world_frame("grass")
+        h, w = arr.shape[:2]
+        cx = int(w * clock.ANNOUNCEMENT_POPUP_CLOSE_XF)
+        cy = int(h * clock.ANNOUNCEMENT_POPUP_CLOSE_YF)
+        # 15x15 鲜红点：225 / 57x57 = 0.0693，和实机 0.0689 同量级。
+        arr[cy - 7:cy + 8, cx - 7:cx + 8] = (220, 30, 30)
+        patch = clock._close_x_patch(
+            arr, clock.ANNOUNCEMENT_POPUP_CLOSE_XF, clock.ANNOUNCEMENT_POPUP_CLOSE_YF, 28,
+        )
+        ratio = 225.0 / float(patch.shape[0] * patch.shape[1])
+        self.assertAlmostEqual(ratio, 0.0693, places=3)
+        self.assertLess(ratio, clock.DAILY_POPUP_X_THRESH)
+        self.assertFalse(clock.has_announcement_popup_close_x(arr))
+        self.assertFalse(clock.has_close_x(arr))
+        self.assertIsNone(clock.close_x_coord_key(arr))
+
+    def test_autumn_birch_crown_is_not_announcement_popup(self):
+        """秋桦橙红树冠压在开服公告红叉窗上也要被严格鲜红阈值拒绝。"""
+        for color in ((175, 98, 52), (182, 102, 58)):
+            arr = _world_frame("grass")
+            _paint_blob(
+                arr, clock.ANNOUNCEMENT_POPUP_CLOSE_XF,
+                clock.ANNOUNCEMENT_POPUP_CLOSE_YF, color, half=40,
+            )
+            self.assertFalse(clock.has_announcement_popup_close_x(arr), color)
+            self.assertFalse(clock.has_close_x(arr), color)
+            self.assertIsNone(clock.close_x_coord_key(arr), color)
+            fresh = _paint_red_x(
+                arr, self._announcement_xf(), self._announcement_yf(),
+                color=(200, 45, 45),
+            )
+            self.assertTrue(clock.has_announcement_popup_close_x(fresh), color)
+
+    def test_announcement_priority_over_daily_popup(self):
+        arr = _paint_red_x(
+            _world_frame("grass"), self._announcement_xf(), self._announcement_yf(),
+        )
+        arr = _paint_red_x(arr, 0.78125, 0.122222)
+        self.assertTrue(clock.has_announcement_popup_close_x(arr))
+        self.assertTrue(clock.has_daily_popup_close_x(arr))
+        self.assertEqual(clock.close_x_coord_key(arr), "popup_announcement_close")
+        self.assertTrue(clock.has_close_x(arr))
+
+    def test_panel_close_keeps_priority_over_announcement(self):
+        arr = _paint_red_x(
+            _world_frame("grass"), self._announcement_xf(), self._announcement_yf(),
+        )
+        arr = _paint_red_x(arr, 0.78125, 0.122222)
+        arr = _paint_red_x(arr, 0.9187, 0.0509)
+        self.assertTrue(clock.has_red_close_x(arr))
+        self.assertTrue(clock.has_announcement_popup_close_x(arr))
+        self.assertTrue(clock.has_daily_popup_close_x(arr))
+        self.assertEqual(clock.close_x_coord_key(arr), "panel_close")
+
+    def test_announcement_input_guards(self):
+        import numpy as np
+        self.assertFalse(clock.has_announcement_popup_close_x(None))
+        self.assertFalse(clock.has_announcement_popup_close_x(
+            np.zeros((4, 4, 3), dtype=np.uint8)))
+        self.assertFalse(clock.has_announcement_popup_close_x(
+            np.zeros((1080, 2400), dtype=np.uint8)))
+        self.assertIsNone(clock.close_x_coord_key(None))
+
+
 class _RockMove(object):
     """地形 mock：walk_to 直接把玩家挪到目标，记录落点。"""
 
@@ -7164,6 +7265,104 @@ class DailyPopupClearTests(unittest.TestCase):
         shield = reflex_shield.ReflexShield(daily_popup_fn=lambda: True)
         self.assertIsNone(shield.evaluate(_healthy(panel="loading")))
         self.assertIsNone(shield.evaluate(_healthy(panel="waiting")))
+
+    def test_clear_panel_prefers_announcement_over_daily(self):
+        taps = []
+        coords = {
+            "popup_announcement_close": {"x": 1970, "y": 142, "verified": True},
+            "popup_daily_close": {"x": 1875, "y": 132, "verified": True},
+            "panel_close": {"x": 2205, "y": 55, "verified": True},
+        }
+        skill = SP.ClearPanelSkill(
+            tap_fn=lambda *a: taps.append(a), coords=coords,
+            daily_popup_fn=lambda: True,
+            announcement_popup_fn=lambda: True,
+        )
+        got = skill.execute(snap={"panel": "overlay"}, panel="overlay")
+        self.assertTrue(got.ok, got)
+        self.assertEqual(taps, [(1970, 142)])
+        self.assertEqual(got.reason, "关闭 overlay → popup_announcement_close")
+
+    def test_clear_panel_announcement_falls_back_to_daily(self):
+        taps = []
+        coords = {
+            "popup_announcement_close": {"x": 1970, "y": 142, "verified": True},
+            "popup_daily_close": {"x": 1875, "y": 132, "verified": True},
+        }
+        skill = SP.ClearPanelSkill(
+            tap_fn=lambda *a: taps.append(a), coords=coords,
+            daily_popup_fn=lambda: True,
+            announcement_popup_fn=lambda: False,
+        )
+        got = skill.execute(panel="overlay")
+        self.assertTrue(got.ok, got)
+        self.assertEqual(taps, [(1875, 132)])
+        self.assertEqual(got.reason, "关闭 overlay → popup_daily_close")
+
+    def test_clear_panel_announcement_from_grab_frame(self):
+        taps = []
+        coords = {
+            "popup_announcement_close": {
+                "xf": clock.ANNOUNCEMENT_POPUP_CLOSE_XF,
+                "yf": clock.ANNOUNCEMENT_POPUP_CLOSE_YF,
+                "verified": True,
+            },
+        }
+        frame = _paint_red_x(
+            _world_frame("grass"), 1970.0 / 2400.0, 142.0 / 1080.0,
+        )
+        skill = SP.ClearPanelSkill(
+            tap_fn=lambda *a: taps.append(a), coords=coords,
+            grab_fn=lambda: frame,
+            daily_popup_fn=lambda: False,
+        )
+        got = skill.execute(panel="overlay")
+        self.assertTrue(got.ok, got)
+        self.assertEqual(taps, [(1970, 142)])
+        self.assertIn("popup_announcement_close", got.reason)
+
+    def test_clear_panel_announcement_needs_verified_coords(self):
+        taps = []
+        skill = SP.ClearPanelSkill(
+            tap_fn=lambda act: taps.append(act), coords={},
+            announcement_popup_fn=lambda: True,
+            daily_popup_fn=lambda: False,
+        )
+        self.assertTrue(skill.execute(panel="overlay").ok)
+        self.assertEqual(taps, ["close_panel"])
+
+    def test_r2_recognizes_announcement_popup(self):
+        for panel in ("overlay", None):
+            shield = reflex_shield.ReflexShield(announcement_popup_fn=lambda: True)
+            act = shield.evaluate(_healthy(panel=panel))
+            self.assertIsNotNone(act, panel)
+            self.assertEqual(act.rule_id, "R2")
+            self.assertEqual(act.action, "clear_panel")
+            self.assertEqual(
+                act.params,
+                {"panel": "overlay", "coord": "popup_announcement_close"},
+            )
+            self.assertIn("开服公告", act.reason)
+        # 默认没有公告检测钩子：旧装配/旧单测行为不变。
+        self.assertIsNone(reflex_shield.ReflexShield().evaluate(_healthy(panel=None)))
+        # 公告钩子只在 overlay 生效，别把普通面板也改写成公告。
+        old = reflex_shield.ReflexShield(announcement_popup_fn=lambda: True)
+        act = old.evaluate(_healthy(panel="craft"))
+        self.assertEqual(act.params, {"panel": "craft"})
+
+    def test_r2_announcement_priority_over_daily(self):
+        for panel in ("overlay", None):
+            shield = reflex_shield.ReflexShield(
+                daily_popup_fn=lambda: True,
+                announcement_popup_fn=lambda: True,
+            )
+            act = shield.evaluate(_healthy(panel=panel))
+            self.assertIsNotNone(act, panel)
+            self.assertEqual(
+                act.params,
+                {"panel": "overlay", "coord": "popup_announcement_close"},
+            )
+            self.assertIn("开服公告", act.reason)
 
 
 class _CountingSens(_Sens):
@@ -11292,6 +11491,16 @@ class Phase5TechFillWarehouseTests(unittest.TestCase):
         self.assertIn("daily_popup_fn", src)
         self.assertIn("has_daily_popup_close_x", src)
         # 脊髓构造保持旧签名，旧装配单测只认这一行
+        self.assertIn("ReflexShield(can_eat=False, coords=coords)", src)
+
+    def test_live_stack_wires_announcement_popup_hook(self):
+        src = inspect.getsource(run_brain.build_live_stack)
+        self.assertIn("has_announcement_popup_fn", src)
+        self.assertIn("announcement_popup_fn", src)
+        self.assertIn("has_announcement_popup_close_x", src)
+        # 公告必须挂到清面板技能和脊髓 R2 两处，且不破坏旧 ReflexShield 构造签名
+        self.assertIn("announcement_popup_fn=kwargs.get(\"has_announcement_popup_fn\")",
+                      inspect.getsource(SP.build_registry))
         self.assertIn("ReflexShield(can_eat=False, coords=coords)", src)
 
 

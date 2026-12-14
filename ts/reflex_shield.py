@@ -67,7 +67,8 @@ class ReflexAction:
 
 
 class ReflexShield:
-    def __init__(self, can_eat=True, coords=None, can_fight=None, daily_popup_fn=None):
+    def __init__(self, can_eat=True, coords=None, can_fight=None, daily_popup_fn=None,
+                 announcement_popup_fn=None):
         # 默认 True，离线单测仍走“有安全食物就吃”。真机未标定进食按钮时关掉。
         self.can_eat = bool(can_eat)
         self.coords = coords
@@ -75,6 +76,9 @@ class ReflexShield:
         # 默认 None：旧装配/旧单测行为完全不变。真机感知靠 clock.has_close_x 把它
         # 记成 panel="overlay"；这里再兜一层「没有 panel 字段但屏幕上有签到红叉」。
         self.daily_popup_fn = daily_popup_fn
+        # 04:00《开服公告》弹窗的检测钩子（clock.has_announcement_popup_close_x）。
+        # 公告盖在签到弹窗之上，必须先关公告。默认 None 保持旧装配行为不变。
+        self.announcement_popup_fn = announcement_popup_fn
         # 攻击键可用性：显式给 can_fight 就听它；给了坐标表就查 btn_attack 是否
         # verified；都没有（离线单测）按可用处理，真实装配一定传 coords。
         if can_fight is not None:
@@ -232,6 +236,13 @@ class ReflexShield:
     def _r2(self, obs):
         panel = obs.get("panel")
         if panel and panel not in ("waiting", "loading"):
+            # 开服公告盖在签到弹窗之上，overlay 时先认公告红叉，再认签到红叉。
+            if panel == "overlay" and self._announcement_popup():
+                return ReflexAction(
+                    "R2", "clear_panel",
+                    {"panel": "overlay", "coord": "popup_announcement_close"},
+                    "04:00 开服公告弹窗遮挡",
+                )
             # 签到弹窗也是 overlay，但关闭键内缩在 popup_daily_close。带上提示，
             # 执行层（ClearPanelSkill）据此优先点已验证的签到红叉而不是 panel_close。
             if panel == "overlay" and self._daily_popup():
@@ -241,17 +252,33 @@ class ReflexShield:
                     "04:00 每日签到弹窗遮挡",
                 )
             return ReflexAction("R2", "clear_panel", {"panel": panel}, "面板 %s 遮挡" % panel)
-        if not panel and self._daily_popup():
-            # 感知层没给 panel（旧装配）时，屏幕上有签到红叉仍按 overlay 遮挡处理。
-            return ReflexAction(
-                "R2", "clear_panel",
-                {"panel": "overlay", "coord": "popup_daily_close"},
-                "04:00 每日签到弹窗遮挡",
-            )
+        if not panel:
+            # 感知层没给 panel（旧装配）时，屏幕上有公告/签到红叉仍按 overlay 遮挡处理。
+            if self._announcement_popup():
+                return ReflexAction(
+                    "R2", "clear_panel",
+                    {"panel": "overlay", "coord": "popup_announcement_close"},
+                    "04:00 开服公告弹窗遮挡",
+                )
+            if self._daily_popup():
+                return ReflexAction(
+                    "R2", "clear_panel",
+                    {"panel": "overlay", "coord": "popup_daily_close"},
+                    "04:00 每日签到弹窗遮挡",
+                )
         return None
 
     def _daily_popup(self):
         fn = self.daily_popup_fn
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+
+    def _announcement_popup(self):
+        fn = self.announcement_popup_fn
         if not callable(fn):
             return False
         try:

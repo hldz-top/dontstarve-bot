@@ -1431,6 +1431,9 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
         has_close_x_fn=lambda: clock.has_close_x(hud_locator._screencap()),
         # 04:00 每日签到弹窗《探险启程》：清面板和 R2 都要认这个红叉。
         has_daily_popup_fn=lambda: clock.has_daily_popup_close_x(hud_locator._screencap()),
+        # 04:00《开服公告》盖在签到弹窗之上：清面板优先关公告，再露出签到弹窗。
+        has_announcement_popup_fn=lambda: clock.has_announcement_popup_close_x(
+            hud_locator._screencap()),
         # 自卫清怪的入夜熔断要能在砍怪间隙极速复查轮盘（只读像素，不进皮层）。
         clock_fn=sens.check_clock_only,
         # 砍树热循环：默认 0.65 太慢。真机 0.30，叠加 tap ~0.25s 后约 0.55s/下，
@@ -1447,6 +1450,9 @@ def build_live_stack(goal_name="wood_2_stacks", target_logs=None, batch_logs=Non
     # 遮挡面板只有 overlay 一档；给脊髓挂一个独立的 04:00 签到弹窗探测器，
     # 免得感知层没给 panel 时签到弹窗一直盖着屏幕空转。
     shield.daily_popup_fn = lambda: clock.has_daily_popup_close_x(
+        hud_locator._screencap())
+    # 开服公告盖在签到弹窗之上，脊髓 R2 先认公告红叉。
+    shield.announcement_popup_fn = lambda: clock.has_announcement_popup_close_x(
         hud_locator._screencap())
     cb = muscle_memory.Cerebellum(
         sens, shield, hip, reg,

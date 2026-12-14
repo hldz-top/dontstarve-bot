@@ -4138,16 +4138,18 @@ class RecoverSkill:
 
 
 class ClearPanelSkill:
-    """关遮挡面板。overlay 若是 04:00 签到弹窗，优先点内缩红叉 popup_daily_close。
+    """关遮挡面板。overlay 若叠着 04:00 开服公告/签到弹窗，优先点各自内缩红叉。
 
-    旧装配（只有 run_fn）行为不变：仍然走 A.close_action_for(panel) → close_panel。
-    真机装配会传 coords + grab_fn，抓一帧确认签到红叉真的在屏幕上才点，不盲点。
+    开服公告盖在《探险启程》之上，所以先点 popup_announcement_close，再点
+    popup_daily_close。旧装配（只有 run_fn）行为不变：仍然走
+    A.close_action_for(panel) → close_panel。真机装配会传 coords + grab_fn，
+    抓一帧确认红叉真的在屏幕上才点，不盲点。
     """
 
     name = "clear_panel"
 
     def __init__(self, tap_fn=None, run_fn=None, coords=None, grab_fn=None,
-                 daily_popup_fn=None):
+                 daily_popup_fn=None, announcement_popup_fn=None):
         self.tap_fn = tap_fn
         self.run_fn = run_fn
         self.coords = coords
@@ -4155,6 +4157,7 @@ class ClearPanelSkill:
         self.grab_fn = grab_fn
         # 显式检测钩子优先（离线单测注入）。没有就用 grab_fn 抓帧交给 clock 判红叉。
         self.daily_popup_fn = daily_popup_fn
+        self.announcement_popup_fn = announcement_popup_fn
 
     def _daily_popup_present(self):
         fn = self.daily_popup_fn
@@ -4177,6 +4180,27 @@ class ClearPanelSkill:
         except Exception:
             return False
 
+    def _announcement_popup_present(self):
+        fn = self.announcement_popup_fn
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return False
+        if self.grab_fn is None:
+            return False
+        try:
+            img = self.grab_fn()
+        except Exception:
+            return False
+        if img is None:
+            return False
+        try:
+            import clock
+            return bool(clock.has_announcement_popup_close_x(img))
+        except Exception:
+            return False
+
     def _daily_popup_xy(self, panel):
         """签到弹窗的已标定红叉。只有 overlay 且屏幕真检测到红叉才返回坐标。"""
         if panel != "overlay":
@@ -4185,6 +4209,17 @@ class ClearPanelSkill:
         if not ok or xy is None:
             return None
         if not self._daily_popup_present():
+            return None
+        return xy
+
+    def _announcement_popup_xy(self, panel):
+        """开服公告的已标定红叉。只有 overlay 且屏幕真检测到红叉才返回坐标。"""
+        if panel != "overlay":
+            return None
+        ok, xy = _verified_xy(self.coords, "popup_announcement_close")
+        if not ok or xy is None:
+            return None
+        if not self._announcement_popup_present():
             return None
         return xy
 
@@ -4199,6 +4234,18 @@ class ClearPanelSkill:
                 "面板 %s 没有安全关闭动作，停手" % panel,
                 False, t0=t0,
             )
+        xy = self._announcement_popup_xy(panel)
+        if xy is not None and self.tap_fn is not None:
+            try:
+                self.tap_fn(xy[0], xy[1])
+            except TypeError:
+                xy = None
+            if xy is not None:
+                return _res(
+                    True, "OK",
+                    "关闭 %s → popup_announcement_close" % panel,
+                    False, next_panel=None, t0=t0,
+                )
         xy = self._daily_popup_xy(panel)
         if xy is not None and self.tap_fn is not None:
             try:
@@ -6090,6 +6137,7 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
     clear = ClearPanelSkill(
         tap_fn=tap_fn, run_fn=run_fn, coords=coords, grab_fn=grab_fn,
         daily_popup_fn=kwargs.get("has_daily_popup_fn"),
+        announcement_popup_fn=kwargs.get("has_announcement_popup_fn"),
     )
     deposit = ReturnHomeDepositSkill(recover, house)
     place_settle = kwargs.get("place_settle_s", 1.5)

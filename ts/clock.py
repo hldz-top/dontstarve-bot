@@ -469,24 +469,24 @@ def has_red_close_x(img, xf=0.9187, yf=0.0509, half=28, thresh=0.12):
 # 2026-12-10 实机点验关闭；窗口与 panel_close 一致。
 DAILY_POPUP_CLOSE_XF = 0.78125
 DAILY_POPUP_CLOSE_YF = 0.122222
+# 04:00《开服公告》弹窗盖在《探险启程》之上，红叉在 (1970,142)。
+# 2026-12-15 实机点验关闭，关后露出底层《探险启程》。窗口与 panel_close 一致。
+ANNOUNCEMENT_POPUP_CLOSE_XF = 0.820833
+ANNOUNCEMENT_POPUP_CLOSE_YF = 0.131481
 # Run #13 Cycle 45–50：秋天桦树的红橙树冠恰好压在 (1875,132) 上，用 panel_close
 # 那套宽松红阈值 (r>=150, r-g/r-b>=55) 会假阳性，R2 连点 5 轮空气触发 STALLED 止损。
 # 秋桦典型是 (165~185, 95~115, 45~65)，所以这里只认鲜红：g/b 双 ≤90 且色差 ≥85。
 # 该色域与真机《探险启程》红叉（鲜红实心叉）匹配，同时 100% 拒绝红橙树冠。
+# 开服公告红叉实机 2400x1080 鲜红占比 0.2444 >= 0.14，干净家园活跃红点仅 0.0689。
 DAILY_POPUP_X_R_MIN = 165
 DAILY_POPUP_X_GB_MAX = 90
 DAILY_POPUP_X_DIFF_MIN = 85
 DAILY_POPUP_X_THRESH = 0.14
 
 
-def has_daily_popup_close_x(img):
-    """04:00 每日签到弹窗《探险启程》右上红叉在不在。
-
-    这颗叉比普通面板红叉内缩约 330px，panel_close 那一下点不到它。
-    只在真的看到鲜红叉时才允许点 popup_daily_close，不靠固定坐标盲点。
-    裁剪/缩放保护与 has_red_close_x 共用，但不复用它的宽松红阈值。
-    """
-    patch = _close_x_patch(img, DAILY_POPUP_CLOSE_XF, DAILY_POPUP_CLOSE_YF, 28)
+def _has_bright_red_close_x(img, xf, yf):
+    """在归一化 (xf, yf) 窗口内识别严格鲜红叉。裁剪/缩放保护同 has_red_close_x。"""
+    patch = _close_x_patch(img, xf, yf, 28)
     if patch is None:
         return False
     r = patch[..., 0]
@@ -504,6 +504,27 @@ def has_daily_popup_close_x(img):
     if tot <= 0:
         return False
     return bool(float(bright_red.sum()) / float(tot) >= DAILY_POPUP_X_THRESH)
+
+
+def has_daily_popup_close_x(img):
+    """04:00 每日签到弹窗《探险启程》右上红叉在不在。
+
+    这颗叉比普通面板红叉内缩约 330px，panel_close 那一下点不到它。
+    只在真的看到鲜红叉时才允许点 popup_daily_close，不靠固定坐标盲点。
+    裁剪/缩放保护与 has_red_close_x 共用，但不复用它的宽松红阈值。
+    """
+    return _has_bright_red_close_x(img, DAILY_POPUP_CLOSE_XF, DAILY_POPUP_CLOSE_YF)
+
+
+def has_announcement_popup_close_x(img):
+    """04:00《开服公告》弹窗右上红叉在不在。
+
+    公告盖在《探险启程》之上，红叉在 (1970,142)，离 panel_close 和签到叉都很远。
+    复用严格鲜红阈值，避免家园红点/秋桦树冠假阳性；只在真看到鲜红叉时返回 True。
+    """
+    return _has_bright_red_close_x(
+        img, ANNOUNCEMENT_POPUP_CLOSE_XF, ANNOUNCEMENT_POPUP_CLOSE_YF,
+    )
 
 
 # 背包面板的关闭叉不是红的：右上角是米白叉，配一条深棕顶栏。真机 2400x1080
@@ -556,13 +577,16 @@ def has_bag_close_x(img):
 
 
 def close_x_coord_key(img):
-    """这一帧该点哪颗关闭键：panel_close / popup_daily_close / None。
+    """这一帧该点哪颗关闭键：panel_close / popup_announcement_close / popup_daily_close / None。
 
-    顺序固定：普通面板红叉 → 每日签到弹窗红叉 → 背包米白叉。screen 上只有一颗
-    真正的 X 时返回它；都没有返回 None，调用方不许盲点。
+    顺序固定：普通面板红叉 → 开服公告弹窗红叉 → 每日签到弹窗红叉 → 背包米白叉。
+    《开服公告》盖在《探险启程》之上，必须先关公告才会露出底层签到弹窗。
+    screen 上只有一颗真正的 X 时返回它；都没有返回 None，调用方不许盲点。
     """
     if has_red_close_x(img):
         return "panel_close"
+    if has_announcement_popup_close_x(img):
+        return "popup_announcement_close"
     if has_daily_popup_close_x(img):
         return "popup_daily_close"
     if has_bag_close_x(img):
@@ -571,9 +595,10 @@ def close_x_coord_key(img):
 
 
 def has_close_x(img):
-    """任意面板的关闭叉：红叉（制作/装备等）、04:00 签到弹窗红叉或背包的深棕顶栏 + 米白叉。"""
+    """任意面板的关闭叉：红叉（制作/装备等）、04:00 开服公告/签到弹窗红叉或背包深棕顶栏 + 米白叉。"""
     return bool(
         has_red_close_x(img)
+        or has_announcement_popup_close_x(img)
         or has_daily_popup_close_x(img)
         or has_bag_close_x(img)
     )

@@ -5679,6 +5679,7 @@ class Phase5CoordsTests(unittest.TestCase):
             "btn_place_confirm": (1280, 900),
             "btn_place_cancel": (1137, 901),
             "popup_daily_close": (1875, 132),
+            "popup_announcement_close": (1970, 142),
             "craft_cat_science": (2070, 396),
             "craft_slot_researchlab": (1660, 108),
             "craft_slot_pickaxe": (1660, 215),
