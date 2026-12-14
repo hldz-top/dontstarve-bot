@@ -616,6 +616,15 @@ def _should_bank(obs, hippocampus):
     if _partial_endgame_goal(hippocampus) and carried > 0:
         # 满仓残组收尾：身上有原木就先回去补残组，别在沙盒继续空砍。
         return True
+    if (_goal_mode(hippocampus) == "wood_10k"
+            and _science_built(hippocampus)
+            and _body_armor_prefab(obs) != "armorwood"
+            and _carried(obs, "armorwood") <= 0
+            and _carried(obs, "cutgrass") >= 6
+            and carried >= 20):
+        # wood_10k 无甲早回城护栏：科学机器已就绪、草够造甲、身上已有一组
+        # 原木却还没木甲时，先回家入库并补甲，别为凑满 80 根在沙盒裸奔硬扛。
+        return True
     if free is not None and free <= 2:
         return True
     if batch > 0 and carried >= batch:

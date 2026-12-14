@@ -12068,6 +12068,107 @@ class Phase7bWood10kTests(unittest.TestCase):
         self.assertEqual(args["target_logs"], 80)
         self.assertEqual(args["max_trees"], 8)
 
+    # ---- 4b. wood_10k 无甲早回城护栏 ----------------------------------------
+    @staticmethod
+    def _sandbox_armor_obs(**over):
+        obs = _sandbox(
+            inventory={
+                "cutgrass": 6, "twigs": 20, "flint": 3,
+                "axe": 1, "torch": 1, "log": 20,
+            },
+            inventory_items=[],
+            equipped={"prefab": "axe", "dur": 10},
+            body_armor=None,
+            choppable_trees=[_tree(1, 2.0, 0.0)],
+        )
+        obs.update(over)
+        return obs
+
+    def test_wood_10k_science_ready_no_armor_banks_at_one_log_stack(self):
+        """科学机器已就绪、无甲、草够、身上 20 根原木：不等 80 根，立刻回城。"""
+        hip = self._hip()
+        hip.science_machine_built = True
+        obs = self._sandbox_armor_obs()
+        plan = cortex.fallback_plan(obs, hip)
+        self.assertEqual([s["tool"] for s in plan["plan"]],
+                         ["travel", "home_pitstop"])
+        self.assertEqual(plan["plan"][0]["args"], {"dest": "home"})
+
+    def test_wood_10k_with_wood_armor_keeps_harvesting_to_batch(self):
+        """已穿木甲或背包已有木甲：不提前在 20 根回城，继续凑 batch_logs=80。"""
+        hip = self._hip()
+        hip.science_machine_built = True
+        cases = (
+            ("worn", {"body_armor": {
+                "prefab": "armorwood", "equip_slot": 2,
+            }}),
+            ("bag", {"inventory": {
+                "cutgrass": 6, "twigs": 20, "flint": 3,
+                "axe": 1, "torch": 1, "log": 20, "armorwood": 1,
+            }}),
+        )
+        for name, over in cases:
+            with self.subTest(case=name):
+                obs = self._sandbox_armor_obs(**over)
+                self.assertFalse(cortex._should_bank(obs, hip))
+                plan = cortex.fallback_plan(obs, hip)
+                tools = [s["tool"] for s in plan["plan"]]
+                self.assertNotIn("home_pitstop", tools)
+                self.assertNotIn(
+                    {"tool": "travel", "args": {"dest": "home"}}, plan["plan"],
+                )
+                self.assertIn("harvest_forest", tools)
+
+    def test_wood_10k_early_bank_waits_for_grass_and_one_stack(self):
+        """草不足 6 或原木不足一组 20：不提前回城，先补草或砍够 1 组。"""
+        hip = self._hip()
+        hip.science_machine_built = True
+        cases = (
+            ("grass_short", {"inventory": {
+                "cutgrass": 5, "twigs": 20, "flint": 3,
+                "axe": 1, "torch": 1, "log": 20,
+            }}),
+            ("log_short", {"inventory": {
+                "cutgrass": 6, "twigs": 20, "flint": 3,
+                "axe": 1, "torch": 1, "log": 19,
+            }}),
+        )
+        for name, over in cases:
+            with self.subTest(case=name):
+                obs = self._sandbox_armor_obs(**over)
+                self.assertFalse(cortex._should_bank(obs, hip))
+                plan = cortex.fallback_plan(obs, hip)
+                tools = [s["tool"] for s in plan["plan"]]
+                self.assertNotIn("home_pitstop", tools)
+                self.assertNotIn(
+                    {"tool": "travel", "args": {"dest": "home"}}, plan["plan"],
+                )
+
+    def test_wood_10k_without_science_does_not_early_bank(self):
+        """科学机器还没造好时，不启用 wood_10k 无甲早回城护栏。"""
+        hip = self._hip()
+        self.assertFalse(hip.science_machine_built)
+        obs = self._sandbox_armor_obs()
+        self.assertFalse(cortex._should_bank(obs, hip))
+        plan = cortex.fallback_plan(obs, hip)
+        tools = [s["tool"] for s in plan["plan"]]
+        self.assertNotIn("home_pitstop", tools)
+
+    def test_other_modes_do_not_early_bank_at_one_log_stack(self):
+        """非 wood_10k（wood_20_stacks，batch_logs=40）不受早回城护栏影响。"""
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_20_stacks", 400, batch_logs=40)
+        hip.science_machine_built = True
+        obs = self._sandbox_armor_obs()
+        self.assertFalse(cortex._should_bank(obs, hip))
+        plan = cortex.fallback_plan(obs, hip)
+        tools = [s["tool"] for s in plan["plan"]]
+        self.assertNotIn("home_pitstop", tools)
+        self.assertNotIn(
+            {"tool": "travel", "args": {"dest": "home"}}, plan["plan"],
+        )
+        self.assertIn("harvest_forest", tools)
+
     def test_cortex_accepts_new_macros_and_prompt_documents_wood_10k(self):
         for name in ("compress_logs", "upgrade_warehouse"):
             self.assertIn(name, cortex.MACRO_NAMES)
