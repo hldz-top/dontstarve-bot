@@ -2851,19 +2851,47 @@ class Cerebellum(object):
         return gain, dug
 
     def _sync_attack(self, result, obs):
-        """砍树途中掉血：把 WoodcutSkill 的 hp/hp_drop 补进观测，再强制刷新一次。
+        """砍树途中掉血：把 WoodcutSkill 的 hp/hp_drop 补进观测，再交给脊髓。
 
         真机快照只报当前血量、不报这一次掉了多少，所以 delta 里的 hp_drop
         要显式补回去，否则脊髓看不到「突发掉血」，砍树宏会一直砍到死。
+
+        收到 UNDER_ATTACK 时人可能只剩一口血的时间：全量 observe(force=True)
+        要截屏 + 时钟 OCR（真机 ~4 秒），双猎犬会在点下「回家」之前把人咬死。
+        所以先走零截屏快路径：只读内存单位（~0.3s）+ read_fast，视野字段直接
+        并进原 obs，保留 scene_kind / time_phase / body_armor / inventory / clock。
+        只有拿不到视野（离线 stub 没有 read_nearby / perception.read_full）时，
+        才退回旧的 observe(force=True)。
         """
         delta = _delta(result)
         hp = _num(delta.get("hp"))
         drop = _num(delta.get("hp_drop"))
-        if isinstance(obs, dict):
-            if hp is not None:
+        if not isinstance(obs, dict):
+            obs = {}
+        if hp is not None:
+            obs["hp"] = hp
+        if drop is not None and drop > 0:
+            obs["hp_drop"] = drop
+        near = self._read_nearby()
+        if _has_view_fields(near):
+            for key in ("nearby", "hostiles", "hostile_nests"):
+                if isinstance(near.get(key), (list, tuple)):
+                    obs[key] = list(near[key])
+            fast = self._read_fast()
+            if isinstance(fast, dict):
+                fast_hp = _num(fast.get("hp", fast.get("health")))
+                if fast_hp is not None:
+                    obs["hp"] = fast_hp
+                if fast.get("position") is not None:
+                    obs["position"] = fast.get("position")
+            if hp is not None and _num(obs.get("hp", obs.get("health"))) is None:
                 obs["hp"] = hp
-            if drop is not None and drop > 0:
+            # 穿护甲挨一口只掉 4 血（20 × 0.2），写回门槛跟着护甲降。
+            drop_min = 4.0 if _body_armor_prefab(obs) else _ACUTE_HP_DROP
+            have = _num(obs.get("hp_drop"))
+            if drop is not None and drop >= drop_min and (have is None or have < drop):
                 obs["hp_drop"] = drop
+            return obs
         fresh = None
         try:
             fresh = self._observe(force=True)
@@ -2875,8 +2903,9 @@ class Cerebellum(object):
             obs = {}
         if hp is not None and _num(obs.get("hp", obs.get("health"))) is None:
             obs["hp"] = hp
+        drop_min = 4.0 if _body_armor_prefab(obs) else _ACUTE_HP_DROP
         have = _num(obs.get("hp_drop"))
-        if drop is not None and drop >= _ACUTE_HP_DROP and (have is None or have < drop):
+        if drop is not None and drop >= drop_min and (have is None or have < drop):
             obs["hp_drop"] = drop
         return obs
 
@@ -3516,6 +3545,16 @@ def _has_live_bag(snap):
     if isinstance(snap.get("inventory"), dict):
         return True
     return isinstance(snap.get("inventory_items"), list)
+
+
+_VIEW_FIELDS = ("nearby", "hostiles", "hostile_nests")
+
+
+def _has_view_fields(snap):
+    """这份视野快照有没有真读到单位列表。三项全是 None 就当没读到，走全量观测。"""
+    if not isinstance(snap, dict):
+        return False
+    return any(isinstance(snap.get(k), (list, tuple)) for k in _VIEW_FIELDS)
 
 
 def _body_armor_prefab(snap):

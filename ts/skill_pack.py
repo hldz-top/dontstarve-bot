@@ -193,6 +193,24 @@ def _body_armor_of(snap):
     return None
 
 
+def _wearing_body_armor(snap):
+    """身上是否穿着身体槽护甲。真机在 snap["body_armor"]，旧快照从 equipped_items 兜底。
+
+    只认有 prefab/name 的 body_armor（dict 或非空字符串），或 equipped_items 里
+    equip_slot=2 且 prefab 是 armor* 的条目。穿甲时挨一口只掉 4 血，砍树掉血
+    阈值要跟着降，别等 10 点才收斧。
+    """
+    body = _body_armor_of(snap)
+    if not isinstance(body, dict):
+        return False
+    prefab = str(body.get("prefab") or body.get("name") or "").strip().lower()
+    if not prefab:
+        return False
+    if prefab in BODY_ARMOR_PREFABS:
+        return True
+    return prefab.startswith("armor")
+
+
 def _worn_items(snap):
     """手上 + 身体护甲槽 + 装备栏明细，同一件不重复计。"""
     out = []
@@ -2030,8 +2048,11 @@ class WoodcutSkill:
         dur_now = dur_start
         hp_start = _hp_of(snap)
         # 黑夜营火续砍挨咬只掉 4 血/口，阈值必须比白天低，否则一整棵树砍完
-        # 才收斧。白天仍用 WOOD_HP_DROP=10，旧单测与旧行为不变。
-        hp_drop_abort = WOOD_ANCHOR_HP_DROP if anchor is not None else WOOD_HP_DROP
+        # 才收斧。穿身体护甲（armorwood 80% 减伤）同理：一口 4 血，白天那 10 点
+        # 阈值要等木甲原地碎裂才停。无甲且非锚点的白天仍是 WOOD_HP_DROP=10。
+        hp_drop_abort = WOOD_ANCHOR_HP_DROP if (
+            anchor is not None or _wearing_body_armor(snap)
+        ) else WOOD_HP_DROP
         swings = 0
         tree_up = True
         full_timeout = None

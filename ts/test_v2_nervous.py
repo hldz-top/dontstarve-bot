@@ -4027,6 +4027,223 @@ class PlanAFastHostileReflexTests(unittest.TestCase):
                      nearby=[tree])).action, "escape_home")
 
 
+class ArmoredChopEscapeTests(unittest.TestCase):
+    """穿木甲砍树被猎犬咬：-4 掉血就是突发掉血，砍树中断后必须零截屏逃生。"""
+
+    def setUp(self):
+        self.shield = reflex_shield.ReflexShield()
+
+    def test_armored_four_hp_drop_is_acute(self):
+        self.assertEqual(reflex_shield.ACUTE_HP_DROP, 10)
+        self.assertEqual(reflex_shield.ARMORED_ACUTE_HP_DROP, 4)
+        # 黄昏双猎犬、木甲在身、没矛：不反杀，立刻回家。-4 就要报。
+        dusk = _healthy(
+            hp=136, hp_drop=4, time_phase="dusk",
+            hostiles=[
+                {"id": 1, "prefab": "hound", "dist": 6.0, "x": 4.0, "z": 3.0},
+                {"id": 2, "prefab": "firehound_build", "dist": 8.0, "x": 6.0, "z": 5.0},
+            ],
+            body_armor={"prefab": "armorwood", "dur": 80},
+        )
+        act = self.shield.evaluate(dusk)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.rule_id, "R0")
+        self.assertEqual(act.action, "escape_home")
+        self.assertEqual(act.params.get("hp_drop"), 4)
+        # 白天单猎犬满装：-4 也进战场，换矛反杀而不是撤退。
+        fight = self.shield.evaluate(_fight_obs(hp=136, hp_drop=4))
+        self.assertEqual(fight.action, "fight_hostile")
+        # 无甲 -4 仍不报：白天阈值保持 10，别把擦伤都当贴脸。
+        self.assertIsNone(self.shield.evaluate(
+            _healthy(hp=136, hp_drop=4, hostiles=[], nearby=[])))
+        # 旧快照只有 equipped_items：equip_slot=2 的木甲同样算穿甲。
+        legacy = _healthy(
+            hp=136, hp_drop=4, hostiles=[], nearby=[], body_armor=None,
+            equipped_items=[
+                {"prefab": "spear", "equip_slot": 1},
+                {"prefab": "armorwood", "equip_slot": 2},
+            ],
+        )
+        self.assertEqual(self.shield.evaluate(legacy).action, "escape_home")
+        # 木甲只在包里没穿上：不算穿甲，-4 不触发。
+        bag_only = _healthy(
+            hp=136, hp_drop=4, hostiles=[], nearby=[],
+            inventory={"armorwood": 1},
+        )
+        self.assertIsNone(self.shield.evaluate(bag_only))
+
+    @staticmethod
+    def _cb(sens, skills):
+        return muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(),
+            hippocampus.Hippocampus(path=False), _Reg(**skills),
+            now_fn=lambda: 1000.0, night_poll_s=0.0,
+            rest_poll_s=0.0, sweep_settle_s=0.0,
+        )
+
+    def test_sync_attack_skips_full_observe_when_read_nearby_works(self):
+        class Sens(object):
+            def __init__(self):
+                self.read_nearby_calls = 0
+                self.read_fast_calls = 0
+
+            def read_nearby(self):
+                self.read_nearby_calls += 1
+                return {
+                    "nearby": [],
+                    "hostiles": [
+                        {"id": 1, "prefab": "hound", "dist": 6.0,
+                         "x": 6.0, "z": 0.0},
+                    ],
+                    "hostile_nests": [],
+                }
+
+            def read_fast(self):
+                self.read_fast_calls += 1
+                return {
+                    "scene_kind": "sandbox", "in_world": True,
+                    "hp": 136, "position": [1.0, 0.0, 2.0],
+                }
+
+            def observe(self, force=False, **kwargs):
+                raise AssertionError("穿甲挨咬后不许再全量截屏")
+
+        sens = Sens()
+        cb = self._cb(sens, {})
+        obs = {
+            "scene_kind": "sandbox", "in_world": True,
+            "time_phase": "dusk", "hp": 140,
+            "position": [0.0, 0.0, 0.0],
+            "body_armor": {"prefab": "armorwood", "dur": 80},
+            "inventory": {"axe": 1, "log": 0},
+            "clock": {"phase": "dusk", "deg_to_night": 40.0},
+        }
+        got = cb._sync_attack(
+            _res(False, "UNDER_ATTACK", "砍树途中掉血",
+                 delta={"swings": 5, "hp": 136, "hp_drop": 4}),
+            obs,
+        )
+        self.assertEqual(sens.read_nearby_calls, 1)
+        self.assertGreaterEqual(sens.read_fast_calls, 1)
+        # 穿甲 -4 必须原样写回，脊髓才看得到突发掉血。
+        self.assertEqual(got["hp_drop"], 4)
+        self.assertEqual(got["hp"], 136)
+        self.assertEqual(got["position"], [1.0, 0.0, 2.0])
+        # 原 obs 的现场字段一个都不能丢。
+        self.assertEqual(got["scene_kind"], "sandbox")
+        self.assertEqual(got["time_phase"], "dusk")
+        self.assertEqual(got["clock"]["phase"], "dusk")
+        self.assertEqual(got["body_armor"]["prefab"], "armorwood")
+        self.assertEqual(got["inventory"], {"axe": 1, "log": 0})
+        self.assertEqual(len(got["hostiles"]), 1)
+
+    def test_sync_attack_falls_back_to_full_observe_without_read_nearby(self):
+        class Sens(_Sens):
+            def __init__(self, world):
+                _Sens.__init__(self, world)
+                self.observes = 0
+
+            def observe(self, force=False, ttl=8.0, check_clock=True):
+                self.observes += 1
+                return _Sens.observe(self, force=force)
+
+        world = _World(_sandbox(
+            hp=136, body_armor={"prefab": "armorwood", "dur": 80},
+        ))
+        sens = Sens(world)
+        cb = self._cb(sens, {})
+        obs = {"scene_kind": "sandbox", "hp": 140, "position": [0.0, 0.0, 0.0]}
+        got = cb._sync_attack(
+            _res(False, "UNDER_ATTACK", "砍树途中掉血",
+                 delta={"hp": 136, "hp_drop": 4}),
+            obs,
+        )
+        # 离线 stub 没有 read_nearby / read_full：旧的全量刷新必须兜住。
+        self.assertEqual(sens.observes, 1)
+        self.assertEqual(got["hp"], 136)
+        self.assertEqual(got["hp_drop"], 4)
+
+        # read_nearby 存在但三项全 None（这次没读到）：同样退回全量观测。
+        class BlindSens(Sens):
+            def read_nearby(self):
+                return {"nearby": None, "hostiles": None, "hostile_nests": None}
+
+        blind_world = _World(_sandbox(
+            hp=136, body_armor={"prefab": "armorwood", "dur": 80},
+        ))
+        blind = BlindSens(blind_world)
+        cb_blind = self._cb(blind, {})
+        got_blind = cb_blind._sync_attack(
+            _res(False, "UNDER_ATTACK", "砍树途中掉血",
+                 delta={"hp": 136, "hp_drop": 4}),
+            {"scene_kind": "sandbox", "hp": 140, "position": [0.0, 0.0, 0.0]},
+        )
+        self.assertEqual(blind.observes, 1)
+        self.assertEqual(got_blind["hp_drop"], 4)
+
+    def test_harvest_forest_under_attack_escapes_home_without_full_observe(self):
+        trees = [_tree(1, 2, 0), _tree(2, 3, 0)]
+        world = _World(_sandbox(
+            hp=140, time_phase="dusk", choppable_trees=list(trees),
+            body_armor={"prefab": "armorwood", "dur": 80},
+            inventory={"axe": 1, "log": 0, "twigs": 10, "flint": 10, "cutgrass": 10},
+        ), phase="dusk")
+
+        class Sens(object):
+            def __init__(self, world):
+                self.world = world
+                self.perception = world
+                self.observes = 0
+                self.read_nearby_calls = 0
+
+            def observe(self, force=False, ttl=8.0, check_clock=True):
+                self.observes += 1
+                if self.observes > 1:
+                    raise AssertionError("UNDER_ATTACK 之后不许再全量观测")
+                return self.world.observe(force=force)
+
+            def check_clock_only(self):
+                return self.world.check_clock_only()
+
+            def read_fast(self):
+                return {"scene_kind": "sandbox", "hp": 136,
+                        "position": [0.0, 0.0, 0.0]}
+
+            def read_nearby(self):
+                self.read_nearby_calls += 1
+                return {
+                    "nearby": [],
+                    "hostiles": [
+                        {"id": 1, "prefab": "hound", "dist": 6.0,
+                         "x": 6.0, "z": 0.0},
+                    ],
+                    "hostile_nests": [],
+                }
+
+        def wood_fn(snap=None, **kwargs):
+            return _res(
+                False, "UNDER_ATTACK", "砍树途中掉血/低血(hp=136)，立刻中断保命",
+                delta={"swings": 5, "hp": 136, "hp_drop": 4},
+            )
+
+        escape = _FnSkill(name="escape_home")
+        sens = Sens(world)
+        cb = self._cb(sens, {
+            "woodcut": _FnSkill(wood_fn, "woodcut"), "escape_home": escape,
+        })
+        got = cb.harvest_forest(target_logs=40, max_trees=5, sweep=False)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.stop_reason, "REFLEX")
+        self.assertIsNotNone(got.reflex)
+        self.assertEqual(got.reflex.action, "escape_home")
+        # 穿甲 -4 写回了，才轮得到脊髓接管；不是等到 -10。
+        self.assertEqual(got.reflex.params.get("hp_drop"), 4)
+        # 零截屏：只有进门那一次全量观测，UNDER_ATTACK 后直接回家。
+        self.assertEqual(sens.observes, 1)
+        self.assertGreaterEqual(sens.read_nearby_calls, 1)
+        self.assertEqual(len(escape.calls), 1)
+
+
 class PlanAMoveAbortTests(unittest.TestCase):
     def test_walk_to_aborts_before_next_drag(self):
         import move_skill as MS

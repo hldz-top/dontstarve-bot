@@ -719,6 +719,56 @@ class WoodcutAnchorTests(unittest.TestCase):
         self.assertNotEqual(got.code, "UNDER_ATTACK")
         self.assertEqual(len([t for t in taps if t == (1904, 660)]), 5)
 
+    def test_day_mode_armored_four_hp_drop_aborts_immediately(self):
+        """白天穿木甲：一口只掉 4 血，也必须第一批 5 刀后立刻收斧。"""
+        state = {"axe": 100, "log": 0, "down": False, "hp": 136}
+        skill, taps, _move = self._skill(state, lambda st: self._full(st))
+        snap = {
+            "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+            "equipped": "axe",
+            "axe_dur": 100,
+            "hp": 140,
+            "body_armor": {"prefab": "armorwood", "dur": 100},
+            "inventory": {"log": 0, "axe": 1},
+            "choppable_trees": [
+                {"id": 1, "prefab": "evergreen", "actions": [5],
+                 "dist": 2.0, "x": 2.0, "z": 0.0},
+            ],
+        }
+        got = skill.execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "UNDER_ATTACK")
+        self.assertEqual(got.delta.get("hp_drop"), 4)
+        # 第一批 5 刀砍完立刻停，交回小脑逃生，木甲不会在站桩里被咬碎。
+        self.assertEqual(len([t for t in taps if t == (1904, 660)]), 5)
+
+    def test_day_mode_equipped_slot_two_armor_also_aborts(self):
+        """旧快照没有 body_armor：equipped_items 里 equip_slot=2 的木甲同样收紧。"""
+        state = {"axe": 100, "log": 0, "down": False, "hp": 136}
+        skill, taps, _move = self._skill(state, lambda st: self._full(st))
+        snap = {
+            "scene_kind": "sandbox",
+            "position": [0.0, 0.0, 0.0],
+            "equipped": "axe",
+            "axe_dur": 100,
+            "hp": 140,
+            "equipped_items": [
+                {"prefab": "spear", "equip_slot": 1},
+                {"prefab": "armorwood", "equip_slot": 2},
+            ],
+            "inventory": {"log": 0, "axe": 1},
+            "choppable_trees": [
+                {"id": 1, "prefab": "evergreen", "actions": [5],
+                 "dist": 2.0, "x": 2.0, "z": 0.0},
+            ],
+        }
+        got = skill.execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "UNDER_ATTACK")
+        self.assertEqual(got.delta.get("hp_drop"), 4)
+        self.assertEqual(len([t for t in taps if t == (1904, 660)]), 5)
+
     def test_only_chops_and_picks_logs_inside_circle(self):
         state = {"axe": 100, "log": 0, "down": False}
         logs = [

@@ -33,6 +33,9 @@ FAST_HOSTILE_FLEE_DIST = 12.0
 FAST_HOSTILE_PREFABS = domain_kb.FAST_HOSTILE_PREFABS
 # 一次快读就掉这么多血，按贴脸处理，不等 hp 掉到红线。
 ACUTE_HP_DROP = 10
+# 穿身体护甲（armorwood 80% 减伤）时一口猎犬只掉 4 血，对应 20 点原始伤害。
+# 无甲仍用 ACUTE_HP_DROP=10，别把白天 9 点的擦伤也算突发掉血。
+ARMORED_ACUTE_HP_DROP = 4
 # 轻伤假逃跑：-10~-19 但血还在 110 以上、视野完整且 14 格内 0 活怪时，
 # 多半是守夜结束跨轮残留的一次小擦伤，3 分钟回城纯属浪费。
 LIGHT_DROP_MAX = 20
@@ -105,7 +108,10 @@ class ReflexShield:
                 "角色已死亡(hp=0)，停止自动操作等待人工处理",
             )
         drop = _num(obs.get("hp_drop"))
-        acute = drop is not None and drop >= ACUTE_HP_DROP and _in_sandbox(obs)
+        drop_thresh = (
+            ARMORED_ACUTE_HP_DROP if _wearing_body_armor(obs) else ACUTE_HP_DROP
+        )
+        acute = drop is not None and drop >= drop_thresh and _in_sandbox(obs)
         if acute and _is_light_false_alarm(obs, hp, drop):
             # 轻伤 + 满血 + 视野完整 + 14 格内 0 活怪：这一次掉血不撤回城。
             # 真被啃（有怪）或看不清（nearby 缺失/空列表）时 acute 保持 True，
@@ -435,6 +441,38 @@ def _has_hostile_within(obs, radius):
             dist = _unit_dist(obs, unit)
             if dist is None or dist <= limit:
                 return True
+    return False
+
+
+def _wearing_body_armor(obs):
+    """身上是否穿着身体槽护甲。口径对齐 combat._body_armor_of。
+
+    真机把护甲放 obs["body_armor"]（非空 dict/str）；旧快照只有 equipped_items，
+    那就认 equip_slot=2 且 prefab 是 armor* 的条目，绝不把手持物当护甲。
+    穿甲挨一口只掉 4 血，突发掉血门槛必须降到 ARMORED_ACUTE_HP_DROP。
+    """
+    if not isinstance(obs, dict):
+        return False
+    body = obs.get("body_armor")
+    if isinstance(body, dict):
+        return bool(body)
+    if isinstance(body, str):
+        return bool(body.strip())
+    rows = obs.get("equipped_items")
+    if not isinstance(rows, (list, tuple)):
+        return False
+    for it in rows:
+        if not isinstance(it, dict):
+            continue
+        try:
+            slot = int(it.get("equip_slot"))
+        except (TypeError, ValueError):
+            continue
+        if slot != 2:
+            continue
+        prefab = str(it.get("prefab") or it.get("name") or "").strip().lower()
+        if prefab in _ARMOR_PREFABS or prefab.startswith("armor"):
+            return True
     return False
 
 
