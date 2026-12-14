@@ -1813,8 +1813,13 @@ class Cerebellum(object):
                     bag = _skill(self.registry, "free_bag_slots")
                     # 只把清杂物交给技能。技能自己跳过 RESERVE_PROTECTED，这里不另开存仓清单。
                     # 科技没造好前把镐留在身上：格子再紧也别把吃饭家伙存进仓库。
+                    # need_slots 必须显式给 6，跟上面 `free < 6` 和皮层 `_home_plan` 的
+                    # `free < 6` 严格对齐。技能默认 need_slots=4，free=4/5 时会直接返回
+                    # 「背包空格够用」一件杂物都不清，下一轮又判 free<6 → 无限 home_pitstop
+                    # （实机 wood_10k 第 6~16 轮就卡在 free=5）。
                     junk_got = _call(
                         bag, "execute", snap=obs, exclude=self._junk_exclude(),
+                        need_slots=6,
                     )
                     obs = self._observe(force=True) or obs
                     # 清杂物走的就是存仓：真的开了面板才算水合过。

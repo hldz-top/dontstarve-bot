@@ -344,6 +344,20 @@ def _goto_blocked(last):
     return _tool_name(last) == "goto_landmark" and _stop_reason(last) == "BLOCKED"
 
 
+def _pitstop_done(last):
+    """上一宏是不是「已经整备过一轮」的 home_pitstop。
+
+    ok=True 说明整备跑完（存原木/清杂物/休息都做过）；NO_TARGET 说明清杂物时
+    背包里没有可存的非必需杂物（剩下的全是受保护装备和核心料）。
+    两种都算整备过一次，不该再派一次 home_pitstop。
+    """
+    if _tool_name(last) != "home_pitstop":
+        return False
+    if _field(last, "ok") is True:
+        return True
+    return _stop_reason(last) in ("NO_TARGET", "DONE")
+
+
 def _step(tool, args=None):
     return {"tool": tool, "args": dict(args or {})}
 
@@ -627,7 +641,7 @@ def _fallback(obs, hippocampus, last_result):
             pass
     scene = _scene(obs)
     if scene == "home":
-        return _home_plan(obs, hippocampus)
+        return _home_plan(obs, hippocampus, last_result)
     if scene == "sandbox":
         return _sandbox_plan(obs, hippocampus, last_result)
     return _pack("场景不明，先停手等人看", "escalate", [])
@@ -696,11 +710,16 @@ def _field_plan(obs, hippocampus):
     ])
 
 
-def _home_plan(obs, hippocampus=None):
+def _home_plan(obs, hippocampus=None, last_result=None):
     log = _carried(obs, "log")
     free = _free_slots(obs)
     partial_finish = _partial_endgame_goal(hippocampus)
     bag_stuck = free is not None and free < 6
+    # 刚整备完、身上没有原木，free 还停在 4~5：说明剩下的全是受保护装备和核心料，
+    # free_bag_slots 已经没杂物可清。这时再判 free<6 就是死循环（实机 wood_10k
+    # 第 6~16 轮连卡 11 轮的形态）。free<=2 不放行：那是真塞死，必须再清一次。
+    if (bag_stuck and free >= 3 and log == 0 and _pitstop_done(last_result)):
+        bag_stuck = False
     wood10k = _goal_mode(hippocampus) == "wood_10k"
     # 木板绝不背着下沙盒：背包里意外有木板就先入库（home_pitstop 只存板，不压板）。
     if wood10k and _carried(obs, "boards") > 0:

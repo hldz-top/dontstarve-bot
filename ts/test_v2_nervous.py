@@ -2309,6 +2309,52 @@ class CortexTests(unittest.TestCase):
         self.assertEqual(replen["plan"][0]["tool"], "explore_and_replenish")
         self.assertEqual(replen["plan"][0]["args"]["mode"], "replenish")
 
+    def test_home_plan_stops_repeating_pitstop_when_bag_stuck_without_junk(self):
+        """free=5、身上没原木、刚整备过：别再复读 home_pitstop，直接出门。
+
+        实机 wood_10k 第 6~16 轮：包里只剩受保护装备，free 停在 5，
+        _home_plan 每轮都判 free<6 → home_pitstop → 一件杂物都清不出来 → 死循环。
+        """
+        hip = self._hip()
+        home = _home(
+            inventory={"cutgrass": 12, "twigs": 11, "flint": 9, "axe": 1,
+                       "torch": 2, "spear": 1, "armorwood": 1, "log": 0},
+            bag_free_slots=5, hp=150, hunger=160, sanity=150,
+            warehouse={"log": 32}, home_level=4,
+        )
+        # 没有 last_result：旧调用签名行为 100% 不变，free<6 仍然先整备。
+        first = cortex.fallback_plan(home, hip)
+        self.assertEqual([s["tool"] for s in first["plan"]], ["home_pitstop"])
+        # 刚跑完 home_pitstop（ok=True）仍是 free=5：不再复读，直接推进出门。
+        done = {"tool": "home_pitstop", "ok": True, "stop_reason": "DONE"}
+        after = cortex.fallback_plan(home, hip, done)
+        self.assertEqual([s["tool"] for s in after["plan"]], ["travel"], after)
+        self.assertEqual(after["plan"][0]["args"]["dest"], "sandbox")
+        self.assertEqual(after["status"], "continue")
+        # 无杂物可清（NO_TARGET）也算整备过，同样不许死循环。
+        none = cortex.fallback_plan(home, hip, {
+            "tool": "home_pitstop", "ok": False, "stop_reason": "NO_TARGET",
+        })
+        self.assertEqual([s["tool"] for s in none["plan"]], ["travel"], none)
+        # 身上还有原木：照样先入库，这条不受影响。
+        with_log = _home(
+            inventory={"cutgrass": 12, "twigs": 11, "flint": 9, "axe": 1,
+                       "torch": 2, "spear": 1, "armorwood": 1, "log": 6},
+            bag_free_slots=5, hp=150, hunger=160, sanity=150,
+            warehouse={"log": 32}, home_level=4,
+        )
+        bank = cortex.fallback_plan(with_log, hip, done)
+        self.assertEqual([s["tool"] for s in bank["plan"]], ["home_pitstop"], bank)
+        # 真塞死（free<=2）仍要再清一次，不许放行。
+        stuck = _home(
+            inventory={"cutgrass": 12, "twigs": 11, "flint": 9, "axe": 1,
+                       "torch": 2, "spear": 1, "armorwood": 1, "log": 0},
+            bag_free_slots=2, hp=150, hunger=160, sanity=150,
+            warehouse={"log": 32}, home_level=4,
+        )
+        again = cortex.fallback_plan(stuck, hip, done)
+        self.assertEqual([s["tool"] for s in again["plan"]], ["home_pitstop"], again)
+
     def test_default_timeout_is_25(self):
         self.assertEqual(cortex.DEFAULT_TIMEOUT, 25.0)
         brain = cortex.Cortex(api_key="", offline=True)
@@ -10538,6 +10584,53 @@ class Phase5TechFillWarehouseTests(unittest.TestCase):
         hip.set_goal("wood_2_stacks", 40, batch_logs=40)
         cb.home_pitstop()
         self.assertEqual(calls["junk"], 1)      # 旧目标行为 100% 不变
+
+    def test_home_pitstop_five_free_slots_really_clears_junk(self):
+        """free=5 时空格「够用」是假的：必须带 need_slots=6 真去清杂物。
+
+        FreeBagSkill 默认 need_slots=4，5>=4 会直接返回「背包空格够用」，一件
+        杂物都不清；下一轮 _home_plan 又看到 free<6 → 实机 wood_10k 连卡 11 轮。
+        """
+        world = _World(_home(
+            inventory={
+                "cutgrass": 12, "twigs": 11, "flint": 9, "axe": 1, "torch": 2,
+                "pinecone": 3, "seeds": 2, "log": 0,
+            },
+            bag_free_slots=5, warehouse={"log": 20},
+            warehouse_used=10, warehouse_capacity=60,
+            warehouse_free_slots=50, warehouse_log_partial=False,
+            hp=150, hunger=160, sanity=150,
+        ))
+        stored = []
+        seen_kwargs = []
+
+        class _Dep(object):
+            def execute(self, snap=None, **kwargs):
+                seen_kwargs.append(dict(kwargs))
+                targets = list(kwargs.get("targets") or [])
+                for pref in targets:
+                    stored.append(pref)
+                    snap["inventory"].pop(pref, None)
+                snap["bag_free_slots"] = 5 + len(targets)
+                return _res(reason="存杂物")
+
+        cb, hip = _cb(world, {"free_bag_slots": SP.FreeBagSkill(_Dep())})
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        got = cb.home_pitstop(deposit_logs=False, rest=False)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.stop_reason, "DONE")
+        # 真去清过杂物：pinecone / seeds 都进了仓库，不再空返「背包空格够用」。
+        self.assertIn(6, [kw.get("need_slots") for kw in seen_kwargs])
+        self.assertIn("pinecone", stored)
+        self.assertIn("seeds", stored)
+        for pref in stored:
+            self.assertNotIn(pref, waterline.RESERVE_PROTECTED)
+        self.assertNotIn("pinecone", world.snap["inventory"])
+        self.assertNotIn("seeds", world.snap["inventory"])
+        self.assertGreaterEqual(world.snap["bag_free_slots"], 6)
+        # 受保护的家当一件都不许被当杂物存走。
+        for pref in ("cutgrass", "twigs", "flint", "axe", "torch"):
+            self.assertNotIn(pref, stored)
 
     def test_free_bag_skill_honours_exclude(self):
         deposited = []
