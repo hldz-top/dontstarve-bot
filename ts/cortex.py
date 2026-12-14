@@ -896,7 +896,11 @@ def _sandbox_plan(obs, hippocampus, last_result):
     grass_pass_through = (
         has_axe and not missing_axe and grass_only and torch_ok and chop_ready
     )
-    if (missing_axe or (lows and not fruitless)) and not grass_pass_through:
+    flint_pass_through = (
+        has_axe and not missing_axe and lows == ["flint"]
+        and _high_dur_axe(obs) and chop_ready
+    )
+    if (missing_axe or (lows and not fruitless)) and not (grass_pass_through or flint_pass_through):
         focus = list(lows)
         if missing_axe:
             for name, have in (("flint", flint), ("twigs", twigs)):

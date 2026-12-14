@@ -2458,6 +2458,93 @@ class SandboxGrassNineTorchTests(unittest.TestCase):
         self.assertEqual(plan[0]["args"]["mode"], "replenish")
 
 
+class SandboxFlintPassThroughTests(unittest.TestCase):
+    """实机 Run：只缺燧石（flint=0）且手握高耐久斧、有树可砍时，不要满地图找燧石。
+
+    应直接落到 harvest_forest / goto_landmark（sweep=True 顺手捡燧石）；
+    斧头耐久不足、没斧，或同时还缺草/树枝时，仍专程补货。
+    """
+
+    def _hip(self, forests=()):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        for pos, count in forests:
+            hip.record_forest(pos, count, now=100)
+        return hip
+
+    def _obs(self, trees=(1,), equipped=None, **over):
+        inv = {"axe": 1, "torch": 2, "cutgrass": 20, "twigs": 20,
+               "flint": 0, "log": 0}
+        inv.update(over.pop("inventory", {}))
+        if equipped is None:
+            equipped = {"prefab": "axe", "dur": 80}
+        return _sandbox(
+            inventory=inv,
+            choppable_trees=[_tree(uid, uid, 1) for uid in trees],
+            equipped=equipped,
+            bag_free_slots=8,
+            **over
+        )
+
+    def _plan(self, obs, hip=None, last_result=None):
+        got = cortex.fallback_plan(obs, hip or self._hip(), last_result)
+        return [step["tool"] for step in got["plan"]], got["plan"]
+
+    def test_high_dur_axe_with_tree_chops_instead_of_flint_run(self):
+        tools, plan = self._plan(self._obs())
+        self.assertEqual(tools[0], "harvest_forest", plan)
+        self.assertNotIn("explore_and_replenish", tools)
+        self.assertTrue(plan[0]["args"].get("sweep"))
+
+    def test_golden_axe_with_tree_chops_instead_of_flint_run(self):
+        obs = self._obs(inventory={"axe": 0, "goldenaxe": 1}, equipped={"prefab": "goldenaxe"})
+        tools, plan = self._plan(obs)
+        self.assertEqual(tools[0], "harvest_forest", plan)
+        self.assertNotIn("explore_and_replenish", tools)
+
+    def test_high_dur_axe_with_known_forest_goto_with_sweep(self):
+        hip = self._hip(forests=(([10, 0, 20], 5),))
+        tools, plan = self._plan(self._obs(trees=()), hip=hip)
+        self.assertEqual(tools[0], "goto_landmark", plan)
+        self.assertIn("harvest_forest", tools)
+        self.assertTrue(plan[0]["args"].get("sweep"))
+        self.assertNotIn("explore_and_replenish", tools)
+
+    def test_low_dur_axe_still_replenishes_flint(self):
+        low = int(cortex._HIGH_AXE_DUR) - 1
+        obs = self._obs(equipped={"prefab": "axe", "dur": low})
+        tools, plan = self._plan(obs)
+        self.assertEqual(tools, ["explore_and_replenish"], plan)
+        self.assertEqual(plan[0]["args"]["mode"], "replenish")
+        self.assertIn("flint", plan[0]["args"]["focus"])
+
+    def test_no_axe_still_replenishes_flint(self):
+        obs = self._obs(
+            inventory={"axe": 0},
+            equipped={},
+        )
+        tools, plan = self._plan(obs)
+        self.assertEqual(tools, ["explore_and_replenish"], plan)
+        self.assertEqual(plan[0]["args"]["mode"], "replenish")
+        self.assertIn("flint", plan[0]["args"]["focus"])
+
+    def test_flint_plus_twigs_still_replenishes(self):
+        obs = self._obs(inventory={"twigs": 5})
+        tools, plan = self._plan(obs)
+        self.assertEqual(tools, ["explore_and_replenish"], plan)
+        self.assertEqual(plan[0]["args"]["mode"], "replenish")
+        self.assertIn("flint", plan[0]["args"]["focus"])
+        self.assertIn("twigs", plan[0]["args"]["focus"])
+
+    def test_flint_plus_grass_still_replenishes(self):
+        obs = self._obs(inventory={"cutgrass": 5})
+        tools, plan = self._plan(obs)
+        self.assertEqual(tools, ["explore_and_replenish"], plan)
+        self.assertEqual(plan[0]["args"]["mode"], "replenish")
+        self.assertIn("flint", plan[0]["args"]["focus"])
+        self.assertIn("cutgrass", plan[0]["args"]["focus"])
+
+
 class _SimWorld(object):
     """0 斧家园残局。采集靠小脑顺手采的 +1，砍树和昼夜由这里推进。"""
 
