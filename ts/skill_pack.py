@@ -8,7 +8,9 @@
 import inspect
 import math
 import os
+import struct
 import time
+import zlib
 
 import skill_base as SB
 # 战斗的唯一事实来源：常量、门槛、脱战分级、CombatSkill 都在 combat.py。
@@ -63,9 +65,9 @@ WOOD_HP_DROP = 10.0
 # 黑夜营火续砍（anchor 模式）单独收紧到 4 点：穿木甲挨猎犬一口只掉 4 血，
 # 白天那 10 点阈值要等挨两三口才停，砍一棵树就多挨好几口。白天非锚点不变。
 WOOD_ANCHOR_HP_DROP = 4.0
-# 树倒后倒地动画约 0.9s 才把圆木吐到地上。这之前视野里只有松果，
-# 急着捡会先点松果，然后误判「树倒了但背包圆木没有增加」。
-WOOD_LOG_FALL_S = 0.9
+# 树倒后圆木落地。真机热循环把等待从 0.9s 收到 0.6s，否则砍树产能停在 ~2.6 根/分钟。
+# 这之前视野里只有松果，急着捡会先点松果，然后误判「树倒了但背包圆木没有增加」。
+WOOD_LOG_FALL_S = 0.6
 # 砍倒却一根原木都没进包时的固定文案（多半是松果/树桩抢走交互焦点）。
 # 小脑靠这句话判「这棵树是白砍的，不是这片林子没树」，跨模块共用同一份。
 WOOD_ZERO_LOG_REASON = "树倒了但背包圆木没有增加"
@@ -2160,7 +2162,7 @@ class WoodcutSkill:
                 full = self._full() or full
         logs = self._nearby_logs(full, xyz, pos, anchor=anchor)
         if not logs and not timed_out and self.swing_sleep:
-            # 树刚倒：倒地动画还要约 0.9s 才掉出圆木，这一帧视野里只有松果。
+            # 树刚倒：倒地动画还要约 0.6s 才掉出圆木，这一帧视野里只有松果。
             # 等落地再读一次视野，别当下就判「树倒了但背包圆木没有增加」。
             time.sleep(WOOD_LOG_FALL_S)
             full = self._nearby() or {}
@@ -2172,14 +2174,14 @@ class WoodcutSkill:
             # 走近距离收紧到 0.9：站远一点时交互焦点容易被旁边松果抢走。
             _walk(self.move_skill, pos, _xyz(lg) or xyz, arrive=0.9, pos_fn=pos_fn)
             _tap(self.tap_fn, interact_at)
-            # swing_sleep==0 是离线单测，不睡。真机默认 0.65，捡木间隔 0.35。
+            # swing_sleep==0 是离线单测，不睡。真机捡木间隔 0.20（原 0.35）。
             if self.swing_sleep:
                 if self._litter_near(full, lg):
                     # 这堆原木 2 格内有松果/树枝/树桩：第 1 下可能被抢走焦点，
-                    # 隔 0.3s 补第 2 下，别让「树倒了但圆木没增加」白砍一棵树。
-                    time.sleep(0.3)
+                    # 隔 0.20s 补第 2 下，别让「树倒了但圆木没增加」白砍一棵树。
+                    time.sleep(0.20)
                     _tap(self.tap_fn, interact_at)
-                time.sleep(0.35)
+                time.sleep(0.20)
         after = None
         if self.read_inv_fn is not None:
             after = _log_of(self._inv() or {})
@@ -2202,7 +2204,7 @@ class WoodcutSkill:
                 for lg in retry_logs:
                     _walk(self.move_skill, pos, _xyz(lg) or xyz, arrive=0.8, pos_fn=pos_fn)
                     _tap(self.tap_fn, retry_at)
-                    time.sleep(0.35)
+                    time.sleep(0.20)
                 again = None
                 if self.read_inv_fn is not None:
                     again = _log_of(self._inv() or {})
@@ -4459,6 +4461,191 @@ class CraftNamedSkill:
 BUILD_RECIPE_FALLBACK = {"goldnugget": 1, "log": 4, "rocks": 4}
 
 
+def _paeth(a, b, c):
+    """PNG Paeth 预测。a/b/c 都是已经还原过的邻像素。"""
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _png_rgb_rows(png_bytes):
+    """标准库解 8-bit 非隔行 PNG，返回 (w, h, [row_rgb_bytes])。失败返回 None。
+
+    只认 RGB / RGBA。滤镜 0–4 都还原。不依赖 PIL，真机 grab_fn 的 screencap -p 能直接吃。
+    """
+    if not isinstance(png_bytes, (bytes, bytearray)):
+        return None
+    data = bytes(png_bytes)
+    sig = b"\x89PNG\r\n\x1a\n"
+    if len(data) < 8 or data[:8] != sig:
+        return None
+    pos = 8
+    width = height = None
+    color_type = None
+    idat = []
+    while pos + 8 <= len(data):
+        try:
+            length = struct.unpack(">I", data[pos:pos + 4])[0]
+        except struct.error:
+            return None
+        ctype = data[pos + 4:pos + 8]
+        pos += 8
+        if length < 0 or pos + length + 4 > len(data):
+            return None
+        chunk = data[pos:pos + length]
+        pos += length + 4
+        if ctype == b"IHDR":
+            if length < 13:
+                return None
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(
+                ">IIBBBBB", chunk[:13],
+            )
+            if comp != 0 or filt != 0 or interlace != 0:
+                return None
+            if bit_depth != 8 or color_type not in (2, 6):
+                return None
+            if not width or not height or width > 8000 or height > 8000:
+                return None
+        elif ctype == b"IDAT":
+            idat.append(chunk)
+        elif ctype == b"IEND":
+            break
+    if not width or not height or not idat or color_type not in (2, 6):
+        return None
+    try:
+        raw = zlib.decompress(b"".join(idat))
+    except Exception:
+        return None
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    if len(raw) < height * (stride + 1):
+        return None
+    rows = []
+    prev = bytearray(stride)
+    offset = 0
+    for _y in range(height):
+        ftype = raw[offset]
+        offset += 1
+        cur = bytearray(raw[offset:offset + stride])
+        offset += stride
+        if ftype == 1:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + left) & 255
+        elif ftype == 2:
+            for i in range(stride):
+                cur[i] = (cur[i] + prev[i]) & 255
+        elif ftype == 3:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((left + prev[i]) // 2)) & 255
+        elif ftype == 4:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + _paeth(a, b, c)) & 255
+        elif ftype != 0:
+            return None
+        prev = cur
+        if bpp == 3:
+            rows.append(cur)
+        else:
+            rgb = bytearray(width * 3)
+            for x in range(width):
+                rgb[x * 3] = cur[x * 4]
+                rgb[x * 3 + 1] = cur[x * 4 + 1]
+                rgb[x * 3 + 2] = cur[x * 4 + 2]
+            rows.append(rgb)
+    return width, height, rows
+
+
+def _cluster_xy(points, radius):
+    """把采样点按半径并成簇。返回 [(points, cx, cy), ...]。单点噪音丢掉。"""
+    if not points:
+        return []
+    r2 = float(radius) * float(radius)
+    clusters = []
+    for x, y in points:
+        placed = False
+        for cl in clusters:
+            n = len(cl)
+            mx = sum(p[0] for p in cl) / n
+            my = sum(p[1] for p in cl) / n
+            if (x - mx) * (x - mx) + (y - my) * (y - my) <= r2:
+                cl.append((x, y))
+                placed = True
+                break
+        if not placed:
+            clusters.append([(x, y)])
+    out = []
+    for cl in clusters:
+        if len(cl) < 2:
+            continue
+        n = float(len(cl))
+        out.append((cl, sum(p[0] for p in cl) / n, sum(p[1] for p in cl) / n))
+    return out
+
+
+def _find_placement_buttons(png_bytes):
+    """在屏幕下半区找一对浮动红叉 + 右侧绿勾。找不到返回 None，绝不猜坐标。
+
+    红：R > 165 且比 G/B 都高出 55。绿在同一行右侧 90..220px：
+    G > 135 且 G-R > 30、G-B > 45。返回质心 {"cancel": (cx, cy), "confirm": (gx, gy)}。
+    """
+    decoded = _png_rgb_rows(png_bytes)
+    if not decoded:
+        return None
+    width, height, rows = decoded
+    if width < 16 or height < 16:
+        return None
+    y0 = int(height * 0.50)
+    y1 = int(height * 0.97)
+    if y1 <= y0:
+        return None
+    # 小合成图用密步长，别把 16px 色块踩空；真机 2400 宽用 4px 步长就够。
+    step = 2 if width < 800 else 4
+    reds = []
+    greens = []
+    for y in range(y0, y1, step):
+        row = rows[y]
+        for x in range(0, width, step):
+            i = x * 3
+            r = row[i]
+            g = row[i + 1]
+            b = row[i + 2]
+            if r > 165 and (r - g) > 55 and (r - b) > 55:
+                reds.append((x, y))
+            elif g > 135 and (g - r) > 30 and (g - b) > 45:
+                greens.append((x, y))
+    if not reds or not greens:
+        return None
+    radius = max(18, step * 8)
+    red_clusters = _cluster_xy(reds, radius)
+    green_clusters = _cluster_xy(greens, radius)
+    best = None
+    best_score = -1
+    for _rp, cx, cy in red_clusters:
+        for gp, gx, gy in green_clusters:
+            dx = gx - cx
+            if dx < 90.0 or dx > 220.0:
+                continue
+            if abs(gy - cy) > 40.0:
+                continue
+            score = len(gp)
+            if score > best_score:
+                best_score = score
+                best = {
+                    "cancel": (int(round(cx)), int(round(cy))),
+                    "confirm": (int(round(gx)), int(round(gy))),
+                }
+    return best
+
+
 class PlaceBuildingSkill:
     """造建筑并放置。默认科学机器 researchlab（金块1+原木4+石头4）。
 
@@ -4477,12 +4664,13 @@ class PlaceBuildingSkill:
     def __init__(self, craft_skill=None, move_skill=None, tap_fn=None,
                  read_full_fn=None, coords=None, prefab="researchlab",
                  cn=None, allow_sandbox=False, place_settle_s=1.5,
-                 shift=(3.5, 3.5)):
+                 shift=(3.5, 3.5), grab_fn=None):
         self.craft_skill = craft_skill
         self.move_skill = move_skill
         self.tap_fn = tap_fn
         self.read_full_fn = read_full_fn
         self.coords = coords
+        self.grab_fn = grab_fn
         self.prefab = prefab or "researchlab"
         self.cn = cn or _CRAFT_CN.get(self.prefab, self.prefab)
         self.allow_sandbox = bool(allow_sandbox)
@@ -4620,7 +4808,7 @@ class PlaceBuildingSkill:
                 True, next_panel=next_panel, t0=t0,
             )
 
-        _tap(self.tap_fn, confirm_xy)
+        _tap(self.tap_fn, self._live_place_xy("confirm", confirm_xy))
         after = self._read_after_confirm()
         if self._is_confirmed_placed(after, before_totals, prefab, before_count):
             return _res(
@@ -4632,7 +4820,7 @@ class PlaceBuildingSkill:
             dest = self._shift_dest(base)
             if dest is not None:
                 _walk(self.move_skill, base, dest, arrive=0.6)
-                _tap(self.tap_fn, confirm_xy)
+                _tap(self.tap_fn, self._live_place_xy("confirm", confirm_xy))
                 after = self._read_after_confirm()
                 if self._is_confirmed_placed(after, before_totals, prefab, before_count):
                     return _res(
@@ -4647,13 +4835,51 @@ class PlaceBuildingSkill:
                 True, t0=t0,
             )
         # 落点被传送门/建筑占住，确认键不会建出东西。点取消退出 placing 态，
-        # 别把玩家留在放置模式里空点。
-        _tap(self.tap_fn, cancel_xy)
+        # 别把玩家留在放置模式里空点。红叉会跟着建筑幽灵漂，优先点活坐标。
+        self._cancel_placement(cancel_xy)
         return _res(
             False, "BLOCKED",
             "%s未生成（落点可能被传送门挡住），已取消放置" % cn,
             True, delta={prefab: 0}, t0=t0,
         )
+
+    def _scan_place_buttons(self):
+        """抓一帧找浮动红叉/绿勾。没有 grab_fn 或解不开就 None，调用方回退静态坐标。"""
+        fn = self.grab_fn
+        if not callable(fn):
+            return None
+        try:
+            raw = fn()
+        except Exception:
+            return None
+        if isinstance(raw, bytearray):
+            raw = bytes(raw)
+        if not isinstance(raw, bytes) or not raw:
+            return None
+        try:
+            return _find_placement_buttons(raw)
+        except Exception:
+            return None
+
+    def _live_place_xy(self, kind, fallback):
+        found = self._scan_place_buttons()
+        if isinstance(found, dict):
+            xy = found.get(kind)
+            if isinstance(xy, (tuple, list)) and len(xy) >= 2:
+                try:
+                    return (int(xy[0]), int(xy[1]))
+                except (TypeError, ValueError):
+                    pass
+        return fallback
+
+    def _cancel_placement(self, cancel_xy):
+        """点活红叉（找不到才用静态坐标），再关掉退回来的制作栏。"""
+        _tap(self.tap_fn, self._live_place_xy("cancel", cancel_xy))
+        if self.place_settle_s > 0:
+            time.sleep(min(0.6, self.place_settle_s))
+        close_ok, close_xy = _verified_xy(self.coords, "panel_close")
+        if close_ok and close_xy:
+            _tap(self.tap_fn, close_xy)
 
     def _short_material(self, snap, prefab):
         """材料不够就不开面板。家园把仓库存量也算进来（实机自动扣仓库）。"""
@@ -5731,15 +5957,28 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
         daily_popup_fn=kwargs.get("has_daily_popup_fn"),
     )
     deposit = ReturnHomeDepositSkill(recover, house)
+    place_settle = kwargs.get("place_settle_s", 1.5)
     place = PlaceBuildingSkill(
         craft_skill=craft_skill, move_skill=move_skill, tap_fn=tap_fn,
         read_full_fn=read_full_fn, coords=coords,
-        place_settle_s=kwargs.get("place_settle_s", 1.5),
+        place_settle_s=place_settle, grab_fn=grab_fn,
+    )
+    place_campfire = PlaceBuildingSkill(
+        craft_skill=craft_skill, move_skill=move_skill, tap_fn=tap_fn,
+        read_full_fn=read_full_fn, coords=coords, prefab="campfire",
+        allow_sandbox=True, place_settle_s=place_settle, grab_fn=grab_fn,
+    )
+    place_chest = PlaceBuildingSkill(
+        craft_skill=craft_skill, move_skill=move_skill, tap_fn=tap_fn,
+        read_full_fn=read_full_fn, coords=coords, prefab="treasurechest",
+        place_settle_s=place_settle, grab_fn=grab_fn,
     )
     reg.register("equip", equip)
     reg.register("woodcut", wood)
     reg.register("mine_rock", mine)
     reg.register("place_building", place)
+    reg.register("place_campfire", place_campfire)
+    reg.register("place_chest", place_chest)
     reg.register("night_hold", night)
     reg.register("warehouse_deposit", house)
     reg.register("compress_logs", compress)

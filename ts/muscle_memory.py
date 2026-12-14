@@ -107,6 +107,10 @@ _URGENT_HP = 60
 _URGENT_FAST_RADIUS = combat.URGENT_FAST_RADIUS
 # 本地开图时顺手采最多 3 件，别让探路变成搬家。
 _EXPLORE_SWEEP_PICKS = 3
+# 家园地面散落的火把。实机 prefab 是 swap_torch，旧笔记写成 torch，两种都捡。
+_HOME_GROUND_TORCH_PREFABS = ("torch", "swap_torch")
+_HOME_TORCH_PICKUP_TARGET = 2
+_HOME_TORCH_PICKUP_RADIUS = 20.0
 
 
 @dataclass
@@ -281,6 +285,24 @@ def _free_slots(obs):
     if not isinstance(obs, dict):
         return None
     return _num(obs.get("bag_free_slots"))
+
+
+def _harvest_clock_only(obs, chopped, clock_skip):
+    """白天距夜还远时，连续 2 棵树跳过表盘 OCR。返回 (clock_only, new_skip)。
+
+    chopped==0 的第一棵、黄昏/未知相位、距夜 <90s，每棵都查。查过就把计数清零，
+    所以节奏是查、跳、跳、再查：每 3 棵必看一次表盘。R0/R2 不走这条，调用方
+    仍然每棵树跑 _check_reflex。
+    """
+    if chopped <= 0 or clock_skip >= 2:
+        return True, 0
+    if not isinstance(obs, dict) or obs.get("time_phase") != "day":
+        return True, 0
+    clock = obs.get("clock")
+    secs = _num(clock.get("est_secs_to_night")) if isinstance(clock, dict) else None
+    if secs is None or secs < 90.0:
+        return True, 0
+    return False, clock_skip + 1
 
 
 def _counts_text(counts):
@@ -790,6 +812,8 @@ class Cerebellum(object):
         log_gain = 0
         stumps = 0
         last_fail = "NO_TARGET"
+        # 白天距夜 >=90s 时连续跳过 2 次表盘截屏，第 3 棵（每 3 棵）必复查。
+        clock_skip = 0
         for _i in range(loops):
             # 进门那份 obs 直接复用。原来循环头又 force 读一次，等于每棵树读两遍全量；
             # 砍完一棵已经在上一轮末尾刷过 obs，这里再刷就是纯浪费。
@@ -797,7 +821,8 @@ class Cerebellum(object):
                 return self._harvest_stop(
                     False, "WRONG_SCENE", "已离开沙盒", chopped, log_gain, stumps, obs,
                 )
-            reflex = self._check_reflex(obs, clock_only=True)
+            clock_only, clock_skip = _harvest_clock_only(obs, chopped, clock_skip)
+            reflex = self._check_reflex(obs, clock_only=clock_only)
             if reflex is not None:
                 return self._harvest_stop(
                     False, "REFLEX", _reflex_text(reflex), chopped, log_gain, stumps,
@@ -974,7 +999,7 @@ class Cerebellum(object):
                         obs.get("position"), max(seen, 2), now=self._now(),
                     )
                 self._sync_explorer()
-                obs = self._observe(force=True) or obs
+                obs = self._refresh_harvest_obs(obs)
                 if self._axe_dead_and_dry(obs, target_logs, chopped):
                     return self._harvest_stop(
                         False, "NO_TOOL", "斧断且没有续造原料",
@@ -1741,6 +1766,95 @@ class Cerebellum(object):
             _reason(got) or "仓库升级完成", delta=_delta(got), steps=1,
         )
 
+    def _home_interact_xy(self):
+        """已验证的 btn_interact 优先，否则回退常量。读不到坐标就 None。"""
+        ok, xy = skill_pack._verified_xy(self.coords, "btn_interact")
+        if ok and isinstance(xy, (tuple, list)) and len(xy) >= 2:
+            try:
+                return (int(xy[0]), int(xy[1]))
+            except (TypeError, ValueError):
+                pass
+        btn = skill_pack.INTERACT_BTN
+        if isinstance(btn, (tuple, list)) and len(btn) >= 2:
+            try:
+                return (int(btn[0]), int(btn[1]))
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _nearest_home_torch(self, obs, skipped):
+        """最近的、还没连续失败 2 次的地面火把。返回 (unit, dist) 或 (None, None)。"""
+        best = None
+        best_key = None
+        for unit in obs.get("nearby") or []:
+            if not isinstance(unit, dict):
+                continue
+            pref = str(unit.get("prefab") or "").strip().lower()
+            if pref not in _HOME_GROUND_TORCH_PREFABS:
+                continue
+            uid = skill_pack._uid(unit)
+            if uid is not None and skipped.get(uid, 0) >= 2:
+                continue
+            dist = _unit_dist(obs, unit)
+            if dist is None or dist > _HOME_TORCH_PICKUP_RADIUS:
+                continue
+            key = (dist, str(uid))
+            if best_key is None or key < best_key:
+                best = unit
+                best_key = key
+        if best is None:
+            return None, None
+        return best, best_key[0]
+
+    def _pickup_home_torches(self, obs, target=_HOME_TORCH_PICKUP_TARGET):
+        """家园地面免费火把捡到 target 根为止。非家园 / 没点击 / 没交互键返回 0。"""
+        if not isinstance(obs, dict) or obs.get("scene_kind") != "home":
+            return 0
+        if self.tap_fn is None:
+            return 0
+        interact = self._home_interact_xy()
+        if interact is None:
+            return 0
+        try:
+            target_n = int(target)
+        except (TypeError, ValueError):
+            target_n = _HOME_TORCH_PICKUP_TARGET
+        if target_n <= 0:
+            return 0
+        if waterline.carried_count(obs, "torch") >= target_n:
+            return 0
+        picked = 0
+        skipped = {}
+        for _i in range(6):
+            have = waterline.carried_count(obs, "torch")
+            if have >= target_n:
+                break
+            free = _free_slots(obs)
+            if free is not None and free <= 2:
+                break
+            unit, dist = self._nearest_home_torch(obs, skipped)
+            if unit is None:
+                break
+            if dist is not None and dist > 1.2 and self.move_skill is not None:
+                xyz = skill_pack._xyz(unit)
+                if xyz:
+                    self._walk(obs, xyz, arrive=1.0)
+            skill_pack._tap(self.tap_fn, interact)
+            if self.sweep_settle_s > 0:
+                time.sleep(0.35)
+            self._refresh_torch_view(obs)
+            now = waterline.carried_count(obs, "torch")
+            uid = skill_pack._uid(unit)
+            if now > have:
+                picked += now - have
+                if uid is not None:
+                    skipped.pop(uid, None)
+                continue
+            if uid is None:
+                break
+            skipped[uid] = skipped.get(uid, 0) + 1
+        return picked
+
     def home_pitstop(self, deposit_logs=True, clear_junk=True, rest=True,
                      max_rest_polls=25, compress_logs=None):
         obs = self._observe(force=True)
@@ -1761,14 +1875,14 @@ class Cerebellum(object):
             hydrated = self._panel_hydrated(got)
             if self.hippocampus is not None:
                 self.hippocampus.record_deposit(deposited)
-            obs = self._observe(force=True) or obs
+            obs = self._refresh_home_bag(obs, need_warehouse=True)
         # 木板绝不背着下沙盒：木甲/建筑都不吃它，仓库才是它的家。
         if waterline.carried_count(obs, "boards") > 0:
             got_boards = self._deposit_boards(obs)
             boards_deposited = self._boards_deposit_actual(got_boards)
             hydrated = hydrated or self._panel_hydrated(got_boards)
             if got_boards is not None:
-                obs = self._observe(force=True) or obs
+                obs = self._refresh_home_bag(obs, need_warehouse=True)
         # 满仓收尾：仓库格数同步回海马体，快塞满时不再存杂物，别抢最后几个木头格。
         warehouse_free = self._sync_warehouse_slots(obs, allow_decrease=hydrated)
         # 压木板只保留人工显式入口：只有调用方明确传 compress_logs=True 才压。
@@ -1785,13 +1899,13 @@ class Cerebellum(object):
                     break
                 compressed += max(0, int(_num(
                     _delta(got_zip).get("boards_crafted"), 0) or 0))
-                obs = self._observe(force=True) or obs
+                obs = self._refresh_home_bag(obs, need_warehouse=True)
                 if waterline.carried_count(obs, "boards") > 0:
                     got_more = self._deposit_boards(obs)
                     boards_deposited += self._boards_deposit_actual(got_more)
                     # 只有真的开过仓库面板，之后的格数/存量才允许权威减少。
                     hydrated = hydrated or self._panel_hydrated(got_more)
-                    obs = self._observe(force=True) or obs
+                    obs = self._refresh_home_bag(obs, need_warehouse=True)
                 warehouse_free = self._sync_warehouse_slots(obs, allow_decrease=hydrated)
         # 多余半残火把丢地上：地上不占仓库格，还顺手腾背包格装原木。
         # 所以哪怕仓库快满（free<=6）也照丢，这条不受下面的满仓保护线约束。
@@ -1799,7 +1913,7 @@ class Cerebellum(object):
         drop = _skill(self.registry, "drop_surplus")
         if drop is not None and skill_pack._main_bag_slot_count(obs, "torch") > 2:
             _call(drop, "execute", snap=obs)
-            obs = self._observe(force=True) or obs
+            obs = self._refresh_home_bag(obs, need_warehouse=False)
         if clear_junk:
             free = _free_slots(obs)
             if free is None or free < 6:
@@ -1821,7 +1935,7 @@ class Cerebellum(object):
                         bag, "execute", snap=obs, exclude=self._junk_exclude(),
                         need_slots=6,
                     )
-                    obs = self._observe(force=True) or obs
+                    obs = self._refresh_home_bag(obs, need_warehouse=True)
                     # 清杂物走的就是存仓：真的开了面板才算水合过。
                     self._sync_warehouse_slots(
                         obs,
@@ -1856,6 +1970,9 @@ class Cerebellum(object):
                 if self.rest_poll_s > 0:
                     time.sleep(self.rest_poll_s)
             obs = self._observe(force=True) or obs
+        # 存完原木、丢完多余火把、清完杂物之后，收火把之前：把地上免费火把捡满 2 根。
+        # 捡起 swap_torch 游戏会自动举到手上，紧跟着的 _sheath_torch 会切回斧头，不白烧耐久。
+        picked_torches = self._pickup_home_torches(obs, target=_HOME_TORCH_PICKUP_TARGET)
         # 回城整备完手里还举着火把，下一趟下沙盒会一路空烧耐久（实机第 12→13 轮：
         # 夜里举火把守完直接撤离回家，没走天亮收火把，第 14 轮白天进门照样白烧）。
         # 家园没有黑夜威胁，收火把恒安全；缺斧/缺 equip 科技时 _sheath_torch 静默失败。
@@ -1863,14 +1980,17 @@ class Cerebellum(object):
             self._sheath_torch(obs, force_refresh=False)
         if self.hippocampus is not None:
             self.hippocampus.mark_waterline_audit(self._now())
+        delta = {
+            "deposited": deposited,
+            "boards_deposited": boards_deposited,
+            "compressed": compressed,
+            "rested": rested,
+        }
+        if picked_torches > 0:
+            delta["picked_torches"] = picked_torches
         return self._finish(
             "home_pitstop", True, "DONE", "家园整备完成",
-            delta={
-                "deposited": deposited,
-                "boards_deposited": boards_deposited,
-                "compressed": compressed,
-                "rested": rested,
-            },
+            delta=delta,
         )
 
     @staticmethod
@@ -3429,6 +3549,114 @@ class Cerebellum(object):
         except Exception:
             return None
         return got if isinstance(got, dict) else None
+
+    def _read_inventory(self):
+        """轻量背包。没有这个方法（离线 mock）或读失败就 None，调用方回退全量观测。"""
+        sens = self.sensory
+        fn = getattr(sens, "read_inventory", None) if sens is not None else None
+        if not callable(fn):
+            return None
+        try:
+            got = fn()
+        except Exception:
+            return None
+        return got if isinstance(got, dict) else None
+
+    def _merge_light_fields(self, obs, src, keys, only_present=True):
+        if not isinstance(obs, dict) or not isinstance(src, dict):
+            return obs
+        for key in keys:
+            if only_present and key not in src:
+                continue
+            # 位置/血量的 None 不覆盖旧值；背包字段允许显式 None（卸下装备）。
+            if src.get(key) is None and key not in (
+                "inventory", "inventory_items", "equipped", "equipped_items",
+                "body_armor", "hotbar_items", "warehouse",
+            ):
+                continue
+            obs[key] = src.get(key)
+        return obs
+
+    def _refresh_harvest_obs(self, obs):
+        """砍完一棵后的轻量刷新。视野和背包都在才跳过 1.5s 全量截屏。
+
+        任一不可用（离线 stub）立刻回退 _observe(force=True)，旧单测行为不变。
+        """
+        near = self._read_nearby()
+        inv = self._read_inventory()
+        if not (_has_view_fields(near) and isinstance(inv, dict) and inv):
+            fresh = self._observe(force=True)
+            return fresh if isinstance(fresh, dict) and fresh else (
+                obs if isinstance(obs, dict) else {}
+            )
+        if not isinstance(obs, dict):
+            obs = {}
+        self._merge_light_fields(obs, near, (
+            "nearby", "choppable_trees", "diggable_stumps",
+            "hostiles", "hostile_nests", "position",
+        ))
+        self._merge_light_fields(obs, inv, (
+            "inventory", "inventory_items", "equipped", "equipped_items",
+            "body_armor", "bag_free_slots", "hotbar_items",
+        ))
+        fast = self._read_fast()
+        if isinstance(fast, dict):
+            for key in ("hp", "hunger", "sanity", "position"):
+                if fast.get(key) is not None:
+                    obs[key] = fast.get(key)
+        return obs
+
+    def _refresh_home_bag(self, obs, need_warehouse=False):
+        """家园存仓中间刷新。轻量背包够用就跳过全量扫。
+
+        需要同步仓库水位、但这次读数没有 warehouse_used 时，仍走全量观测，
+        绝不拿半份背包把仓库空格写丢。
+        """
+        if not isinstance(obs, dict):
+            obs = {}
+        inv = self._read_inventory()
+        use_light = isinstance(inv, dict) and bool(inv)
+        # 要同步仓库水位时，缺 warehouse_used / 空格就当这次轻量读不够，回退全量。
+        if use_light and need_warehouse and (
+            "warehouse_used" not in inv or "warehouse_free_slots" not in inv
+        ):
+            use_light = False
+        if not use_light:
+            fresh = self._observe(force=True)
+            if isinstance(fresh, dict) and fresh:
+                return fresh
+            return obs
+        self._merge_light_fields(obs, inv, (
+            "inventory", "inventory_items", "equipped", "equipped_items",
+            "body_armor", "bag_free_slots", "hotbar_items",
+            "warehouse", "warehouse_used", "warehouse_capacity",
+            "warehouse_free_slots", "warehouse_log", "warehouse_boards",
+            "warehouse_log_partial",
+        ))
+        return obs
+
+    def _refresh_torch_view(self, obs):
+        """捡火把后合并背包和视野。任一不可用就一次全量观测，不连刷两次。"""
+        if not isinstance(obs, dict):
+            return obs
+        inv = self._read_inventory()
+        near = self._read_nearby()
+        inv_ok = isinstance(inv, dict) and bool(inv)
+        near_ok = isinstance(near, dict) and _has_view_fields(near)
+        if not inv_ok or not near_ok:
+            fresh = self._observe(force=True)
+            if isinstance(fresh, dict) and fresh and fresh is not obs:
+                obs.clear()
+                obs.update(fresh)
+            return obs
+        self._merge_light_fields(obs, inv, (
+            "inventory", "inventory_items", "equipped", "equipped_items",
+            "body_armor", "bag_free_slots", "hotbar_items",
+        ))
+        self._merge_light_fields(obs, near, (
+            "nearby", "position", "hostiles", "hostile_nests",
+        ))
+        return obs
 
     def _merge_obs(self, obs, fresh):
         if not isinstance(fresh, dict) or not fresh:

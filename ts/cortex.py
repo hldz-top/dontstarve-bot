@@ -710,6 +710,47 @@ def _field_plan(obs, hippocampus):
     ])
 
 
+_HOME_GROUND_TORCH_PREFABS = ("torch", "swap_torch")
+_HOME_GROUND_TORCH_RADIUS = 20.0
+
+
+def _has_home_ground_torch(obs):
+    """家园列表里 20 格内有没有能捡的火把。没写 dist 的也算（人就站在家园里）。"""
+    if not isinstance(obs, dict):
+        return False
+    for unit in obs.get("nearby") or []:
+        if not isinstance(unit, dict):
+            continue
+        pref = str(unit.get("prefab") or "").strip().lower()
+        if pref not in _HOME_GROUND_TORCH_PREFABS:
+            continue
+        dist = unit.get("dist")
+        if dist is None:
+            return True
+        try:
+            if float(dist) <= _HOME_GROUND_TORCH_RADIUS:
+                return True
+        except (TypeError, ValueError):
+            return True
+    return False
+
+
+def _ground_torch_pitstop(obs, last_result):
+    """出门前先捡地上免费火把。刚整备过就不再派，避免死循环。"""
+    if _pitstop_done(last_result):
+        return None
+    if waterline.carried_count(obs, "torch") >= 2:
+        return None
+    free = _free_slots(obs)
+    if free is not None and free < 3:
+        return None
+    if not _has_home_ground_torch(obs):
+        return None
+    return _pack("家园地面有免费火把，先捡满 2 根再出门", "continue", [
+        _step("home_pitstop"),
+    ])
+
+
 def _home_plan(obs, hippocampus=None, last_result=None):
     log = _carried(obs, "log")
     free = _free_slots(obs)
@@ -740,7 +781,21 @@ def _home_plan(obs, hippocampus=None, last_result=None):
     # 装不下就靠 upgrade_warehouse 升星扩容，继续出门砍原木。
     tech = _home_tech_plan(obs, hippocampus)
     if tech is not None:
+        tools = [
+            step.get("tool") for step in (tech.get("plan") or [])
+            if isinstance(step, dict)
+        ]
+        # 科技计划里如果接着就要出门，先把地上免费火把捡了，别空着手进沙盒。
+        # 只造机器、不出门的计划不拦。
+        if "travel" in tools:
+            pickup = _ground_torch_pitstop(obs, last_result)
+            if pickup is not None:
+                return pickup
         return tech
+    # 决定出门之前：身上火把不足 2 根、地上又有免费的，先整备捡满。刚跑完不再派。
+    pickup = _ground_torch_pitstop(obs, last_result)
+    if pickup is not None:
+        return pickup
     if (not _has_any(obs, _AXES)
             and _carried(obs, "twigs") >= 1 and _carried(obs, "flint") >= 1):
         return _pack("家园有料，造斧后进沙盒", "continue", [

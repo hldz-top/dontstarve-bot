@@ -9247,6 +9247,7 @@ class LiveStackWiringTests(unittest.TestCase):
         src = inspect.getsource(run_brain.build_live_stack)
         self.assertIn("ReflexShield(can_eat=False, coords=coords)", src)
         self.assertIn("clock_fn=sens.check_clock_only", src)
+        self.assertIn("swing_sleep=0.30", src)
         self.assertIn('"spear": "长矛"', src)
         self.assertIn('"armorwood": "木甲"', src)
         self.assertIn("spear", run_brain._BAG_KEYS)
@@ -12235,6 +12236,441 @@ class TreasureChestEnginePrefabTests(unittest.TestCase):
             }), prefab)
         self.assertFalse(SP.is_treasurechest_unit(None))
         self.assertFalse(SP.is_treasurechest_unit("treasure_chest"))
+
+
+def _png_rgb(width, height, paint):
+    """滤镜 0 的 RGB PNG。给浮动红叉单测用，不依赖 PIL。"""
+    import struct
+    import zlib
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            r, g, b = paint(x, y)
+            raw.extend((r & 255, g & 255, b & 255))
+    comp = zlib.compress(bytes(raw), 9)
+
+    def chunk(tag, payload):
+        return (
+            struct.pack(">I", len(payload)) + tag + payload
+            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", comp) + chunk(b"IEND", b"")
+    )
+
+
+def _place_button_png():
+    """400x200 下半区一对色块：红叉质心 (47,147)，右侧 120px 绿勾 (167,147)。"""
+    def paint(x, y):
+        if 40 <= x < 56 and 140 <= y < 156:
+            return (220, 20, 20)
+        if 160 <= x < 176 and 140 <= y < 156:
+            return (20, 200, 30)
+        return (30, 30, 30)
+    return _png_rgb(400, 200, paint)
+
+
+class HomeGroundTorchTests(unittest.TestCase):
+    """家园地面 swap_torch 是免费火把。身上不足 2 根就捡满，捡完若自动举火再收回斧头。"""
+
+    def _equip(self):
+        class _Equip(object):
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, prefab, snap=None, **kwargs):
+                self.calls.append(prefab)
+                if isinstance(snap, dict):
+                    snap["equipped"] = {"prefab": prefab, "dur": 40}
+                return _res(reason="换上 %s" % prefab)
+
+        return _Equip()
+
+    def _torches(self):
+        return [
+            {"id": 1, "cls": "UnitHome", "prefab": "swap_torch", "dist": 0.40,
+             "actions": [9], "x": 0.4, "z": 0.0},
+            {"id": 2, "cls": "UnitHome", "prefab": "swap_torch", "dist": 3.20,
+             "actions": [9], "x": 3.2, "z": 0.0},
+            {"id": 3, "cls": "UnitHome", "prefab": "torch", "dist": 4.80,
+             "actions": [9], "x": 4.8, "z": 0.0},
+        ]
+
+    def test_pitstop_picks_two_ground_torches_then_sheaths_axe(self):
+        world = _World(_home(
+            inventory={"log": 0, "axe": 1, "torch": 0, "cutgrass": 4, "twigs": 4},
+            equipped={"prefab": "axe", "dur": 40},
+            bag_free_slots=8, nearby=self._torches(),
+            hp=150, hunger=150, sanity=150,
+        ))
+        taps = []
+        arrives = []
+
+        class _Move(object):
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                arrives.append(arrive_dist)
+                return {"ok": True, "arrived": True, "dist": 0.4, "position": list(target)}
+
+        def tap(x, y):
+            taps.append((x, y))
+            rows = world.snap.get("nearby") or []
+            rows.sort(key=lambda u: float(u.get("dist") or 99))
+            if rows:
+                rows.pop(0)
+            inv = world.snap.setdefault("inventory", {})
+            inv["torch"] = int(inv.get("torch") or 0) + 1
+            # 实机捡起 swap_torch 会自动举到手上。
+            world.snap["equipped"] = {"prefab": "torch", "dur": 90}
+
+        equip = self._equip()
+        cb, _hip = _cb(
+            world, {"equip": equip}, move=_Move(), tap_fn=tap,
+            coords={"btn_interact": {"x": 1900, "y": 800, "verified": True}},
+        )
+        got = cb.home_pitstop(deposit_logs=False, clear_junk=False, rest=False)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta.get("picked_torches"), 2)
+        self.assertEqual(taps, [(1900, 800), (1900, 800)])
+        # 0.4 格那根不用走；3.2 格那根走近到 arrive=1.0。第三根留在地上。
+        self.assertEqual(arrives, [1.0])
+        self.assertEqual([u["id"] for u in world.snap["nearby"]], [3])
+        self.assertEqual(waterline.carried_count(world.snap, "torch"), 2)
+        # 自动举火之后立刻切回斧头，不把刚捡的火把白烧完。
+        self.assertEqual(equip.calls, ["axe"])
+        self.assertEqual(world.snap["equipped"]["prefab"], "axe")
+
+    def test_already_two_or_no_ground_torch_does_not_tap(self):
+        taps = []
+
+        def tap(x, y):
+            taps.append((x, y))
+
+        full = _World(_home(
+            inventory={"log": 0, "axe": 1, "torch": 2},
+            equipped={"prefab": "axe", "dur": 40},
+            bag_free_slots=8,
+            nearby=[{"id": 9, "prefab": "swap_torch", "dist": 1.0,
+                     "actions": [9], "x": 1.0, "z": 0.0}],
+            hp=150, hunger=150, sanity=150,
+        ))
+        equip = self._equip()
+        cb, _hip = _cb(full, {"equip": equip}, tap_fn=tap)
+        got = cb.home_pitstop(deposit_logs=False, clear_junk=False, rest=False)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(taps, [])
+        self.assertNotIn("picked_torches", got.delta)
+        self.assertEqual(equip.calls, [])
+
+        empty = _World(_home(
+            inventory={"log": 0, "axe": 1, "torch": 0},
+            equipped={"prefab": "axe", "dur": 40},
+            bag_free_slots=8, nearby=[],
+            hp=150, hunger=150, sanity=150,
+        ))
+        cb_empty, _hip2 = _cb(empty, {"equip": self._equip()}, tap_fn=tap)
+        got_empty = cb_empty.home_pitstop(deposit_logs=False, clear_junk=False, rest=False)
+        self.assertEqual(taps, [])
+        self.assertNotIn("picked_torches", got_empty.delta)
+        # 没有 tap_fn 时即使地上有火把也不空点。
+        bare = _World(_home(
+            inventory={"log": 0, "axe": 1, "torch": 0},
+            nearby=[{"id": 1, "prefab": "swap_torch", "dist": 0.5, "actions": [9]}],
+            bag_free_slots=8, hp=150, hunger=150, sanity=150,
+        ))
+        cb_bare, _hip3 = _cb(bare, {})
+        self.assertEqual(cb_bare._pickup_home_torches(bare.snap), 0)
+
+    def test_two_misses_skip_that_torch(self):
+        world = _World(_home(
+            inventory={"log": 0, "axe": 1, "torch": 0},
+            equipped={"prefab": "axe"},
+            bag_free_slots=8,
+            nearby=[{"id": 7, "prefab": "swap_torch", "dist": 0.5,
+                     "actions": [9], "x": 0.5, "z": 0.0}],
+            hp=150, hunger=150, sanity=150,
+        ))
+        taps = []
+        cb, _hip = _cb(world, {}, tap_fn=lambda x, y: taps.append((x, y)))
+        got = cb.home_pitstop(deposit_logs=False, clear_junk=False, rest=False)
+        self.assertTrue(got.ok, got)
+        # 点了没进包：连续 2 次无增就换下一根。只有这一根，所以停在 2 下。
+        self.assertEqual(len(taps), 2)
+        self.assertEqual(taps[0], SP.INTERACT_BTN)
+        self.assertNotIn("picked_torches", got.delta)
+
+
+class HomeGroundTorchPlanTests(unittest.TestCase):
+    def _obs(self, **over):
+        snap = _home(
+            inventory={"axe": 1, "torch": 0, "log": 0, "cutgrass": 0, "twigs": 0, "flint": 0},
+            equipped={"prefab": "axe"},
+            bag_free_slots=8,
+            nearby=[{
+                "id": 1, "cls": "UnitHome", "prefab": "swap_torch",
+                "dist": 1.2, "actions": [9],
+            }],
+        )
+        snap.update(over)
+        return snap
+
+    def test_home_plan_pitstops_for_ground_torch_once(self):
+        obs = self._obs()
+        plan = cortex._home_plan(obs)
+        self.assertEqual([s["tool"] for s in plan["plan"]], ["home_pitstop"])
+        done = {"tool": "home_pitstop", "ok": True, "stop_reason": "DONE"}
+        again = cortex._home_plan(obs, last_result=done)
+        self.assertNotEqual(again["plan"][0]["tool"], "home_pitstop", again)
+        self.assertEqual(again["plan"][0]["tool"], "travel")
+        self.assertEqual(again["plan"][0]["args"]["dest"], "sandbox")
+
+    def test_full_bag_or_far_torch_does_not_force_pickup(self):
+        full = self._obs(inventory={
+            "axe": 1, "torch": 2, "log": 0, "cutgrass": 0, "twigs": 0, "flint": 0,
+        })
+        self.assertNotEqual(cortex._home_plan(full)["plan"][0]["tool"], "home_pitstop")
+        far = self._obs(nearby=[{"prefab": "swap_torch", "dist": 21.0, "actions": [9]}])
+        self.assertNotEqual(cortex._home_plan(far)["plan"][0]["tool"], "home_pitstop")
+        # 没写 dist 的家园火把也算。空格未知（None）不拦。
+        missing = self._obs()
+        missing.pop("bag_free_slots", None)
+        missing["nearby"] = [{"prefab": "torch", "actions": [9]}]
+        self.assertEqual(cortex._home_plan(missing)["plan"][0]["tool"], "home_pitstop")
+        tight = self._obs(bag_free_slots=2)
+        self.assertIsNone(cortex._ground_torch_pitstop(tight, None))
+
+
+class _HarvestLightSens(_CountingSens):
+    """真机轻量读：砍完一棵不该再 force observe。"""
+
+    def read_nearby(self):
+        snap = self.world.snap
+        return {
+            "nearby": list(snap.get("nearby") or []),
+            "choppable_trees": list(snap.get("choppable_trees") or []),
+            "diggable_stumps": list(snap.get("diggable_stumps") or []),
+            "hostiles": list(snap.get("hostiles") or []),
+            "hostile_nests": list(snap.get("hostile_nests") or []),
+            "position": snap.get("position"),
+        }
+
+    def read_inventory(self):
+        snap = self.world.snap
+        return {
+            "inventory": dict(snap.get("inventory") or {}),
+            "equipped": snap.get("equipped"),
+            "bag_free_slots": snap.get("bag_free_slots"),
+        }
+
+    def read_fast(self):
+        snap = self.world.snap
+        return {
+            "hp": snap.get("hp"),
+            "hunger": snap.get("hunger"),
+            "sanity": snap.get("sanity"),
+            "position": snap.get("position"),
+        }
+
+
+class HarvestTurboRefreshTests(unittest.TestCase):
+    """砍树热循环：轻量读跳过全量截屏；白天远夜连续 2 棵跳过表盘，第 4 棵复查。"""
+
+    def _chop(self, snap=None, **kwargs):
+        trees = snap.get("choppable_trees") or []
+        if trees:
+            trees.pop(0)
+        inv = snap.setdefault("inventory", {})
+        inv["log"] = int(inv.get("log") or 0) + 1
+        return _res(reason="砍倒", delta={"log": 1})
+
+    def _run(self, world, trees=4, **skills):
+        snap = world.snap
+        snap["choppable_trees"] = [_tree(i, float(i), 0.0) for i in range(1, trees + 1)]
+        sens = _HarvestLightSens(world)
+        wood = _FnSkill(self._chop, "woodcut")
+        reg = {"woodcut": wood}
+        reg.update(skills)
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hippocampus.Hippocampus(path=False),
+            _Reg(**reg), now_fn=lambda: 1000.0,
+            night_poll_s=0.0, rest_poll_s=0.0, sweep_settle_s=0.0,
+        )
+        flags = []
+        orig = cb._check_reflex
+
+        def wrapped(obs=None, clock_only=False):
+            flags.append(bool(clock_only))
+            return orig(obs, clock_only=clock_only)
+
+        cb._check_reflex = wrapped
+        got = cb.harvest_forest(
+            target_logs=40, max_trees=trees, sweep=False, dig_stumps=False,
+        )
+        return got, sens, flags, wood
+
+    def test_light_reads_skip_full_observe_and_throttle_day_clock(self):
+        world = _World(_sandbox(
+            inventory={"axe": 1, "log": 0, "twigs": 8, "flint": 8, "cutgrass": 8, "torch": 2},
+            bag_free_slots=8,
+        ))
+        world.clock["phase"] = "day"
+        world.clock["est_secs_to_night"] = 120.0
+        got, sens, flags, wood = self._run(world, trees=4)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["trees"], 4)
+        # 进门 1 次全量。砍完 4 棵都走轻量读，不再 force observe。
+        self.assertEqual(sens.observes, 1)
+        # 第 1 棵必查，连续 2 棵跳过，第 4 棵（每 3 棵）复查表盘。
+        self.assertEqual(flags, [True, False, False, True])
+        self.assertEqual(sens.clocks, 2)
+        self.assertEqual(len(wood.calls), 4)
+
+    def test_dusk_and_near_night_check_clock_every_tree(self):
+        dusk = _World(_sandbox(
+            inventory={"axe": 1, "log": 0, "twigs": 8, "flint": 8, "cutgrass": 8, "torch": 2},
+            bag_free_slots=8,
+        ), phase="dusk")
+        got, sens, flags, _wood = self._run(dusk, trees=3)
+        self.assertTrue(got.ok, got)
+        self.assertEqual(flags, [True, True, True])
+        self.assertEqual(sens.clocks, 3)
+
+        near = _World(_sandbox(
+            inventory={"axe": 1, "log": 0, "twigs": 8, "flint": 8, "cutgrass": 8, "torch": 2},
+            bag_free_slots=8,
+        ))
+        near.clock["phase"] = "day"
+        near.clock["est_secs_to_night"] = 80.0
+        got2, sens2, flags2, _wood2 = self._run(near, trees=3)
+        self.assertTrue(got2.ok, got2)
+        self.assertEqual(flags2, [True, True, True])
+        self.assertEqual(sens2.clocks, 3)
+
+    def test_skipped_clock_tree_still_runs_r0(self):
+        world = _World(_sandbox(
+            inventory={"axe": 1, "log": 0, "twigs": 8, "flint": 8, "cutgrass": 8, "torch": 2},
+            bag_free_slots=8, hp=140,
+        ))
+        world.clock["est_secs_to_night"] = 180.0
+        bitten = {"n": 0}
+
+        def chop(snap=None, **kwargs):
+            bitten["n"] += 1
+            if bitten["n"] == 1:
+                snap["hostiles"] = [{
+                    "id": 9, "prefab": "spider", "dist": 3.0, "x": 3.0, "z": 0.0,
+                }]
+                snap["hp_drop"] = 25
+            trees = snap.get("choppable_trees") or []
+            if trees:
+                trees.pop(0)
+            return _res(reason="砍倒", delta={"log": 1})
+
+        sens = _HarvestLightSens(world)
+        world.snap["choppable_trees"] = [_tree(1, 1.0, 0.0), _tree(2, 2.0, 0.0)]
+        wood = _FnSkill(chop, "woodcut")
+        escape = _FnSkill(name="escape_home")
+        cb = muscle_memory.Cerebellum(
+            sens, reflex_shield.ReflexShield(), hippocampus.Hippocampus(path=False),
+            _Reg(woodcut=wood, escape_home=escape), now_fn=lambda: 1000.0,
+        )
+        flags = []
+        orig = cb._check_reflex
+
+        def wrapped(obs=None, clock_only=False):
+            flags.append(bool(clock_only))
+            return orig(obs, clock_only=clock_only)
+
+        cb._check_reflex = wrapped
+        got = cb.harvest_forest(
+            target_logs=40, max_trees=4, sweep=False, dig_stumps=False,
+        )
+        self.assertEqual(got.stop_reason, "REFLEX")
+        self.assertEqual(got.reflex.rule_id, "R0")
+        self.assertEqual(got.reflex.action, "escape_home")
+        # 第二棵跳过了表盘，但贴脸/掉血仍然当场停。
+        self.assertEqual(flags, [True, False])
+        self.assertEqual(sens.clocks, 1)
+        self.assertEqual(sens.observes, 1)
+        self.assertEqual(len(wood.calls), 1)
+        self.assertEqual(len(escape.calls), 1)
+
+
+class FloatingPlaceButtonTests(unittest.TestCase):
+    def test_find_placement_buttons_returns_centroids(self):
+        got = SP._find_placement_buttons(_place_button_png())
+        self.assertEqual(got, {"cancel": (47, 147), "confirm": (167, 147)})
+        self.assertIsNone(SP._find_placement_buttons(b"not-a-png"))
+        blank = _png_rgb(80, 40, lambda x, y: (0, 0, 0))
+        self.assertIsNone(SP._find_placement_buttons(blank))
+        # 只有红叉、右侧没有绿勾：不成对，不猜。
+        def red_only(x, y):
+            if 40 <= x < 56 and 140 <= y < 156:
+                return (220, 20, 20)
+            return (30, 30, 30)
+        self.assertIsNone(SP._find_placement_buttons(_png_rgb(400, 200, red_only)))
+
+    def test_failed_place_taps_live_cancel_then_panel_close(self):
+        png = _place_button_png()
+        taps = []
+        slept = []
+        snap = _sandbox_site()
+        ghost = _sandbox_site(
+            nearby=[{"prefab": "campfire", "x": 10.0, "z": 0.0}],
+            inventory={"cutgrass": 5, "log": 5},
+        )
+        coords = dict(_CAMPFIRE_COORDS)
+        coords["panel_close"] = {"x": 2205, "y": 55, "verified": True}
+        with mock.patch("skill_pack.time.sleep", lambda s: slept.append(s)):
+            got = SP.PlaceBuildingSkill(
+                craft_skill=_BuildCraft(),
+                tap_fn=lambda x, y: taps.append((int(x), int(y))),
+                read_full_fn=lambda: dict(ghost),
+                coords=coords, prefab="campfire", allow_sandbox=True,
+                place_settle_s=1.5, grab_fn=lambda: png,
+            ).execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "BLOCKED")
+        # 绿勾/红叉都偏离静态 (1280,900) / (1137,901)，点的是活坐标。
+        self.assertEqual(taps, [(167, 147), (47, 147), (2205, 55)])
+        self.assertNotIn((1137, 901), taps)
+        self.assertEqual(slept, [0.6])
+
+    def test_grab_failure_falls_back_to_static_cancel(self):
+        taps = []
+
+        def boom():
+            raise RuntimeError("screencap failed")
+
+        snap = _sandbox_site()
+        ghost = _sandbox_site(nearby=[{"prefab": "campfire", "x": 10.0, "z": 0.0}])
+        got = SP.PlaceBuildingSkill(
+            craft_skill=_BuildCraft(),
+            tap_fn=lambda x, y: taps.append((int(x), int(y))),
+            read_full_fn=lambda: dict(ghost),
+            coords=_CAMPFIRE_COORDS, prefab="campfire", allow_sandbox=True,
+            place_settle_s=0, grab_fn=boom,
+        ).execute(snap)
+        self.assertEqual(got.code, "BLOCKED")
+        self.assertEqual(taps, [(1280, 900), (1137, 901)])
+
+    def test_registry_forwards_grab_fn_and_keeps_offline_swing(self):
+        marker = object()
+        reg = SP.build_registry(grab_fn=lambda: marker)
+        for name in ("place_building", "place_campfire", "place_chest"):
+            skill = reg.get(name)
+            self.assertIsNotNone(skill, name)
+            self.assertTrue(callable(skill.grab_fn), name)
+        self.assertEqual(reg.get("place_campfire").prefab, "campfire")
+        self.assertTrue(reg.get("place_campfire").allow_sandbox)
+        self.assertEqual(reg.get("place_chest").prefab, "treasurechest")
+        # 离线默认节奏不动，单测不跟真机 0.30 走。
+        self.assertEqual(SP.WoodcutSkill().swing_sleep, 0.65)
+        self.assertEqual(SP.build_registry().get("woodcut").swing_sleep, 0.65)
+        self.assertEqual(SP.WOOD_LOG_FALL_S, 0.6)
 
 
 if __name__ == "__main__":
