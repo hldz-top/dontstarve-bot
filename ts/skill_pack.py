@@ -4591,11 +4591,76 @@ def _cluster_xy(points, radius):
     return out
 
 
-def _find_placement_buttons(png_bytes):
-    """在屏幕下半区找一对浮动红叉 + 右侧绿勾。找不到返回 None，绝不猜坐标。
+def _grey_check_centroid(rows, width, cx, cy, scale, y0, y1, step):
+    """在红叉右侧局部窗口找灰色不可点的 ✓。返回 (gx, gy) 或 None。
 
-    红：R > 165 且比 G/B 都高出 55。绿在同一行右侧 90..220px：
-    G > 135 且 G-R > 30、G-B > 45。返回质心 {"cancel": (cx, cy), "confirm": (gx, gy)}。
+    落点被树/建筑挡住时，右侧 ✓ 是低饱和中性灰、且不可点。判定：
+    max(R,G,B)-min(R,G,B) <= 30 且 110 <= 平均亮度 <= 220（全黑背景天然被亮度下限挡掉），
+    这些像素还要凑成一块按钮尺度（非零星噪点）的簇，且与红叉同一行。
+    """
+    dx_lo = 90.0 * scale
+    dx_hi = 220.0 * scale
+    dy_max = 45.0 * scale
+    min_extent = max(8.0, float(step) * 2.5)
+    scan = 1 if width < 800 else 2
+    wx0 = max(0, int(round(cx + dx_lo)))
+    wx1 = min(width - 1, int(round(cx + dx_hi)))
+    wy0 = max(y0, int(round(cy - dy_max)))
+    wy1 = min(y1 - 1, int(round(cy + dy_max)))
+    if wx1 <= wx0 or wy1 <= wy0:
+        return None
+    greys = []
+    for y in range(wy0, wy1 + 1, scan):
+        row = rows[y]
+        for x in range(wx0, wx1 + 1, scan):
+            i = x * 3
+            r = row[i]
+            g = row[i + 1]
+            b = row[i + 2]
+            hi = max(r, g, b)
+            lo = min(r, g, b)
+            if hi - lo > 30:
+                continue
+            if not (110 <= (r + g + b) // 3 <= 220):
+                continue
+            greys.append((x, y))
+    if len(greys) < max(8, scan * 3):
+        return None
+    grey_radius = max(12, int(min_extent * 1.5))
+    best = None
+    best_score = -1
+    for gpts, gx, gy in _cluster_xy(greys, grey_radius):
+        if abs(gy - cy) > dy_max:
+            continue
+        if gx - cx < dx_lo or gx - cx > dx_hi:
+            continue
+        if len(gpts) < max(8, scan * 3):
+            continue
+        xs = [p[0] for p in gpts]
+        ys = [p[1] for p in gpts]
+        if (max(xs) - min(xs)) < min_extent * 0.6:
+            continue
+        if (max(ys) - min(ys)) < min_extent * 0.6:
+            continue
+        score = len(gpts)
+        if score > best_score:
+            best_score = score
+            best = (int(round(gx)), int(round(gy)))
+    return best
+
+
+def _find_placement_buttons(png_bytes):
+    """在屏幕下半区找浮动按钮，找不到返回 None，绝不猜坐标。
+
+    优先旧逻辑「亮红 X + 右侧亮绿 ✓」：
+    红 R > 165 且比 G/B 都高出 55；绿在同一行右侧 90..220px：
+    G > 135 且 G-R > 30、G-B > 45。命中返回质心
+    {"cancel": (cx, cy), "confirm": (gx, gy)}。
+
+    落点被树/建筑挡住时右侧 ✓ 是灰色不可点，找不到绿勾就退回兜底：
+    亮红簇面积够按钮尺度，且其右侧 90..220px（按 2400 宽等比缩放）、同一行
+    |y-cy| <= 45px 的窗口里有一块中性灰 ✓ 像素。命中返回
+    {"cancel": (cx, cy), "confirm": None, "blocked": True}，调用方据此点红叉取消。
     """
     decoded = _png_rgb_rows(png_bytes)
     if not decoded:
@@ -4622,11 +4687,11 @@ def _find_placement_buttons(png_bytes):
                 reds.append((x, y))
             elif g > 135 and (g - r) > 30 and (g - b) > 45:
                 greens.append((x, y))
-    if not reds or not greens:
+    if not reds:
         return None
     radius = max(18, step * 8)
     red_clusters = _cluster_xy(reds, radius)
-    green_clusters = _cluster_xy(greens, radius)
+    green_clusters = _cluster_xy(greens, radius) if greens else []
     best = None
     best_score = -1
     for _rp, cx, cy in red_clusters:
@@ -4643,6 +4708,34 @@ def _find_placement_buttons(png_bytes):
                     "cancel": (int(round(cx)), int(round(cy))),
                     "confirm": (int(round(gx)), int(round(gy))),
                 }
+    if best is not None:
+        return best
+    # 没有绿勾：可能是落点被挡，右侧 ✓ 变灰不可点。红叉本身必须够大，
+    # 不能拿零星红色噪点当按钮。
+    scale = max(0.05, float(width) / 2400.0)
+    min_extent = max(8.0, float(step) * 2.5)
+    best = None
+    best_score = -1
+    for rp, cx, cy in red_clusters:
+        if len(rp) < 4:
+            continue
+        xs = [p[0] for p in rp]
+        ys = [p[1] for p in rp]
+        if (max(xs) - min(xs)) < min_extent:
+            continue
+        if (max(ys) - min(ys)) < min_extent:
+            continue
+        grey = _grey_check_centroid(rows, width, cx, cy, scale, y0, y1, step)
+        if grey is None:
+            continue
+        score = len(rp)
+        if score > best_score:
+            best_score = score
+            best = {
+                "cancel": (int(round(cx)), int(round(cy))),
+                "confirm": None,
+                "blocked": True,
+            }
     return best
 
 
@@ -4808,25 +4901,60 @@ class PlaceBuildingSkill:
                 True, next_panel=next_panel, t0=t0,
             )
 
-        _tap(self.tap_fn, self._live_place_xy("confirm", confirm_xy))
-        after = self._read_after_confirm()
-        if self._is_confirmed_placed(after, before_totals, prefab, before_count):
-            return _res(
-                True, "OK", "%s已放置" % cn, False,
-                delta={prefab: 1}, t0=t0,
-            )
+        # 落点被树/建筑挡住时右侧 ✓ 是灰色不可点，点确认纯属空拍。
+        # 先抓一帧（离线无 grab_fn 时为 None，老路径不变）；明确 blocked=True
+        # 才跳过首拍确认，直接走挪位重试或干脆取消退出放置态。
+        found = self._scan_place_buttons()
+        blocked = isinstance(found, dict) and bool(found.get("blocked"))
+        after = None
+        confirmed_tap = False
+        if not blocked:
+            _tap(self.tap_fn, self._xy_of(found, "confirm", confirm_xy))
+            confirmed_tap = True
+            after = self._read_after_confirm()
+            if self._is_confirmed_placed(after, before_totals, prefab, before_count):
+                return _res(
+                    True, "OK", "%s已放置" % cn, False,
+                    delta={prefab: 1}, t0=t0,
+                )
         if self.move_skill is not None:
             base = (after or {}).get("position") or snap.get("position")
             dest = self._shift_dest(base)
             if dest is not None:
                 _walk(self.move_skill, base, dest, arrive=0.6)
-                _tap(self.tap_fn, self._live_place_xy("confirm", confirm_xy))
-                after = self._read_after_confirm()
-                if self._is_confirmed_placed(after, before_totals, prefab, before_count):
-                    return _res(
-                        True, "OK", "%s已放置（挪位后）" % cn, False,
-                        delta={prefab: 1}, t0=t0,
-                    )
+                if confirmed_tap:
+                    _tap(self.tap_fn, self._live_place_xy("confirm", confirm_xy))
+                    after = self._read_after_confirm()
+                    if self._is_confirmed_placed(after, before_totals, prefab, before_count):
+                        return _res(
+                            True, "OK", "%s已放置（挪位后）" % cn, False,
+                            delta={prefab: 1}, t0=t0,
+                        )
+                else:
+                    # blocked 态先挪位再看一眼：还是灰勾就别再空点确认了。
+                    moved = self._scan_place_buttons()
+                    if isinstance(moved, dict) and moved.get("blocked"):
+                        self._cancel_placement(cancel_xy)
+                        return _res(
+                            False, "BLOCKED",
+                            "%s落点被挡（灰勾不可放），挪位后仍不可放，已取消放置" % cn,
+                            True, delta={prefab: 0}, t0=t0,
+                        )
+                    _tap(self.tap_fn, self._xy_of(moved, "confirm", confirm_xy))
+                    after = self._read_after_confirm()
+                    if self._is_confirmed_placed(after, before_totals, prefab, before_count):
+                        return _res(
+                            True, "OK", "%s已放置（挪位后）" % cn, False,
+                            delta={prefab: 1}, t0=t0,
+                        )
+        if blocked:
+            # 首拍就没点确认：直接点活红叉退出放置态，别留在预览里白等。
+            self._cancel_placement(cancel_xy)
+            return _res(
+                False, "BLOCKED",
+                "%s落点被挡（灰勾不可放），已取消放置" % cn,
+                True, delta={prefab: 0}, t0=t0,
+            )
         if after is None:
             # 读不到落地快照就既不能报成功、也不能盲点取消（可能已经建好）。
             return _res(
@@ -4862,7 +4990,11 @@ class PlaceBuildingSkill:
             return None
 
     def _live_place_xy(self, kind, fallback):
-        found = self._scan_place_buttons()
+        return self._xy_of(self._scan_place_buttons(), kind, fallback)
+
+    @staticmethod
+    def _xy_of(found, kind, fallback):
+        """从一帧扫描结果取活坐标；缺项/非法就回退静态坐标。"""
         if isinstance(found, dict):
             xy = found.get(kind)
             if isinstance(xy, (tuple, list)) and len(xy) >= 2:

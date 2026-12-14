@@ -12500,6 +12500,21 @@ def _place_button_png():
     return _png_rgb(400, 200, paint)
 
 
+def _blocked_place_button_png():
+    """400x200：红叉质心 (47,147) + 右侧 31px 灰色不可点 ✓ 质心 (78,147)。
+
+    实机 stall_eb35.png 的落点被树挡住就是这一对：亮红 X + 灰 ✓，
+    不是可放置态的绿 ✓。
+    """
+    def paint(x, y):
+        if 40 <= x < 56 and 140 <= y < 156:
+            return (220, 20, 20)
+        if 70 <= x < 86 and 140 <= y < 156:
+            return (150, 150, 150)
+        return (30, 30, 30)
+    return _png_rgb(400, 200, paint)
+
+
 class HomeGroundTorchTests(unittest.TestCase):
     """家园地面 swap_torch 是免费火把。身上不足 2 根就捡满，捡完若自动举火再收回斧头。"""
 
@@ -12838,6 +12853,90 @@ class FloatingPlaceButtonTests(unittest.TestCase):
                 return (220, 20, 20)
             return (30, 30, 30)
         self.assertIsNone(SP._find_placement_buttons(_png_rgb(400, 200, red_only)))
+
+    def test_red_plus_grey_check_reports_blocked_cancel(self):
+        got = SP._find_placement_buttons(_blocked_place_button_png())
+        self.assertIsNotNone(got)
+        self.assertEqual(got["cancel"], (47, 147))
+        self.assertIsNone(got["confirm"])
+        self.assertTrue(got["blocked"])
+        # 可放置态仍然只返回红+绿，不新增 blocked 键。
+        ok = SP._find_placement_buttons(_place_button_png())
+        self.assertEqual(ok, {"cancel": (47, 147), "confirm": (167, 147)})
+        # 灰勾离红叉太远（不是同一对浮动按钮）不算。
+        def far_grey(x, y):
+            if 40 <= x < 56 and 140 <= y < 156:
+                return (220, 20, 20)
+            if 330 <= x < 346 and 140 <= y < 156:
+                return (150, 150, 150)
+            return (30, 30, 30)
+        self.assertIsNone(SP._find_placement_buttons(_png_rgb(400, 200, far_grey)))
+        # 零星灰点不是按钮尺度，不许当成灰勾。
+        def speckle(x, y):
+            if 40 <= x < 56 and 140 <= y < 156:
+                return (220, 20, 20)
+            if (x, y) in ((78, 147), (79, 147), (78, 148)):
+                return (150, 150, 150)
+            return (30, 30, 30)
+        self.assertIsNone(SP._find_placement_buttons(_png_rgb(400, 200, speckle)))
+
+    def test_blocked_grey_window_scales_with_resolution(self):
+        # 1200 宽时窗口按 2400 基准等比缩到 45..110px，灰勾落在其中才算。
+        def paint(x, y):
+            if 385 <= x < 415 and 455 <= y < 485:
+                return (230, 25, 25)
+            if 470 <= x < 505 and 455 <= y < 485:
+                return (150, 150, 150)
+            return (25, 25, 25)
+        got = SP._find_placement_buttons(_png_rgb(1200, 540, paint))
+        self.assertIsNotNone(got)
+        self.assertEqual(got["cancel"], (400, 470))
+        self.assertIsNone(got["confirm"])
+        self.assertTrue(got["blocked"])
+
+    def test_blocked_place_skips_confirm_and_taps_live_cancel(self):
+        png = _blocked_place_button_png()
+        taps = []
+        snap = _sandbox_site()
+        ghost = _sandbox_site(
+            nearby=[{"prefab": "campfire", "x": 10.0, "z": 0.0}],
+            inventory={"cutgrass": 5, "log": 5},
+        )
+        coords = dict(_CAMPFIRE_COORDS)
+        coords["panel_close"] = {"x": 2205, "y": 55, "verified": True}
+        got = SP.PlaceBuildingSkill(
+            craft_skill=_BuildCraft(),
+            tap_fn=lambda x, y: taps.append((int(x), int(y))),
+            read_full_fn=lambda: dict(ghost),
+            coords=coords, prefab="campfire", allow_sandbox=True,
+            place_settle_s=0, grab_fn=lambda: png,
+        ).execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "BLOCKED")
+        # 灰勾不可点：首拍确认直接跳过，只点活红叉 + 关制作栏。
+        self.assertEqual(taps, [(47, 147), (2205, 55)])
+        self.assertNotIn((1280, 900), taps)
+
+    def test_blocked_after_shift_cancels_without_confirm_tap(self):
+        png = _blocked_place_button_png()
+        taps = []
+        move = _BuildMove()
+        snap = _sandbox_site()
+        coords = dict(_CAMPFIRE_COORDS)
+        coords["panel_close"] = {"x": 2205, "y": 55, "verified": True}
+        got = SP.PlaceBuildingSkill(
+            craft_skill=_BuildCraft(), move_skill=move,
+            tap_fn=lambda x, y: taps.append((int(x), int(y))),
+            read_full_fn=lambda: dict(snap),
+            coords=coords, prefab="campfire", allow_sandbox=True,
+            place_settle_s=0, grab_fn=lambda: png,
+        ).execute(snap)
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "BLOCKED")
+        # 挪位后仍是灰勾：不空点确认，直接红叉退出。
+        self.assertEqual(len(move.calls), 1)
+        self.assertEqual(taps, [(47, 147), (2205, 55)])
+        self.assertNotIn((1280, 900), taps)
 
     def test_failed_place_taps_live_cancel_then_panel_close(self):
         png = _place_button_png()
