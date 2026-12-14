@@ -58,8 +58,8 @@ SAFE_DAY_DEG = 45.0
 ATTACK_BTN = (2107, 693)
 # 自卫清怪只认这两件身体护甲（armorwood 木甲 / armorgrass 草甲）。
 FIGHT_ARMOR_PREFABS = ("armorwood", "armorgrass")
-# 木甲耐久低于这个红线就补造新甲：残甲被树精/猎犬一拍就碎，等于裸奔。
-ARMOR_REPLENISH_DUR = 50.0
+# 木甲只要求「身上 1 件 + 背包 1 件备份」：身上那件打碎后游戏自动换背包备份，
+# 所以不再看耐久（旧 ARMOR_REPLENISH_DUR=50 残甲线已废除）。
 # 极速脱战红线：血 ≤60、或 12 格内已有跑不过的高速追击怪，直接读条回家。
 # 猎犬/高脚鸟移速快于玩家，12 格内徒步拉开只会边跑边挨咬，直接读条回城最稳。
 # 血 >60 且 12 格内没有高速怪时（哪怕刚被树精拍了一掌 -49），先反向拉开 15 格。
@@ -71,6 +71,8 @@ BLIND_TREEGUARD_DROP = 40.0
 
 # 身体护甲槽（Starve.EquipType.Body）。实机 armorwood 穿戴后 bag_type=3, equip_slot=2。
 BODY_EQUIP_SLOT = 2
+# 主背包槽（Starve.bag_type）。真机背包里的备份木甲也带 equip_slot=2，只能靠它区分。
+BAG_EQUIP_SLOT = 3
 FIGHT_PHASES = ("day", "dusk")
 _DUR_KEYS = ("dur", "durability", "left", "useLeft", "uses")
 
@@ -85,6 +87,16 @@ def _res(ok, code, reason, retryable, delta=None, t0=None, next_panel=None):
         retryable=bool(retryable),
         next_panel=next_panel,
     )
+
+
+def _int_val(value):
+    """安全转 int。格位/对象 id 这类整数字段用，读不到就 None。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _num_val(value):
@@ -481,74 +493,74 @@ def should_urgent_escape(obs, act=None, urgent_hp=URGENT_ESCAPE_HP,
     return False
 
 
-def _armor_rows(obs):
-    """身上/包里所有 armorwood 条目。没有 prefab 的旧字段不算。"""
-    rows = []
-    if not isinstance(obs, dict):
-        return rows
-    body = obs.get("body_armor")
-    if isinstance(body, dict):
-        rows.append(body)
-    elif isinstance(body, str) and body:
-        rows.append({"prefab": body, "equip_slot": BODY_EQUIP_SLOT})
-    equip = obs.get("equipped_items")
-    if isinstance(equip, list):
-        for it in equip:
-            if not isinstance(it, dict):
-                continue
-            try:
-                slot = int(it.get("equip_slot"))
-            except (TypeError, ValueError):
-                slot = None
-            if slot == BODY_EQUIP_SLOT or _prefab(it) == "armorwood":
-                rows.append(it)
-    items = obs.get("inventory_items")
-    if isinstance(items, list):
-        for it in items:
-            if isinstance(it, dict) and _prefab(it) == "armorwood":
-                rows.append(it)
-    return rows
-
-
-def _bag_has_armorwood(obs):
+def _armorwood_inv_total(obs):
+    """没有 inventory_items 明细时的木甲总数：inventory 字典计数或列表条目。"""
     inv = obs.get("inventory") if isinstance(obs, dict) else None
     if isinstance(inv, dict):
-        try:
-            return int(inv.get("armorwood") or 0) > 0
-        except (TypeError, ValueError):
-            return True
+        return max(0, _int_val(inv.get("armorwood")) or 0)
     if isinstance(inv, (list, tuple)):
-        for it in inv:
-            if isinstance(it, str) and it == "armorwood":
-                return True
-            if isinstance(it, dict) and _prefab(it) == "armorwood":
-                return True
-    return False
+        return sum(1 for it in inv
+                   if (isinstance(it, str) and it == "armorwood")
+                   or (isinstance(it, dict) and _prefab(it) == "armorwood"))
+    return 0
 
 
-def needs_armor_replenish(obs, min_dur=ARMOR_REPLENISH_DUR):
-    """出门前要不要补造一件新木甲（armorwood）。
+def _armor_wood_counts(obs):
+    """(worn_wood, bag_wood)：身上有没有穿木甲，主背包里还有几件木甲备份。
 
-    - 身上/包里完全没有 armorwood → True（缺失即补）；
-    - 读到了明确耐久且所有木甲里最高耐久 < min_dur(50) → True（残甲补新甲，
-      免得被树精一掌拍碎）；
-    - 有 ≥50 耐久的木甲，或离线 mock 只写了 prefab 没写耐久 → False。
-    草甲不算：草甲耐久低、扛不住树精，只做临时应急。
+    真机 inventory_items 把装备栏也并进整包明细，背包备份的木甲同样带
+    equip_slot=2；要区分「穿着」和「备着」只能看 bag_type（3=装备槽，1=主背包）
+    和 body_armor.item_obj_id，绝不能按 equip_slot==2 过滤背包备份。
     """
     if not isinstance(obs, dict):
-        return True
-    # 只看木甲：草甲在身体槽上也不算「木甲还够用」，但也不影响「有没有木甲」的判断。
-    rows = [row for row in _armor_rows(obs) if _prefab(row) == "armorwood"]
-    if not rows and not _bag_has_armorwood(obs):
-        return True
-    durs = [d for d in (_dur(row) for row in rows) if d is not None]
-    if not durs:
-        return False
-    try:
-        floor = float(min_dur)
-    except (TypeError, ValueError):
-        floor = ARMOR_REPLENISH_DUR
-    return max(durs) < floor
+        return False, 0
+    worn = _body_armor_prefab(obs) == "armorwood"
+    worn_id = None
+    body = _body_armor_of(obs)
+    if isinstance(body, dict):
+        worn_id = _int_val(body.get("item_obj_id"))
+    items = obs.get("inventory_items")
+    if isinstance(items, list):
+        bag = 0
+        vague = 0
+        for it in items:
+            if not isinstance(it, dict) or _prefab(it) != "armorwood":
+                continue
+            bag_type = _int_val(it.get("bag_type"))
+            item_id = _int_val(it.get("item_obj_id"))
+            if bag_type == BAG_EQUIP_SLOT:
+                worn = True
+                continue
+            if item_id is not None:
+                if worn_id is not None and item_id == worn_id:
+                    continue
+                bag += 1
+                continue
+            if bag_type is not None:
+                bag += 1
+                continue
+            vague += 1
+        if vague:
+            # 离线 mock 既不写 bag_type 也不写 item_obj_id：分不清哪条是身上那件，
+            # 身上确实穿着时按总条数减去身上 1 件算备份。
+            bag += max(0, vague - (1 if worn else 0))
+        return worn, bag
+    total = _armorwood_inv_total(obs)
+    # inventory 计数常把身上那件也算进去，穿着时先减 1 件才是背包备份。
+    return worn, max(0, total - 1) if worn else total
+
+
+def needs_armor_replenish(obs):
+    """出门前要不要补造木甲：目标「身上穿 1 件 + 背包常备 1 件备份」。
+
+    身上那件被打碎时游戏会自动换上背包备份，所以不看耐久、也不提前换残甲：
+      - 0 件 → True（缺甲必造）；
+      - 只有 1 件（穿着没备份，或没穿、包里只有 1 件待穿）→ True（凑 1 穿 + 1 备）；
+      - 穿着且背包 ≥1 件备份，或没穿但包里 ≥2 件 → False（穿 1 留 1 够用）。
+    草甲不算：草甲耐久低、扛不住树精，只做临时应急。
+    """
+    worn, bag = _armor_wood_counts(obs)
+    return (1 if worn else 0) + bag < 2
 
 
 def _tap(fn, pos):

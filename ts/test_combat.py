@@ -73,7 +73,6 @@ class CombatConstantsTests(unittest.TestCase):
         self.assertEqual(combat.SAFE_DAY_DEG, 45.0)
         self.assertEqual(combat.ATTACK_BTN, (2107, 693))
         self.assertEqual(combat.FIGHT_ARMOR_PREFABS, ("armorwood", "armorgrass"))
-        self.assertEqual(combat.ARMOR_REPLENISH_DUR, 50.0)
         self.assertEqual(combat.URGENT_ESCAPE_HP, 60.0)
         self.assertEqual(combat.URGENT_FAST_RADIUS, 12.0)
         self.assertEqual(combat.BLIND_TREEGUARD_DROP, 40.0)
@@ -337,6 +336,8 @@ class ShouldUrgentEscapeTests(unittest.TestCase):
 
 
 class NeedsArmorReplenishTests(unittest.TestCase):
+    """木甲只凑「身上 1 穿 + 背包 1 备」：身上打碎游戏自动换备份，不看耐久。"""
+
     def test_no_armorwood_anywhere_needs_craft(self):
         self.assertTrue(combat.needs_armor_replenish(_combat_obs(
             body_armor=None,
@@ -352,45 +353,72 @@ class NeedsArmorReplenishTests(unittest.TestCase):
             equipped_items=[{"prefab": "armorgrass", "equip_slot": 2}],
         )))
 
-    def test_low_durability_wooden_armor_needs_craft(self):
-        obs = _combat_obs(
-            body_armor={"prefab": "armorwood", "dur": 44, "equip_slot": 2},
-            equipped_items=[{"prefab": "armorwood", "dur": 44, "equip_slot": 2}],
-        )
-        self.assertTrue(combat.needs_armor_replenish(obs))
+    def test_worn_wood_without_bag_spare_needs_craft(self):
+        """穿着木甲但背包 0 备份：100% 还是 46% 都得补 1 件备份。"""
+        for dur in (100, 46):
+            obs = _combat_obs(
+                body_armor={"prefab": "armorwood", "dur": dur, "equip_slot": 2},
+                equipped_items=[{"prefab": "armorwood", "dur": dur,
+                                 "equip_slot": 2}],
+            )
+            self.assertTrue(combat.needs_armor_replenish(obs), dur)
 
-    def test_healthy_wooden_armor_is_fine(self):
+    def test_worn_46_with_real_bag_spare_does_not_craft(self):
+        """真机样例：背包备份也带 equip_slot=2，只能靠 bag_type=1 认出来。"""
         obs = _combat_obs(
-            body_armor={"prefab": "armorwood", "dur": 80, "equip_slot": 2},
-            equipped_items=[{"prefab": "armorwood", "dur": 80, "equip_slot": 2}],
-        )
-        self.assertFalse(combat.needs_armor_replenish(obs))
-        # 最高耐久 ≥50 就够，残甲和满甲同时存在时按最高算。
-        self.assertFalse(combat.needs_armor_replenish(_combat_obs(
-            body_armor={"prefab": "armorwood", "dur": 44, "equip_slot": 2},
+            body_armor={"prefab": "armorwood", "left": 46, "bag_type": 3,
+                        "slot": 1, "equip_slot": 2, "item_obj_id": 281},
+            equipped_items=[{"prefab": "armorwood", "left": 46, "equip_slot": 2,
+                             "bag_type": 3, "item_obj_id": 281}],
             inventory_items=[
-                {"prefab": "armorwood", "dur": 44, "slot": 0},
-                {"prefab": "armorwood", "dur": 80, "slot": 1},
+                {"prefab": "armorwood", "left": 100, "bag_type": 1, "slot": 0,
+                 "equip_slot": 2, "item_obj_id": 226},
+                {"prefab": "armorwood", "left": 46, "bag_type": 3, "slot": 1,
+                 "equip_slot": 2, "item_obj_id": 281},
             ],
-        )))
-
-    def test_offline_mock_without_dur_does_not_craft(self):
-        obs = _combat_obs(
-            body_armor=None,
-            equipped_items=[{"prefab": "armorwood", "equip_slot": 2}],
-            inventory={"armorwood": 1},
         )
         self.assertFalse(combat.needs_armor_replenish(obs))
-        # inventory 只有计数、inventory_items 没写耐久：同样不补。
-        self.assertFalse(combat.needs_armor_replenish({
-            "inventory": {"armorwood": 1},
-            "inventory_items": [{"prefab": "armorwood", "num": 1}],
-        }))
-        # 明确写了残甲耐久才补。
-        self.assertTrue(combat.needs_armor_replenish({
-            "inventory": {"armorwood": 1},
-            "inventory_items": [{"prefab": "armorwood", "num": 1, "useLeft": 30}],
-        }))
+        # 100% 满甲 + 1 件背包备份同样不补造。
+        obs["body_armor"] = dict(obs["body_armor"], left=100)
+        self.assertFalse(combat.needs_armor_replenish(obs))
+
+    def test_not_worn_with_two_spares_is_fine(self):
+        obs = _combat_obs(body_armor=None, equipped_items=[],
+                          inventory={"armorwood": 2})
+        self.assertFalse(combat.needs_armor_replenish(obs))
+        # 没穿且包里只有 1 件：还缺备份，得凑 1 穿 + 1 备。
+        self.assertTrue(combat.needs_armor_replenish(
+            dict(obs, inventory={"armorwood": 1})))
+
+    def test_offline_count_mock_subtracts_worn(self):
+        """纯离线只给 inventory 计数：穿着时那件先减掉，剩下才算背包备份。"""
+        worn = {"prefab": "armorwood", "equip_slot": 2}
+        self.assertTrue(combat.needs_armor_replenish(_combat_obs(
+            body_armor=dict(worn), equipped_items=[dict(worn)],
+            inventory={"armorwood": 1})))
+        self.assertFalse(combat.needs_armor_replenish(_combat_obs(
+            body_armor=dict(worn), equipped_items=[dict(worn)],
+            inventory={"armorwood": 2})))
+        # 没穿、包里 1 件 → 只有 1 件，无备份。
+        self.assertTrue(combat.needs_armor_replenish(
+            {"inventory": {"armorwood": 1}}))
+
+    def test_offline_items_without_bag_type_subtract_worn(self):
+        """旧 mock 不写 bag_type/item_obj_id：按总条数减身上那 1 件。"""
+        worn = {"prefab": "armorwood", "dur": 44, "equip_slot": 2}
+        one = _combat_obs(
+            body_armor=dict(worn), equipped_items=[dict(worn)],
+            inventory={"armorwood": 1},
+            inventory_items=[dict(worn, slot=0)],
+        )
+        self.assertTrue(combat.needs_armor_replenish(one))
+        two = _combat_obs(
+            body_armor=dict(worn), equipped_items=[dict(worn)],
+            inventory={"armorwood": 2},
+            inventory_items=[dict(worn, slot=0),
+                             {"prefab": "armorwood", "dur": 80, "slot": 1}],
+        )
+        self.assertFalse(combat.needs_armor_replenish(two))
 
     def test_cortex_home_fight_gear_uses_replenish(self):
         import cortex
@@ -406,6 +434,10 @@ class NeedsArmorReplenishTests(unittest.TestCase):
         healthy["body_armor"] = {"prefab": "armorwood", "dur": 90, "equip_slot": 2}
         healthy["equipped_items"] = [
             {"prefab": "armorwood", "dur": 90, "equip_slot": 2},
+        ]
+        healthy["inventory_items"] = [
+            {"prefab": "armorwood", "left": 100, "bag_type": 1,
+             "slot": 0, "equip_slot": 2, "item_obj_id": 226},
         ]
         self.assertNotIn("armorwood", cortex._home_fight_gear(healthy))
 

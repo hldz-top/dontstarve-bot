@@ -2318,9 +2318,11 @@ class CortexTests(unittest.TestCase):
         hip = self._hip()
         home = _home(
             inventory={"cutgrass": 12, "twigs": 11, "flint": 9, "axe": 1,
-                       "torch": 2, "spear": 1, "armorwood": 1, "log": 0},
+                       "torch": 2, "spear": 1, "armorwood": 2, "log": 0},
             bag_free_slots=5, hp=150, hunger=160, sanity=150,
             warehouse={"log": 32}, home_level=4,
+            # 1 穿 + 1 备（计数含身上那件）：别让补甲口径在「背包卡住」用例里插 craft_gear。
+            body_armor={"prefab": "armorwood", "equip_slot": 2},
         )
         # 没有 last_result：旧调用签名行为 100% 不变，free<6 仍然先整备。
         first = cortex.fallback_plan(home, hip)
@@ -9337,11 +9339,11 @@ class CraftPanelCleanupTests(unittest.TestCase):
         self.assertEqual(equip.calls[0][1].get("prefab"), "armorwood")
 
 
-class WearBodyArmorSwapTests(unittest.TestCase):
-    """残甲换穿：穿着 <50% 木甲、包里有新甲时必须换上，别每趟回城白造一件。
+class WearBodyArmorTests(unittest.TestCase):
+    """补穿木甲：身上已穿着（任意耐久）就不换，空身体才把背包那件穿上。
 
-    真机全量读会把装备栏并进 inventory_items（bag_type=3 / equip_slot=2），
-    所以身上那件残甲也会出现在「背包」明细里，两个坑都要顶住。
+    真机背包备份也带 equip_slot=2、bag_type=1，判「包里有甲」只能看 bag_type，
+    不能按 equip_slot==2 过滤；46% 残甲也不提前换穿，打碎后游戏自动换备份。
     """
 
     def _home_with_armor(self, worn_dur, bag_dur):
@@ -9358,13 +9360,13 @@ class WearBodyArmorSwapTests(unittest.TestCase):
             snap["inventory"] = dict(snap["inventory"], armorwood=1)
         return snap
 
-    def test_worn_46_swaps_in_fresh_wood_armor(self):
+    def test_worn_46_with_bag_spare_does_not_swap(self):
+        """46% 残甲 + 背包 100% 备份：不换穿，打碎后游戏会自动换上备份。"""
         world = _World(self._home_with_armor(46, 100))
         equip = _FnSkill(name="equip")
         cb, _hip = _cb(world, {"equip": equip})
-        self.assertTrue(cb._wear_body_armor(world.snap))
-        self.assertEqual(len(equip.calls), 1)
-        self.assertEqual(equip.calls[0][1].get("prefab"), "armorwood")
+        self.assertFalse(cb._wear_body_armor(world.snap))
+        self.assertEqual(equip.calls, [])
 
     def test_worn_80_skips_equip(self):
         world = _World(self._home_with_armor(80, 100))
@@ -9374,7 +9376,7 @@ class WearBodyArmorSwapTests(unittest.TestCase):
         self.assertEqual(equip.calls, [])
 
     def test_worn_dur_unknown_keeps_old_skip_behavior(self):
-        """旧快照只写 prefab 不写耐久：不能凭猜测脱甲重穿。"""
+        """旧快照只写 prefab 不写耐久：身上有甲就不重穿。"""
         snap = _home(inventory=dict(_home()["inventory"], armorwood=1))
         snap["body_armor"] = {"prefab": "armorwood"}
         world = _World(snap)
@@ -9391,6 +9393,21 @@ class WearBodyArmorSwapTests(unittest.TestCase):
         cb, _hip = _cb(world, {"equip": equip})
         self.assertFalse(cb._wear_body_armor(world.snap))
         self.assertEqual(equip.calls, [])
+
+    def test_no_worn_equips_bag_spare(self):
+        """空身体 + 背包 1 件（真机 bag_type=1 / equip_slot=2）→ 正常穿上。"""
+        snap = _home()
+        snap["inventory"] = dict(snap["inventory"], armorwood=1)
+        snap["inventory_items"] = [
+            {"prefab": "armorwood", "left": 100, "bag_type": 1, "slot": 0,
+             "equip_slot": 2, "item_obj_id": 226},
+        ]
+        world = _World(snap)
+        equip = _FnSkill(name="equip")
+        cb, _hip = _cb(world, {"equip": equip})
+        self.assertTrue(cb._wear_body_armor(world.snap))
+        self.assertEqual(len(equip.calls), 1)
+        self.assertEqual(equip.calls[0][1].get("prefab"), "armorwood")
 
 
 class WoodcutMaxBatchesWiringTests(unittest.TestCase):
