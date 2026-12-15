@@ -345,7 +345,10 @@ def _goto_blocked(last):
 
 
 def _harvest_blocked(last):
-    return _tool_name(last) == "harvest_forest" and _stop_reason(last) == "BLOCKED"
+    if _tool_name(last) != "harvest_forest":
+        return False
+    reason = _stop_reason(last)
+    return reason == "BLOCKED" or (reason == "NO_TARGET" and _field(last, "ok") is False)
 
 
 def _pitstop_done(last):

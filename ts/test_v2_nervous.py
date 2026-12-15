@@ -2646,6 +2646,29 @@ class SandboxHarvestBlockedEscapeTests(unittest.TestCase):
         self.assertNotIn("harvest_forest", tools)
         self.assertNotIn("goto_landmark", tools)
 
+    def test_spider_zone_no_target_ok_false_explores_forest_instead_of_repeating(self):
+        """实机：视野里的活树全在蜘蛛巢/敌怪 10 格内，harvest_forest 安全拒砍。
+
+        ok=False + NO_TARGET 说明树还在但砍不了，必须立刻 explore_and_replenish
+        走出 2 步甩开蜘蛛巢，不能因为 _tree_count(obs) >= 1 原地重复派单。
+        """
+        last = {"tool": "harvest_forest", "ok": False, "stop_reason": "NO_TARGET",
+                "summary": "活树都在敌怪/巢穴 10.0 格内，不站蜘蛛网上砍树"}
+        tools, plan = self._plan(self._obs(), last_result=last)
+        self.assertEqual(tools, ["explore_and_replenish"], plan)
+        self.assertEqual(plan[0]["args"], {
+            "mode": "forest", "max_steps": 8, "min_steps": 2,
+        })
+        self.assertNotIn("harvest_forest", tools)
+        self.assertNotIn("goto_landmark", tools)
+
+    def test_harvest_done_no_target_ok_true_still_chops_new_trees(self):
+        """正常把一片林子砍光（ok=True + NO_TARGET）后，新视野有树仍继续砍。"""
+        last = {"tool": "harvest_forest", "ok": True, "stop_reason": "NO_TARGET"}
+        tools, plan = self._plan(self._obs(), last_result=last)
+        self.assertEqual(tools[0], "harvest_forest", plan)
+        self.assertNotIn("min_steps", plan[0].get("args", {}))
+
 
 class _SimWorld(object):
     """0 斧家园残局。采集靠小脑顺手采的 +1，砍树和昼夜由这里推进。"""
