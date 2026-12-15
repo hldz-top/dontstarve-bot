@@ -1143,7 +1143,8 @@ class Cerebellum(object):
             self.hippocampus.add_stat("stumps_dug", dug)
         return dug, gain, act
 
-    def explore_and_replenish(self, mode="forest", focus=None, max_steps=8, sweep_radius=8.0):
+    def explore_and_replenish(self, mode="forest", focus=None, max_steps=8, sweep_radius=8.0,
+                              min_steps=0):
         obs = self._observe(force=True)
         if obs.get("scene_kind") != "sandbox":
             return self._finish("explore_and_replenish", False, "WRONG_SCENE", "探图只在沙盒")
@@ -1151,6 +1152,11 @@ class Cerebellum(object):
             loops = max(0, int(max_steps))
         except (TypeError, ValueError):
             loops = 8
+        try:
+            min_walk = max(0, int(min_steps or 0))
+        except (TypeError, ValueError):
+            min_walk = 0
+        min_walk = min(min_walk, loops)
         mode = str(mode or "forest")
         try:
             base_radius = float(sweep_radius)
@@ -1185,9 +1191,12 @@ class Cerebellum(object):
                     "explore_and_replenish", False, "REFLEX", _reflex_text(reflex),
                     reflex=reflex, steps=steps,
                 )
-            done, text = self._explore_done(obs, mode, focus)
-            if done:
-                return self._finish("explore_and_replenish", True, "DONE", text, steps=steps)
+            # 隔海对岸的树走不过去：forest 先强制探出 min_steps 步离开原海岸，
+            # 别在 steps=0 原地数到对岸树就 DONE，下一轮又原地撞海。
+            if not (mode == "forest" and steps < min_walk):
+                done, text = self._explore_done(obs, mode, focus)
+                if done:
+                    return self._finish("explore_and_replenish", True, "DONE", text, steps=steps)
             moved = self._step_frontier(obs)
             abort = self._pop_walk_abort()
             if abort is not None:
@@ -1222,9 +1231,10 @@ class Cerebellum(object):
             if self.explorer is not None:
                 self.explorer.mark_pos(obs.get("position"), n_trees)
             self._sync_explorer()
-            done, text = self._explore_done(obs, mode, focus)
-            if done:
-                return self._finish("explore_and_replenish", True, "DONE", text, steps=steps)
+            if not (mode == "forest" and steps < min_walk):
+                done, text = self._explore_done(obs, mode, focus)
+                if done:
+                    return self._finish("explore_and_replenish", True, "DONE", text, steps=steps)
             free = _free_slots(obs)
             if free is not None and free <= 2:
                 return self._finish(

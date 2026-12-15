@@ -1533,6 +1533,30 @@ class CerebellumTests(unittest.TestCase):
         self.assertEqual(move.calls, [])
         self.assertEqual([row["trees"] for row in hip.forests], [3])
 
+    def test_explore_forest_min_steps_forces_walk_past_coast_trees(self):
+        """隔海对岸有 >=3 棵活树时，min_steps=2 必须先走满 2 步才判 DONE。"""
+        trees = [_tree(1, 5, 5), _tree(2, 7, 8), _tree(3, 4, -6)]
+        world = _World(_sandbox(choppable_trees=trees))
+        move = _Move(world)
+        cb, hip = _cb(world, {}, move=move, now=1000.0)
+        got = cb.explore_and_replenish(mode="forest", max_steps=4, min_steps=2)
+        self.assertEqual(got.stop_reason, "DONE")
+        self.assertEqual(got.steps, 2)
+        self.assertEqual(len(move.calls), 2)
+        self.assertEqual(got.summary, "发现活树林 3 棵")
+
+    def test_explore_forest_default_min_steps_keeps_zero_step_done(self):
+        """min_steps 默认 0：视野里已有安全活树林时仍在 step 0 立刻 DONE。"""
+        trees = [_tree(1, 5, 5), _tree(2, 7, 8), _tree(3, 4, -6)]
+        world = _World(_sandbox(choppable_trees=trees))
+        move = _Move(world)
+        cb, hip = _cb(world, {}, move=move, now=1000.0)
+        got = cb.explore_and_replenish(mode="forest", max_steps=4)
+        self.assertEqual(got.stop_reason, "DONE")
+        self.assertEqual(got.steps, 0)
+        self.assertEqual(move.calls, [])
+        self.assertEqual(got.summary, "发现活树林 3 棵")
+
     def test_replenish_picks_visible_19_forest_stays_at_8(self):
         visible = _unit(1, "flint", 19, 0, 19.0)
         visible["cls"] = "UnitCreature"
@@ -2588,6 +2612,23 @@ class SandboxHarvestBlockedEscapeTests(unittest.TestCase):
         self.assertEqual(plan[0]["args"]["mode"], "forest")
         self.assertNotIn("harvest_forest", tools)
         self.assertNotIn("goto_landmark", tools)
+
+    def test_harvest_blocked_explore_args_carry_min_steps_two(self):
+        tools, plan = self._plan(self._obs(trees=()), last_result=self._blocked())
+        self.assertEqual(tools, ["explore_and_replenish"], plan)
+        self.assertEqual(plan[0]["args"], {
+            "mode": "forest", "max_steps": 8, "min_steps": 2,
+        })
+
+    def test_fallback_explore_args_no_min_steps_without_block(self):
+        tools, plan = self._plan(
+            self._obs(trees=()),
+            hip=self._hip(forests=()),
+            last_result=None,
+        )
+        self.assertEqual(tools, ["explore_and_replenish"], plan)
+        self.assertEqual(plan[0]["args"], {"mode": "forest", "max_steps": 8})
+        self.assertNotIn("min_steps", plan[0]["args"])
 
     def test_harvest_reflex_or_done_not_blocked_still_chops(self):
         for reason in ("REFLEX", "DONE"):

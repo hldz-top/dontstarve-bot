@@ -931,8 +931,12 @@ def _sandbox_plan(obs, hippocampus, last_result):
             }),
             _harvest_step(hippocampus),
         ])
+    explore_args = {"mode": "forest", "max_steps": 8}
+    if _harvest_blocked(last_result):
+        # 刚砍树被隔海/障碍挡住：先强制走出 2 步（约 32 格）把对岸树甩出视野。
+        explore_args["min_steps"] = 2
     return _pack("附近没树，出去找林子", "continue", [
-        _step("explore_and_replenish", {"mode": "forest", "max_steps": 8}),
+        _step("explore_and_replenish", explore_args),
     ])
 
 
