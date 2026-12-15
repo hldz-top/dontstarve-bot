@@ -344,6 +344,10 @@ def _goto_blocked(last):
     return _tool_name(last) == "goto_landmark" and _stop_reason(last) == "BLOCKED"
 
 
+def _harvest_blocked(last):
+    return _tool_name(last) == "harvest_forest" and _stop_reason(last) == "BLOCKED"
+
+
 def _pitstop_done(last):
     """上一宏是不是「已经整备过一轮」的 home_pitstop。
 
@@ -892,10 +896,10 @@ def _sandbox_plan(obs, hippocampus, last_result):
     torch_cnt = _carried_torch_count(obs)
     torch_ok = torch_cnt >= 2 or (torch_cnt >= 1 and grass >= 4)
     grass_only = lows == ["cutgrass"]
-    chop_ready = _tree_count(obs) >= 1 or (
+    chop_ready = (_tree_count(obs) >= 1 or (
         _nearest_forest(hippocampus, _pos(obs)) is not None
         and not _goto_blocked(last_result)
-    )
+    )) and not _harvest_blocked(last_result)
     grass_pass_through = (
         has_axe and not missing_axe and grass_only and torch_ok and chop_ready
     )
@@ -916,10 +920,10 @@ def _sandbox_plan(obs, hippocampus, last_result):
                 "max_steps": 8,
             }),
         ])
-    if _tree_count(obs) >= 1:
+    if _tree_count(obs) >= 1 and not _harvest_blocked(last_result):
         return _pack("视野有活树，砍树挖根", "continue", [_harvest_step(hippocampus)])
     nearest = _nearest_forest(hippocampus, _pos(obs))
-    if nearest and not _goto_blocked(last_result):
+    if nearest and not _goto_blocked(last_result) and not _harvest_blocked(last_result):
         return _pack("去已知最近树林再砍", "continue", [
             _step("goto_landmark", {
                 "xy": {"x": nearest.get("x"), "z": nearest.get("z")},

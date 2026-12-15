@@ -2545,6 +2545,67 @@ class SandboxFlintPassThroughTests(unittest.TestCase):
         self.assertIn("cutgrass", plan[0]["args"]["focus"])
 
 
+class SandboxHarvestBlockedEscapeTests(unittest.TestCase):
+    """实机：对岸的树隔海走不过去，harvest_forest BLOCKED 后不能原地重复派单。
+
+    视野里仍有那棵树、海马体也记着那片隔海林子时，下一轮必须
+    explore_and_replenish(mode="forest") 离开海岸/障碍区另找可到达的树林，
+    否则会连着 BLOCKED 触发 STALL_ESCALATE 停机。
+    """
+
+    def _hip(self, forests=(([10, 0, 20], 5),)):
+        hip = hippocampus.Hippocampus(path=False)
+        hip.set_goal("wood_2_stacks", 40, batch_logs=40)
+        for pos, count in forests:
+            hip.record_forest(pos, count, now=100)
+        return hip
+
+    def _obs(self, trees=(1,), equipped=None, **over):
+        inv = {"axe": 1, "shovel": 1, "torch": 2, "cutgrass": 20, "twigs": 20,
+               "flint": 20, "log": 0}
+        inv.update(over.pop("inventory", {}))
+        if equipped is None:
+            equipped = {"prefab": "axe", "dur": 80}
+        return _sandbox(
+            inventory=inv,
+            choppable_trees=[_tree(uid, uid, 1) for uid in trees],
+            equipped=equipped,
+            bag_free_slots=8,
+            **over
+        )
+
+    def _plan(self, obs, hip=None, last_result=None):
+        got = cortex.fallback_plan(obs, hip or self._hip(), last_result)
+        return [step["tool"] for step in got["plan"]], got["plan"]
+
+    def _blocked(self):
+        return {"tool": "harvest_forest", "ok": False, "stop_reason": "BLOCKED",
+                "summary": "未走到活树旁，已拉黑"}
+
+    def test_harvest_blocked_explores_forest_instead_of_repeating(self):
+        tools, plan = self._plan(self._obs(), last_result=self._blocked())
+        self.assertEqual(tools, ["explore_and_replenish"], plan)
+        self.assertEqual(plan[0]["args"]["mode"], "forest")
+        self.assertNotIn("harvest_forest", tools)
+        self.assertNotIn("goto_landmark", tools)
+
+    def test_harvest_reflex_or_done_not_blocked_still_chops(self):
+        for reason in ("REFLEX", "DONE"):
+            last = {"tool": "harvest_forest", "ok": False,
+                    "stop_reason": reason}
+            tools, plan = self._plan(self._obs(), last_result=last)
+            self.assertEqual(tools[0], "harvest_forest", (reason, plan))
+
+    def test_harvest_blocked_zero_flint_escapes_loop(self):
+        tools, plan = self._plan(
+            self._obs(inventory={"flint": 0}),
+            last_result=self._blocked())
+        self.assertEqual(tools, ["explore_and_replenish"], plan)
+        self.assertIn(plan[0]["args"]["mode"], ("replenish", "forest"))
+        self.assertNotIn("harvest_forest", tools)
+        self.assertNotIn("goto_landmark", tools)
+
+
 class _SimWorld(object):
     """0 斧家园残局。采集靠小脑顺手采的 +1，砍树和昼夜由这里推进。"""
 
