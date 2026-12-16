@@ -875,18 +875,46 @@ def _cluster_rows(pits, axis="z", row_tol=0.65):
     return rows, other
 
 
-def assign_alternating_rows(pits, primary="dragonfruit", secondary="tomato",
-                            axis="z", row_tol=0.65):
-    """一排 primary、一排 secondary。偶数排 primary，奇数排 secondary。
+ROW_PATTERNS = ("1to1", "2to1")
+_ROW_PATTERN_ALIASES = {
+    "1to1": "1to1",
+    "alternating": "1to1",
+    "alternating_1to1": "1to1",
+    "2to1": "2to1",
+    "perpetual": "2to1",
+    "perpetual_2to1": "2to1",
+}
 
-    2×2 农田 6 排 × 6 列时正好 18 + 18。排内按另一轴蛇形，少折返。
+
+def normalize_row_pattern(pattern):
+    """排型只留 1to1 / 2to1。alternating*、perpetual* 是旧名字。"""
+    key = str(pattern or "1to1").strip().lower()
+    return _ROW_PATTERN_ALIASES.get(key, "1to1")
+
+
+def _row_crop(pattern, row_i, primary, secondary):
+    if pattern == "2to1":
+        # 每块 3×3 是三排：secondary, primary, secondary。再下一块照样循环。
+        return primary if (row_i % 3) == 1 else secondary
+    return primary if row_i % 2 == 0 else secondary
+
+
+def assign_row_pattern(pits, pattern="1to1", primary="dragonfruit", secondary="tomato",
+                       axis="z", row_tol=0.55):
+    """按排分配作物。每排全是同一种，排内沿另一轴蛇形。
+
+    1to1：偶数排 primary，奇数排 secondary。6 排是 18+18。
+    2to1：每 3 排循环 secondary, primary, secondary。默认火龙果/番茄时
+    6 排是番茄、火龙果、番茄、番茄、火龙果、番茄，共 24 番茄 + 12 火龙果。
+    每块 3×3 正好 6 番茄 + 3 火龙果，三肥净变化 (0, 0, 0)。
     """
     primary = str(primary or "dragonfruit")
     secondary = str(secondary or "tomato")
+    pattern = normalize_row_pattern(pattern)
     rows, other = _cluster_rows(pits, axis=axis, row_tol=row_tol)
     plan = []
     for row_i, row in enumerate(rows):
-        crop = primary if row_i % 2 == 0 else secondary
+        crop = _row_crop(pattern, row_i, primary, secondary)
         items = list(row["items"])
         items.sort(key=lambda item: (item[0][other], item[2]), reverse=(row_i % 2 == 1))
         for point, pit, _order in items:
@@ -899,6 +927,117 @@ def assign_alternating_rows(pits, primary="dragonfruit", secondary="tomato",
                 "z": point[1],
             })
     return plan
+
+
+def assign_alternating_rows(pits, primary="dragonfruit", secondary="tomato",
+                            axis="z", row_tol=0.55):
+    """一排 primary、一排 secondary。兼容旧调用，内部就是 1to1。"""
+    return assign_row_pattern(
+        pits, pattern="1to1", primary=primary, secondary=secondary,
+        axis=axis, row_tol=row_tol,
+    )
+
+
+def _plan_point(step):
+    if not isinstance(step, dict):
+        return None
+    if step.get("x") is not None and step.get("z") is not None:
+        point = _xz((step.get("x"), step.get("z")))
+        if point is not None:
+            return point
+    return _xz(step.get("pit"))
+
+
+def verify_planted_rows(units, plan, axis="z", row_tol=0.55, match_dist=0.55):
+    """播后纯内存对账。每个计划坑只认距离内、且落在同一排上的最近植株。
+
+    错种和漏坑都让该排 ok=False。邻排植株超出 match_dist 不算本坑种上了。
+    """
+    idx = 0 if str(axis) == "x" else 1
+    try:
+        tol = float(row_tol)
+    except (TypeError, ValueError):
+        tol = 0.55
+    try:
+        limit = float(match_dist)
+    except (TypeError, ValueError):
+        limit = 0.55
+    plants = [u for u in (units or []) if is_farm_plant(u)]
+    by_row = {}
+    for order, step in enumerate(plan or []):
+        if not isinstance(step, dict):
+            continue
+        by_row.setdefault(step.get("row"), []).append((order, step))
+    rows_out = []
+    wrong = []
+    missing = []
+    total_matched = 0
+    used = set()
+    for row_i in sorted(by_row, key=lambda key: (key is None, key if isinstance(key, int) else 0, str(key))):
+        steps = [step for _order, step in by_row[row_i]]
+        expected_crop = steps[0].get("crop") if steps else None
+        matched = 0
+        row_wrong = []
+        row_missing = []
+        for step in steps:
+            point = _plan_point(step)
+            want = step.get("crop")
+            if point is None:
+                item = {"x": None, "z": None, "row": row_i, "expected": want}
+                row_missing.append(item)
+                missing.append(dict(item))
+                continue
+            best_i = None
+            best_d = None
+            for plant_i, plant in enumerate(plants):
+                if plant_i in used:
+                    continue
+                other = _xz(plant)
+                dist = _dist_xz(point, other) if other else None
+                if dist is None or dist > limit:
+                    continue
+                if abs(other[idx] - point[idx]) > tol:
+                    continue
+                if best_i is None or dist < best_d:
+                    best_i = plant_i
+                    best_d = dist
+            if best_i is None:
+                item = {"x": point[0], "z": point[1], "row": row_i, "expected": want}
+                row_missing.append(item)
+                missing.append(dict(item))
+                continue
+            used.add(best_i)
+            actual = crop_name_of(plants[best_i])
+            if actual == want:
+                matched += 1
+                total_matched += 1
+                continue
+            item = {
+                "x": point[0],
+                "z": point[1],
+                "crop": actual,
+                "expected": want,
+                "row": row_i,
+            }
+            row_wrong.append(item)
+            wrong.append(dict(item))
+        rows_out.append({
+            "row": row_i,
+            "expected_crop": expected_crop,
+            "expected_count": len(steps),
+            "matched": matched,
+            "wrong": row_wrong,
+            "missing": row_missing,
+            "ok": not row_wrong and not row_missing,
+        })
+    return {
+        "ok": not wrong and not missing,
+        "rows": rows_out,
+        "total_expected": sum(row["expected_count"] for row in rows_out),
+        "total_matched": total_matched,
+        "wrong": wrong,
+        "missing": missing,
+    }
 
 
 def _grid_origin(origin):

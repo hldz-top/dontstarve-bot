@@ -16,6 +16,7 @@
 read_fn / tap_fn / move_skill 都可注入。真机路径才碰 gamestate_fast 和 adb。
 """
 import argparse
+import inspect
 import os
 import time
 
@@ -71,7 +72,11 @@ FERTILIZER_GROUPS = (
 )
 INTERACT_DIST = 1.6
 DEBRIS_DIST = 1.5
-PLANT_ARRIVE = 0.6
+# 相邻坑距 1.33，半距 0.665。容差必须小于半距，否则人会停在更靠近邻排空坑的位置。
+PLANT_ARRIVE = 0.30
+PLANT_LIMIT = 0.50
+PLANT_CONFIRM_DIST = 0.50
+PLANT_NEAREST_MARGIN = 0.12
 TILL_STALL_LIMIT = 2
 CONFIRM_POLLS = 3
 
@@ -279,15 +284,27 @@ def _same_unit(a, b):
     return dist is not None and dist <= 0.35
 
 
+def _accepts_kwarg(fn, name):
+    """旧 mock 没有这个关键字就返回 False。签名读不出来交给调用方试一次。"""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return None
+    for key, param in params.items():
+        if key == name or param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
 class FarmRunner(object):
     """一次种田流程。dry_run 只记计划，不点、不走。"""
 
     def __init__(self, read_fn=None, tap_fn=None, move_skill=None, coords=None,
                  sleep_fn=None, log_fn=None, dry_run=False, max_pits=36,
                  axis="z", primary="dragonfruit", secondary="tomato",
-                 verbose=False, settle_s=0.0, row_tol=0.65,
+                 verbose=False, settle_s=0.0, row_tol=0.55,
                  formula_per_tile=1, compost_per_tile=1, manure_per_tile=1,
-                 interval=45, max_wait=3600):
+                 interval=45, max_wait=3600, pattern="1to1"):
         self.read_fn = read_fn
         self.tap_fn = tap_fn
         self.move_skill = move_skill
@@ -302,6 +319,7 @@ class FarmRunner(object):
         self.axis = "x" if str(axis) == "x" else "z"
         self.primary = str(primary or "dragonfruit")
         self.secondary = str(secondary or "tomato")
+        self.pattern = farming.normalize_row_pattern(pattern)
         self.verbose = bool(verbose)
         try:
             self.settle_s = float(settle_s or 0.0)
@@ -310,7 +328,7 @@ class FarmRunner(object):
         try:
             self.row_tol = float(row_tol)
         except (TypeError, ValueError):
-            self.row_tol = 0.65
+            self.row_tol = 0.55
         self.formula_per_tile = self._per_tile(formula_per_tile)
         self.compost_per_tile = self._per_tile(compost_per_tile)
         self.manure_per_tile = self._per_tile(manure_per_tile)
@@ -464,10 +482,11 @@ class FarmRunner(object):
             return [pos[0], 0.0, pos[1]]
         return [0.0, 0.0, 0.0]
 
-    def walk_to(self, x, z, arrive=0.9):
+    def walk_to(self, x, z, arrive=0.9, fine=False):
         target = [float(x), 0.0, float(z)]
         self.trace.append({
-            "op": "walk", "x": float(x), "z": float(z), "arrive": float(arrive),
+            "op": "walk", "x": float(x), "z": float(z),
+            "arrive": float(arrive), "fine": bool(fine),
         })
         self._v("[farm] walk (%.2f, %.2f) arrive=%.2f" % (x, z, arrive))
         if self.dry_run:
@@ -475,6 +494,11 @@ class FarmRunner(object):
             return {"ok": True, "dry_run": True, "arrived": True}
         if self.move_skill is None:
             return {"ok": False, "arrived": False, "reason": "no move"}
+        if fine:
+            walked, used = self._try_fine_walk(target, arrive)
+            if used:
+                self._position()
+                return walked if isinstance(walked, dict) else {"ok": True, "walked": walked}
         import skill_pack
         cur = self._pos_fn()
         walked = skill_pack._walk(
@@ -483,14 +507,30 @@ class FarmRunner(object):
         self._position()
         return walked if isinstance(walked, dict) else {"ok": True, "walked": walked}
 
+    def _try_fine_walk(self, target, arrive):
+        """近距离用短步走，避免默认 250ms 一步冲过坑心。mock 不吃这些参数就回退。"""
+        fn = getattr(self.move_skill, "walk_to", None)
+        if not callable(fn):
+            return None, False
+        if _accepts_kwarg(fn, "min_step_ms") is False:
+            return None, False
+        try:
+            walked = fn(
+                self._pos_fn, target, arrive_dist=arrive, max_steps=12,
+                min_step_ms=100, progress_eps=0.15, stuck_eps=0.10, sidestep=False,
+            )
+        except TypeError:
+            return None, False
+        return walked, True
+
     def _dist_to_point(self, point, snap=None):
         pos = farming._xz(self._position(snap))
         if pos is None or point is None:
             return None
         return farming._dist_xz(pos, point)
 
-    def _approach(self, x, z, arrive, limit):
-        self.walk_to(x, z, arrive=arrive)
+    def _approach(self, x, z, arrive, limit, fine=False):
+        self.walk_to(x, z, arrive=arrive, fine=fine)
         if self.dry_run:
             return True
         dist = self._dist_to_point((x, z))
@@ -891,20 +931,89 @@ class FarmRunner(object):
         )
 
     def _plant_confirmed(self, pit, crop, snap):
+        if not isinstance(snap, dict):
+            return False
         rows = [row for row in (snap.get("nearby") or []) if isinstance(row, dict)]
         point = farming._xz(pit)
         still = next((row for row in rows if _same_unit(pit, row)), None)
         pit_gone = still is None or not farming.is_plantable_pit(still)
         if point is None:
             return pit_gone
+        wrong = False
+        matched = False
         for row in rows:
-            if farming.crop_name_of(row) != crop:
+            if not farming.is_farm_plant(row):
                 continue
             other = farming._xz(row)
             dist = farming._dist_xz(point, other) if other else None
-            if dist is not None and dist <= 1.0:
-                return True
+            if dist is None or dist > PLANT_CONFIRM_DIST:
+                continue
+            if farming.crop_name_of(row) != crop:
+                wrong = True
+            else:
+                matched = True
+        if wrong:
+            return False
+        if matched:
+            return True
         return pit_gone
+
+    def _plants_within(self, point, units, limit):
+        found = []
+        if point is None:
+            return found
+        for row in units or []:
+            if not farming.is_farm_plant(row):
+                continue
+            other = farming._xz(row)
+            dist = farming._dist_xz(point, other) if other else None
+            if dist is not None and dist <= limit:
+                found.append(row)
+        return found
+
+    def _pit_has_wrong_crop(self, pit, crop):
+        snap, units = self._read_world(inventory=False)
+        if units is None:
+            return False
+        near = self._plants_within(farming._xz(pit), units, PLANT_CONFIRM_DIST)
+        return any(farming.crop_name_of(row) != crop for row in near)
+
+    def _is_target_pit_strictly_nearest(self, point, units, snap):
+        """人必须更靠近目标坑，而不是邻排还空着的坑。dry_run 只记计划。"""
+        if self.dry_run:
+            return True
+        if point is None or units is None:
+            return False
+        pos = farming._xz(self._position(snap))
+        if pos is None:
+            return False
+        d_target = farming._dist_xz(pos, point)
+        if d_target is None or d_target > PLANT_LIMIT:
+            return False
+        d_other = None
+        for row in units:
+            if not farming.is_plantable_pit(row):
+                continue
+            other = farming._xz(row)
+            if other is None:
+                continue
+            gap = farming._dist_xz(point, other)
+            if gap is None or gap <= 0.35:
+                continue
+            dist = farming._dist_xz(pos, other)
+            if dist is None:
+                continue
+            if d_other is None or dist < d_other:
+                d_other = dist
+        if d_other is None:
+            return True
+        return (d_target + PLANT_NEAREST_MARGIN) < d_other
+
+    def _stand_on_pit(self, point):
+        arrived = self._approach(point[0], point[1], PLANT_ARRIVE, PLANT_LIMIT, fine=True)
+        snap, units = self._read_world(inventory=False)
+        nearest = self._is_target_pit_strictly_nearest(point, units, snap)
+        return bool(arrived) and bool(nearest)
 
     def _poll_plant(self, pit, crop):
         """点栽种后按动画轮询内存，最多 CONFIRM_POLLS 次；一旦确认立刻返回。"""
@@ -926,15 +1035,16 @@ class FarmRunner(object):
         point = farming._xz(pit)
         if point is None:
             return False, "坑没有坐标"
-        snap, units = self._read_world(inventory=False)
+        _snap, units = self._read_world(inventory=False)
         if units is not None:
-            still = next((row for row in units if _same_unit(pit, row)), None)
-            if still is not None and not farming.is_plantable_pit(still):
-                return True, "坑已经不是空的"
-            if still is None and self._plant_confirmed(pit, crop, snap):
-                return True, "坑已经没了"
-        if not self._approach(point[0], point[1], PLANT_ARRIVE, 1.0):
-            return False, "走不到坑"
+            near = self._plants_within(point, units, PLANT_CONFIRM_DIST)
+            if any(farming.crop_name_of(row) != crop for row in near):
+                return False, "wrong_crop_in_pit"
+            if any(farming.crop_name_of(row) == crop for row in near):
+                return True, "already_planted"
+        if not self._stand_on_pit(point):
+            if not self._stand_on_pit(point):
+                return False, "not_centered_on_pit"
         self.open_bag()
         snap = self.read(units=False, inventory=True)
         item = find_bag_item(snap, seed)
@@ -951,7 +1061,8 @@ class FarmRunner(object):
             self.close_bag()
             return False, "hotbar"
         self.tap(self.xy("plant"), "plant")
-        self.close_bag()
+        # 栽种和施肥一样会自动收包。再点 bag_close 会打到右上角小地图。
+        self.bag_open = False
         if self.dry_run:
             return True, "dry-run"
         confirmed, why = self._poll_plant(pit, crop)
@@ -964,6 +1075,13 @@ class FarmRunner(object):
         snap = self.read(units=False, inventory=True)
         if count_prefab(snap, seed) < before_seeds:
             self.close_bag()
+            confirmed, why = self._poll_plant(pit, crop)
+            if confirmed:
+                return True, why
+            if why == "READ_FAILED":
+                return False, "READ_FAILED"
+            if self._pit_has_wrong_crop(pit, crop):
+                return False, "wrong_crop_in_pit"
             return True, "seed_spent"
         item = find_bag_item(snap, seed)
         if item is None:
@@ -975,12 +1093,14 @@ class FarmRunner(object):
             return False, "种子没有格子"
         self.tap(cell, "bag_slot")
         self.tap(self.xy("plant"), "plant")
-        self.close_bag()
+        self.bag_open = False
         confirmed, why = self._poll_plant(pit, crop)
         if confirmed:
             return True, why
         if why == "READ_FAILED":
             return False, "READ_FAILED"
+        if self._pit_has_wrong_crop(pit, crop):
+            return False, "wrong_crop_in_pit"
         return False, "未确认植株"
 
     def plant(self):
@@ -988,21 +1108,19 @@ class FarmRunner(object):
         if units is None:
             return self._result(False, "READ_FAILED", "播种前没读到土坑", mode="plant")
         pits = [u for u in units if farming.is_plantable_pit(u)]
-        plan = farming.assign_alternating_rows(
-            pits, primary=self.primary, secondary=self.secondary,
+        plan = farming.assign_row_pattern(
+            pits, pattern=self.pattern, primary=self.primary, secondary=self.secondary,
             axis=self.axis, row_tol=self.row_tol,
         )
         plan = plan[:self.max_pits]
         if not plan:
             return self._result(True, "OK", "没有可种的空土坑", mode="plant", planted=0, planned=0)
-        primary_seed = farming.seed_prefab_for(self.primary)
-        ordered = [step for step in plan if step["seed_prefab"] == primary_seed]
-        ordered += [step for step in plan if step["seed_prefab"] != primary_seed]
         planted = 0
         failed = []
         by_crop = {}
         skip_seeds = set()
-        for step in ordered:
+        # 按排蛇形走完。先把所有主作物排种完再跨田回头，容易被邻排空坑吸走。
+        for step in plan:
             if step["seed_prefab"] in skip_seeds:
                 failed.append({
                     "crop": step["crop"], "seed": step["seed_prefab"], "reason": "need_seeds",
@@ -1026,9 +1144,44 @@ class FarmRunner(object):
             reason += "，种子不够"
         elif failed:
             reason += "，有坑未确认"
+        row_audit = None
+        if not self.dry_run:
+            snap, units = self._read_world(inventory=False)
+            if units is None:
+                row_audit = {
+                    "ok": False,
+                    "rows": [],
+                    "total_expected": len(plan),
+                    "total_matched": 0,
+                    "wrong": [],
+                    "missing": [],
+                }
+            else:
+                row_audit = farming.verify_planted_rows(
+                    units, plan, axis=self.axis, row_tol=self.row_tol,
+                    match_dist=PLANT_CONFIRM_DIST,
+                )
+            for row in row_audit.get("rows") or []:
+                self._say("[farm] row %s (%s): %s/%s %s" % (
+                    row.get("row"), row.get("expected_crop"),
+                    row.get("matched"), row.get("expected_count"),
+                    "ok" if row.get("ok") else "mismatch",
+                ))
+            if not row_audit.get("ok") and code != "need_seeds":
+                ok = False
+                code = "ROW_MISMATCH"
+                reason += "，排没对齐"
+        details = {
+            "planted": planted,
+            "planned": len(plan),
+            "failed": failed,
+            "by_crop": by_crop,
+        }
+        if row_audit is not None:
+            details["row_audit"] = row_audit
         return self._result(
             ok, code, reason, mode="plant",
-            planted=planted, planned=len(plan), failed=failed, by_crop=by_crop,
+            **details,
         )
 
     def _fertilizer_decreased(self, snap, prefab, before_count, before_dur):
@@ -1353,6 +1506,10 @@ def build_parser():
     parser.add_argument("--primary", default="dragonfruit")
     parser.add_argument("--secondary", default="tomato")
     parser.add_argument(
+        "--pattern", choices=farming.ROW_PATTERNS, default="1to1",
+        help="1to1 交替 18+18；2to1 永动机 24 番茄 + 12 火龙果",
+    )
+    parser.add_argument(
         "--formula-per-tile", type=int, default=1,
         help="每块田施催长剂的次数，0 表示跳过该肥",
     )
@@ -1384,6 +1541,7 @@ def main(argv=None):
         axis=args.axis,
         primary=args.primary,
         secondary=args.secondary,
+        pattern=args.pattern,
         verbose=args.verbose,
         formula_per_tile=args.formula_per_tile,
         compost_per_tile=args.compost_per_tile,

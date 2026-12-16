@@ -1036,6 +1036,9 @@ class _FarmWorld(object):
             return
         if not str(pref or "").endswith("_seeds") and pref != "seeds":
             return
+        # 实机点「栽种」会自动收包，和施肥一样。多点 bag_close 会打到小地图。
+        self.bag_open = False
+        self.selected_slot = None
         pit = self._near(lambda u: farming.is_plantable_pit(u), 1.0)
         if pit is None:
             return
@@ -1284,7 +1287,15 @@ class FarmRunMemoryTests(unittest.TestCase):
         self.assertNotIn(_FarmWorld.HOTBAR, world.taps)
         self.assertFalse(world.bad_hotbar)
         self.assertTrue(all(step.get("y", 0) < 900 for step in runner.trace if step.get("op") == "tap"))
-        self.assertTrue(any(step.get("op") == "walk" and step.get("arrive") == 0.6 for step in runner.trace))
+        import farm_run
+        self.assertTrue(any(
+            step.get("op") == "walk" and step.get("arrive") == farm_run.PLANT_ARRIVE
+            for step in runner.trace
+        ))
+        self.assertEqual(farm_run.PLANT_ARRIVE, 0.30)
+        self.assertNotIn(_FarmWorld.BAG_CLOSE, world.taps)
+        self.assertFalse(runner.bag_open)
+        self.assertFalse(world.bag_open)
         walks = [step for step in runner.trace if step.get("op") == "walk"]
         self.assertAlmostEqual(walks[0]["x"], 0.0)
         self.assertAlmostEqual(walks[1]["x"], 1.33)
@@ -1759,6 +1770,8 @@ class _SeedGhostWorld(_FarmWorld):
             if str(pref or "").endswith("_seeds") or pref == "seeds":
                 item["num"] = max(0, int(item.get("num") or 0) - 1)
                 self.inventory[pref] = max(0, int(self.inventory.get(pref) or 0) - 1)
+                self.bag_open = False
+                self.selected_slot = None
                 return
         return _FarmWorld._menu(self, xy)
 
@@ -1794,8 +1807,11 @@ class FarmExperienceTests(unittest.TestCase):
         world.inventory = {"dragonfruit_seeds": 4}
         world.inventory_items = [{"prefab": "dragonfruit_seeds", "slot": 3, "num": 4}]
         got = _runner(world).plant()
-        self.assertTrue(got["ok"], got["reason"])
+        # 种子扣了就不能再点，但内存里坑还是空的，整田审计必须拦住。
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["code"], "ROW_MISMATCH")
         self.assertEqual(got["details"]["planted"], 1)
+        self.assertEqual(len(got["details"]["row_audit"]["missing"]), 1)
         self.assertEqual(world.taps.count(_FarmWorld.PLANT), 1)
         self.assertEqual(world.inventory["dragonfruit_seeds"], 3)
         self.assertEqual(world.inventory_items[0]["num"], 3)
@@ -2392,6 +2408,370 @@ class TransplantRunTests(unittest.TestCase):
         self.assertIn(50, dry.nearby[0].get("actions") or [])
         self.assertNotIn((2005, 85), dry.taps)
         self.assertNotIn((2005, 185), dry.taps)
+
+
+class _WrongCropWorld(_FarmWorld):
+    """点栽种一律落成番茄，用来卡住错种假阳性。"""
+
+    def _menu(self, xy=None):
+        if xy == self.PLANT:
+            item = self._item(self.selected_slot)
+            if item is not None and str(item.get("prefab") or "").endswith("_seeds"):
+                pit = self._near(lambda u: farming.is_plantable_pit(u), 1.0)
+                if pit is not None:
+                    pit["prefab"] = "farm_plant_tomato"
+                    pit["actions"] = []
+                    pref = item.get("prefab")
+                    item["num"] = max(0, int(item.get("num") or 0) - 1)
+                    self.inventory[pref] = max(0, int(self.inventory.get(pref) or 0) - 1)
+                self.bag_open = False
+                self.selected_slot = None
+                return
+        return _FarmWorld._menu(self, xy)
+
+
+def _home_grid_pits():
+    pits = []
+    offsets = [-1.33, 0.0, 1.33]
+    centers = [(0.0, 0.0), (4.0, 0.0), (0.0, 4.0), (4.0, 4.0)]
+    n = 0
+    for cx, cz in centers:
+        for dz in offsets:
+            for dx in offsets:
+                pits.append({
+                    "prefab": None, "actions": [223, 329],
+                    "x": cx + dx, "z": cz + dz, "id": n,
+                })
+                n += 1
+    return pits
+
+
+def _plants_from_plan(plan, flip=None, drop=None):
+    units = []
+    for i, step in enumerate(plan):
+        if drop is not None and i == drop:
+            continue
+        crop = step["crop"]
+        if flip is not None and i == flip:
+            crop = "tomato" if crop != "tomato" else "dragonfruit"
+        pref = (
+            "farm_plant_dragonfruit_build" if crop == "dragonfruit"
+            else "farm_plant_" + crop
+        )
+        units.append({
+            "prefab": pref, "actions": [],
+            "x": step["x"], "z": step["z"], "id": "plant-%s" % i,
+        })
+    return units
+
+
+class HomeFarmRowTests(unittest.TestCase):
+    def test_pattern_1to1_and_2to1_fill_each_row_with_one_crop(self):
+        pits = _home_grid_pits()
+        self.assertEqual(len(pits), 36)
+        one = farming.assign_row_pattern(pits, pattern="1to1")
+        self.assertEqual(farming.assign_alternating_rows(pits), one)
+        self.assertEqual(sum(1 for row in one if row["crop"] == "dragonfruit"), 18)
+        self.assertEqual(sum(1 for row in one if row["crop"] == "tomato"), 18)
+        rows = {}
+        for step in one:
+            rows.setdefault(step["row"], []).append(step)
+        self.assertEqual(sorted(rows), [0, 1, 2, 3, 4, 5])
+        for row_i, items in rows.items():
+            self.assertEqual(len(items), 6)
+            crop = "dragonfruit" if row_i % 2 == 0 else "tomato"
+            self.assertTrue(all(item["crop"] == crop for item in items))
+            self.assertTrue(all(item["seed_prefab"] == crop + "_seeds" for item in items))
+            xs = [item["x"] for item in items]
+            self.assertEqual(xs, sorted(xs, reverse=(row_i % 2 == 1)))
+
+        two = farming.assign_row_pattern(pits, pattern="perpetual_2to1")
+        self.assertEqual(
+            farming.assign_row_pattern(pits, pattern="2to1"),
+            two,
+        )
+        self.assertEqual(sum(1 for row in two if row["crop"] == "tomato"), 24)
+        self.assertEqual(sum(1 for row in two if row["crop"] == "dragonfruit"), 12)
+        by_row = {}
+        for step in two:
+            by_row.setdefault(step["row"], []).append(step)
+        crops = []
+        for row_i in range(6):
+            items = by_row[row_i]
+            self.assertEqual(len(items), 6)
+            kinds = {item["crop"] for item in items}
+            self.assertEqual(len(kinds), 1)
+            crops.append(kinds.pop())
+            xs = [item["x"] for item in items]
+            self.assertEqual(xs, sorted(xs, reverse=(row_i % 2 == 1)))
+        self.assertEqual(
+            crops,
+            ["tomato", "dragonfruit", "tomato", "tomato", "dragonfruit", "tomato"],
+        )
+        tiles = {}
+        for step in two:
+            cx = 0.0 if step["x"] < 2.0 else 4.0
+            cz = 0.0 if step["z"] < 2.0 else 4.0
+            tiles.setdefault((cx, cz), []).append(step["crop"])
+        self.assertEqual(len(tiles), 4)
+        for crops_in_tile in tiles.values():
+            counts = {
+                "tomato": crops_in_tile.count("tomato"),
+                "dragonfruit": crops_in_tile.count("dragonfruit"),
+            }
+            self.assertEqual(counts, {"tomato": 6, "dragonfruit": 3})
+            self.assertEqual(farming.net_nutrients(counts), (0, 0, 0))
+
+        split = farming.assign_row_pattern([
+            {"x": 0.0, "z": 0.0, "prefab": None, "actions": [223]},
+            {"x": 0.0, "z": 0.60, "prefab": None, "actions": [223]},
+        ])
+        self.assertEqual(sorted(step["row"] for step in split), [0, 1])
+
+    def test_verify_planted_rows_flags_wrong_crop_and_missing_pit(self):
+        plan = farming.assign_row_pattern(_home_grid_pits(), pattern="1to1")
+        perfect = farming.verify_planted_rows(_plants_from_plan(plan), plan, match_dist=0.50)
+        self.assertTrue(perfect["ok"], perfect)
+        self.assertEqual(perfect["total_expected"], 36)
+        self.assertEqual(perfect["total_matched"], 36)
+        self.assertEqual(len(perfect["rows"]), 6)
+        self.assertTrue(all(row["ok"] and row["matched"] == 6 for row in perfect["rows"]))
+        self.assertEqual(perfect["wrong"], [])
+        self.assertEqual(perfect["missing"], [])
+
+        flipped = 7
+        wrong = farming.verify_planted_rows(
+            _plants_from_plan(plan, flip=flipped), plan, match_dist=0.50,
+        )
+        self.assertFalse(wrong["ok"])
+        self.assertEqual(len(wrong["wrong"]), 1)
+        self.assertAlmostEqual(wrong["wrong"][0]["x"], plan[flipped]["x"])
+        self.assertAlmostEqual(wrong["wrong"][0]["z"], plan[flipped]["z"])
+        self.assertNotEqual(wrong["wrong"][0]["crop"], plan[flipped]["crop"])
+        self.assertEqual(wrong["wrong"][0]["row"], plan[flipped]["row"])
+        bad = next(row for row in wrong["rows"] if row["row"] == plan[flipped]["row"])
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["matched"], 5)
+
+        dropped = 4
+        missed = farming.verify_planted_rows(
+            _plants_from_plan(plan, drop=dropped), plan, match_dist=0.50,
+        )
+        self.assertFalse(missed["ok"])
+        self.assertEqual(len(missed["missing"]), 1)
+        self.assertAlmostEqual(missed["missing"][0]["x"], plan[dropped]["x"])
+        self.assertAlmostEqual(missed["missing"][0]["z"], plan[dropped]["z"])
+        self.assertEqual(missed["wrong"], [])
+
+        # 旧阈值 1.0 会把邻排植株认成这一坑。0.50 必须报漏。
+        neighbor = {
+            "prefab": "farm_plant_dragonfruit_build", "actions": [],
+            "x": plan[0]["x"], "z": plan[0]["z"] + 1.0,
+        }
+        far = farming.verify_planted_rows([neighbor], [plan[0]], match_dist=0.50)
+        self.assertFalse(far["ok"])
+        self.assertEqual(far["total_matched"], 0)
+        self.assertEqual(len(far["missing"]), 1)
+
+    def test_plant_tolerances_stay_inside_half_spacing(self):
+        import farm_run
+        half = 1.33 / 2.0
+        self.assertEqual(farm_run.PLANT_ARRIVE, 0.30)
+        self.assertEqual(farm_run.PLANT_LIMIT, 0.50)
+        self.assertEqual(farm_run.PLANT_CONFIRM_DIST, 0.50)
+        self.assertEqual(farm_run.PLANT_NEAREST_MARGIN, 0.12)
+        self.assertLess(farm_run.PLANT_LIMIT, 0.665)
+        self.assertLess(farm_run.PLANT_CONFIRM_DIST, 0.665)
+        self.assertLess(farm_run.PLANT_ARRIVE, half)
+
+    def test_off_center_refuses_plant_instead_of_snapping_rows(self):
+        import farm_run
+        world = _FarmWorld()
+        target = world.add({"prefab": None, "actions": [223, 329], "x": 0.0, "z": 0.0})
+        world.add({"prefab": None, "actions": [223, 329], "x": 0.0, "z": 1.33})
+        world.position = [0.0, 0.0, 0.75]
+        world.inventory = {"dragonfruit_seeds": 4}
+        world.inventory_items = [{"prefab": "dragonfruit_seeds", "slot": 0, "num": 4}]
+        seen = []
+
+        def walk_to(pos_fn, target_pos, arrive_dist=0.9, max_steps=10, **kwargs):
+            seen.append((max_steps, dict(kwargs)))
+            return {"arrived": True, "dist": 0.0}
+
+        move = type("Move", (), {})()
+        move.walk_to = walk_to
+        runner = farm_run.FarmRunner(
+            read_fn=world.snapshot, tap_fn=world.tap, move_skill=move,
+            log_fn=lambda _t: None, sleep_fn=lambda _s: None,
+        )
+        d_target = abs(world.position[2] - 0.0)
+        d_other = abs(1.33 - world.position[2])
+        self.assertAlmostEqual(d_target, 0.75)
+        self.assertAlmostEqual(d_other, 0.58, places=2)
+        ok, why = runner._plant_one({
+            "pit": target, "row": 0, "crop": "dragonfruit",
+            "seed_prefab": "dragonfruit_seeds", "x": 0.0, "z": 0.0,
+        })
+        self.assertFalse(ok)
+        self.assertEqual(why, "not_centered_on_pit")
+        self.assertNotIn(_FarmWorld.PLANT, world.taps)
+        self.assertEqual(target.get("prefab"), None)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][0], 12)
+        self.assertEqual(seen[0][1]["min_step_ms"], 100)
+        self.assertEqual(seen[0][1]["progress_eps"], 0.15)
+        self.assertEqual(seen[0][1]["stuck_eps"], 0.10)
+        self.assertIs(seen[0][1]["sidestep"], False)
+        self.assertEqual(world.position[2], 0.75)
+
+    def test_plant_tap_does_not_click_bag_close(self):
+        world = _FarmWorld()
+        world.add({"prefab": None, "actions": [223], "x": 0.0, "z": 0.0})
+        world.inventory = {"dragonfruit_seeds": 2}
+        world.inventory_items = [{"prefab": "dragonfruit_seeds", "slot": 0, "num": 2}]
+        runner = _runner(world)
+        got = runner.plant()
+        self.assertTrue(got["ok"], got)
+        self.assertIn(_FarmWorld.PLANT, world.taps)
+        self.assertNotIn(_FarmWorld.BAG_CLOSE, world.taps)
+        self.assertNotIn("bag_close", [step.get("kind") for step in runner.trace])
+        self.assertFalse(runner.bag_open)
+        self.assertFalse(world.bag_open)
+        self.assertEqual(got["details"]["row_audit"]["total_matched"], 1)
+
+    def test_wrong_crop_in_pit_and_row_audit_blocks_success(self):
+        world = _FarmWorld()
+        occupied = world.add({
+            "prefab": "farm_plant_tomato", "actions": [], "x": 0.0, "z": 0.0,
+        })
+        world.inventory = {"dragonfruit_seeds": 2}
+        world.inventory_items = [{"prefab": "dragonfruit_seeds", "slot": 0, "num": 2}]
+        runner = _runner(world)
+        ok, why = runner._plant_one({
+            "pit": occupied, "row": 0, "crop": "dragonfruit",
+            "seed_prefab": "dragonfruit_seeds", "x": 0.0, "z": 0.0,
+        })
+        self.assertFalse(ok)
+        self.assertEqual(why, "wrong_crop_in_pit")
+        self.assertNotIn(_FarmWorld.PLANT, world.taps)
+
+        snapped = _WrongCropWorld()
+        snapped.add({"prefab": None, "actions": [223], "x": 1.0, "z": 2.0})
+        snapped.inventory = {"dragonfruit_seeds": 2}
+        snapped.inventory_items = [{"prefab": "dragonfruit_seeds", "slot": 0, "num": 2}]
+        got = _runner(snapped).plant()
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["code"], "ROW_MISMATCH")
+        self.assertEqual(got["details"]["failed"][0]["reason"], "wrong_crop_in_pit")
+        self.assertEqual(snapped.taps.count(_FarmWorld.PLANT), 1)
+        audit = got["details"]["row_audit"]
+        self.assertFalse(audit["ok"])
+        self.assertEqual(len(audit["wrong"]), 1)
+        self.assertAlmostEqual(audit["wrong"][0]["x"], 1.0)
+        self.assertAlmostEqual(audit["wrong"][0]["z"], 2.0)
+        self.assertEqual(audit["wrong"][0]["crop"], "tomato")
+
+    def test_pattern_cli_passes_2to1(self):
+        import farm_run
+        args = farm_run.build_parser().parse_args(["--pattern", "2to1"])
+        self.assertEqual(args.pattern, "2to1")
+        self.assertEqual(farm_run.build_parser().parse_args([]).pattern, "1to1")
+        runner = farm_run.FarmRunner(pattern=args.pattern, log_fn=lambda _t: None)
+        self.assertEqual(runner.pattern, "2to1")
+        self.assertEqual(
+            farm_run.FarmRunner(pattern="perpetual", log_fn=lambda _t: None).pattern,
+            "2to1",
+        )
+        self.assertEqual(
+            farm_run.FarmRunner(pattern="alternating_1to1", log_fn=lambda _t: None).pattern,
+            "1to1",
+        )
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "farm_run.py")
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("pattern=args.pattern", text)
+        self.assertIn("skill_pack._walk", text)
+
+        world = _FarmWorld()
+        for z in (0.0, 1.33, 2.66):
+            world.add({"prefab": None, "actions": [223], "x": 0.0, "z": z})
+        world.inventory = {"dragonfruit_seeds": 3, "tomato_seeds": 3}
+        world.inventory_items = [
+            {"prefab": "dragonfruit_seeds", "slot": 0, "num": 3},
+            {"prefab": "tomato_seeds", "slot": 1, "num": 3},
+        ]
+        got = _runner(world, pattern="2to1").plant()
+        self.assertTrue(got["ok"], got)
+        by_z = {}
+        for pit in world.nearby:
+            by_z[round(pit["z"], 2)] = farming.crop_name_of(pit)
+        self.assertEqual(by_z[0.0], "tomato")
+        self.assertEqual(by_z[1.33], "dragonfruit")
+        self.assertEqual(by_z[2.66], "tomato")
+
+    def test_plant_walks_each_row_before_the_next(self):
+        world = _FarmWorld()
+        for z in (0.0, 1.33, 2.66):
+            world.add({"prefab": None, "actions": [223], "x": 0.0, "z": z})
+        world.inventory = {"dragonfruit_seeds": 3, "tomato_seeds": 3}
+        world.inventory_items = [
+            {"prefab": "dragonfruit_seeds", "slot": 0, "num": 3},
+            {"prefab": "tomato_seeds", "slot": 1, "num": 3},
+        ]
+        runner = _runner(world)
+        got = runner.plant()
+        self.assertTrue(got["ok"], got)
+        zs = [step["z"] for step in runner.trace if step.get("op") == "walk"]
+        self.assertEqual(zs, [0.0, 1.33, 2.66])
+
+    def test_fine_walk_falls_back_when_mock_has_no_extra_kwargs(self):
+        world = _FarmWorld()
+        world.add({"prefab": None, "actions": [223], "x": 0.5, "z": 0.0})
+        world.inventory = {"dragonfruit_seeds": 1}
+        world.inventory_items = [{"prefab": "dragonfruit_seeds", "slot": 0, "num": 1}]
+        calls = []
+
+        def walk_to(pos_fn, target, arrive_dist=0.9, max_steps=10):
+            calls.append(max_steps)
+            z = target[2] if len(target) > 2 else target[1]
+            world.position = [float(target[0]), 0.0, float(z)]
+            return {"arrived": True, "dist": 0.0}
+
+        move = type("Move", (), {})()
+        move.walk_to = walk_to
+        import farm_run
+        runner = farm_run.FarmRunner(
+            read_fn=world.snapshot, tap_fn=world.tap, move_skill=move,
+            log_fn=lambda _t: None, sleep_fn=lambda _s: None,
+        )
+        got = runner.plant()
+        self.assertTrue(got["ok"], got)
+        self.assertTrue(calls)
+        self.assertIn(_FarmWorld.PLANT, world.taps)
+
+    def test_confirm_ignores_neighbor_crop_beyond_half_spacing(self):
+        import farm_run
+        runner = farm_run.FarmRunner(log_fn=lambda _t: None, sleep_fn=lambda _s: None)
+        pit = {"prefab": None, "actions": [223], "x": 0.0, "z": 0.0, "id": 1}
+        still = {
+            "nearby": [
+                dict(pit),
+                {"prefab": "farm_plant_dragonfruit_build", "x": 0.0, "z": 0.9, "id": 9},
+            ],
+        }
+        self.assertFalse(runner._plant_confirmed(pit, "dragonfruit", still))
+        wrong = {
+            "nearby": [
+                {"prefab": "farm_plant_tomato", "x": 0.0, "z": 0.4, "id": 2},
+            ],
+        }
+        self.assertFalse(runner._plant_confirmed(pit, "dragonfruit", wrong))
+        matched = {
+            "nearby": [
+                {"prefab": "farm_plant_dragonfruit_build", "x": 0.0, "z": 0.2, "id": 3},
+            ],
+        }
+        self.assertTrue(runner._plant_confirmed(pit, "dragonfruit", matched))
 
 
 if __name__ == "__main__":
