@@ -732,12 +732,20 @@ class FarmRunner(object):
             return "need_shovel", "背包没有 shovel，或铲子耐久已耗尽，需要先制作"
         return "need_can", "背包没有可用的 wateringcan，或水壶耐久已耗尽"
 
-    def ensure_hand(self, prefab):
-        """手上不是目标就开背包，按内存 slot 点格子再点装备。不点快捷栏。"""
+    def ensure_hand(self, prefab, allow_empty=False):
+        """手上不是目标就开背包，按内存 slot 点格子再点装备。不点快捷栏。
+
+        allow_empty 只给水壶续水：0% 是没水，不是坏了，仍要装备着去池塘。
+        """
         code, reason = self._tool_reason(prefab)
+        allow_empty = bool(allow_empty)
+
+        def usable(dur):
+            return allow_empty or dur is None or dur > 0
+
         snap = self.read(units=False, inventory=True)
         hand, dur = hand_info(snap)
-        if hand == prefab and (dur is None or dur > 0):
+        if hand == prefab and usable(dur):
             return self._result(True, "OK", "已装备 %s" % prefab, mode="equip", prefab=prefab)
         item = find_bag_item(snap, prefab)
         if item is None:
@@ -745,8 +753,13 @@ class FarmRunner(object):
             self.open_bag()
             snap = self.read(units=False, inventory=True)
             item = find_bag_item(snap, prefab)
+            hand, dur = hand_info(snap)
+            if hand == prefab and usable(dur):
+                if self.bag_open:
+                    self.close_bag()
+                return self._result(True, "OK", "已装备 %s" % prefab, mode="equip", prefab=prefab)
         item_dur = _dur(item) if item else None
-        if item is None or (item_dur is not None and item_dur <= 0):
+        if item is None or not usable(item_dur):
             if self.bag_open:
                 self.close_bag()
             self._say(reason)
@@ -776,7 +789,7 @@ class FarmRunner(object):
                 "点了背包但手上不是 %s（当前 %s）" % (prefab, hand),
                 mode="equip", prefab=prefab,
             )
-        if dur is not None and dur <= 0:
+        if not usable(dur):
             self._say(reason)
             return self._result(False, code, reason, mode="equip", prefab=prefab)
         return self._result(True, "OK", "已核验装备 %s" % prefab, mode="equip", prefab=prefab)
@@ -1125,9 +1138,11 @@ class FarmRunner(object):
         )
 
     def _pick_can(self, snap):
+        """有水的壶优先。0% 只是空壶，仍可拿去池塘灌，不算损毁。"""
         hand, dur = hand_info(snap)
         if hand in CAN_PREFABS and (dur is None or dur > 0):
             return hand
+        empty = hand if hand in CAN_PREFABS else None
         for prefab in CAN_PREFABS:
             item = find_bag_item(snap, prefab)
             if item is None:
@@ -1135,9 +1150,9 @@ class FarmRunner(object):
             item_dur = _dur(item)
             if item_dur is None or item_dur > 0:
                 return prefab
-        if hand in CAN_PREFABS:
-            return hand
-        return None
+            if empty is None:
+                empty = prefab
+        return empty
 
     def water(self):
         snap, units = self._read_world(inventory=True)
@@ -1153,7 +1168,7 @@ class FarmRunner(object):
             reason = "背包没有可用的 wateringcan，或水壶耐久已耗尽"
             self._say(reason)
             return self._result(False, "need_can", reason, mode="water")
-        equipped = self.ensure_hand(prefab)
+        equipped = self.ensure_hand(prefab, allow_empty=True)
         if not equipped.get("ok"):
             return self._result(
                 False, equipped.get("code") or "need_can", equipped.get("reason"),
@@ -1162,6 +1177,7 @@ class FarmRunner(object):
         snap = self.read(units=False, inventory=True)
         _hand, dur = hand_info(snap)
         refilled = False
+        # dur == 0 也要去池塘。空壶不是坏壶，工具键 (1904, 660) 会灌满。
         if dur is not None and dur <= WATER_REFILL_AT:
             snap, units = self._read_world(inventory=False)
             pond = find_pond(units) or POND_FALLBACK

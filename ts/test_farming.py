@@ -1343,6 +1343,49 @@ class FarmRunMemoryTests(unittest.TestCase):
         self.assertEqual(full.taps.count(_FarmWorld.TOOL), 4)
         self.assertNotIn(_FarmWorld.INTERACT, full.taps)
 
+    def test_water_zero_dur_still_refills_and_waters_four(self):
+        held = _FarmWorld()
+        held.equipped = {"hand": {"prefab": "wateringcan", "dur": 0.0, "left": 0.0}}
+        held.inventory = {"wateringcan": 1}
+        blocked = _runner(held).ensure_hand("wateringcan")
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(blocked["code"], "need_can")
+
+        world = _FarmWorld()
+        self._tiles(world)
+        world.add({"prefab": "pond", "actions": [], "x": 20.5, "z": 0.8})
+        world.equipped = {"hand": {"prefab": "wateringcan", "dur": 0.0, "left": 0.0}}
+        world.inventory = {"wateringcan": 1}
+        runner = _runner(world)
+        got = runner.water()
+        self.assertTrue(got["ok"], got["reason"])
+        self.assertNotEqual(got["code"], "need_can")
+        self.assertTrue(got["details"]["refilled"])
+        self.assertEqual(got["details"]["watered"], 4)
+        self.assertGreaterEqual(world.equipped["hand"]["dur"], 80)
+        walks = [step for step in runner.trace if step.get("op") == "walk"]
+        self.assertTrue(walks)
+        self.assertAlmostEqual(walks[0]["x"], 20.5)
+        self.assertAlmostEqual(walks[0]["z"], 0.8)
+        self.assertNotIn(_FarmWorld.INTERACT, world.taps)
+        self.assertFalse(world.bad_lamp)
+        self.assertGreaterEqual(world.taps.count(_FarmWorld.TOOL), 5)
+
+        stowed = _FarmWorld()
+        self._tiles(stowed)
+        stowed.add({"prefab": "pond", "actions": [], "x": 20.5, "z": 0.8})
+        stowed.inventory = {"wateringcan": 1}
+        stowed.inventory_items = [
+            {"prefab": "wateringcan", "slot": 2, "num": 1, "dur": 0.0, "left": 0.0},
+        ]
+        stowed.equipped = {"hand": {"prefab": "axe", "dur": 10}}
+        got = _runner(stowed).water()
+        self.assertTrue(got["ok"], got["reason"])
+        self.assertTrue(got["details"]["refilled"])
+        self.assertEqual(got["details"]["watered"], 4)
+        self.assertEqual(stowed.equipped["hand"]["prefab"], "wateringcan")
+        self.assertGreaterEqual(stowed.equipped["hand"]["dur"], 80)
+
     def test_tend_closes_bag_then_talks_until_zero(self):
         world = _FarmWorld()
         world.add(_unit("farm_plant_tomato", [273], x=1.0, z=0.0))
@@ -1610,12 +1653,24 @@ class TransplantPlanTests(unittest.TestCase):
         self.assertIsNone(farming.transplant_dug_kind("grass"))
         self.assertIsNone(farming.transplant_dug_kind("cutgrass"))
         self.assertEqual(farming.transplant_source_kind("grass"), "dug_grass")
+        self.assertEqual(farming.transplant_source_kind("grass1"), "dug_grass")
         self.assertEqual(farming.transplant_source_kind("sapling"), "dug_sapling")
+        self.assertEqual(farming.transplant_source_kind("sapling1"), "dug_sapling")
         self.assertEqual(farming.transplant_source_kind("sapling_moon"), "dug_sapling")
-        for pref in ("berrybush", "berrybush2", "berrybush_juicy"):
+        for pref in ("berrybush", "berrybush1", "berrybush2", "berrybush_juicy"):
             self.assertEqual(farming.transplant_source_kind(pref), "dug_berrybush", pref)
         self.assertIsNone(farming.transplant_source_kind("dug_grass"))
+        self.assertIsNone(farming.transplant_source_kind("dug_sapling"))
+        self.assertIsNone(farming.transplant_source_kind("dug_berrybush2"))
+        self.assertIsNone(farming.transplant_source_kind("cutgrass"))
         self.assertIsNone(farming.transplant_source_kind("twigs"))
+        self.assertIsNone(farming.transplant_source_kind("grassgekko"))
+        self.assertIsNone(farming.transplant_source_kind("grassgekko_adult"))
+        self.assertIsNone(farming.transplant_source_kind("broken_grass04"))
+        self.assertIsNone(farming.transplant_source_kind("withered_grass"))
+        self.assertTrue(farming.is_transplant_source(_unit("grass1", [11])))
+        self.assertFalse(farming.is_transplant_source(_unit("grassgekko", [11])))
+        self.assertFalse(farming.is_transplant_source(_unit("broken_grass04", [11])))
 
     def test_grid_is_40_snake_and_filters_obstacles(self):
         grid = farming.plan_transplant_grid((0, 0), rows=5, cols=8, spacing=1.5)
@@ -1874,6 +1929,13 @@ class _TransplantWorld(_FarmWorld):
             "berrybush2": "dug_berrybush2",
             "berrybush_juicy": "dug_berrybush_juicy",
         }.get(pref)
+        # 真机：grass1 铲掉后地上仍叫 grass1，拾取进包才变成 dug_grass。
+        ground_pref = None
+        if dug is None:
+            kind = farming.transplant_source_kind(pref)
+            if kind:
+                ground_pref = pref
+                dug = kind
         if dug is None and pref.startswith("sapling"):
             dug = "dug_sapling"
         if dug is None and pref.startswith("berrybush"):
@@ -1889,8 +1951,9 @@ class _TransplantWorld(_FarmWorld):
         }.get(dug)
         if src in self.nearby:
             self.nearby.remove(src)
-        if dug:
-            self.add({"prefab": dug, "actions": [9], "x": src.get("x"), "z": src.get("z")})
+        drop_pref = ground_pref or dug
+        if drop_pref:
+            self.add({"prefab": drop_pref, "actions": [9], "x": src.get("x"), "z": src.get("z")})
         if byproduct:
             self.add({"prefab": byproduct, "actions": [9], "x": src.get("x"), "z": src.get("z")})
         if hand.get("dur") is not None:
@@ -1902,8 +1965,12 @@ class _TransplantWorld(_FarmWorld):
             return
         pref = drop.get("prefab")
         self.nearby.remove(drop)
-        if pref:
-            self.inventory[pref] = int(self.inventory.get(pref) or 0) + 1
+        if not pref:
+            return
+        kind = farming.transplant_source_kind(pref)
+        if kind:
+            pref = kind
+        self.inventory[pref] = int(self.inventory.get(pref) or 0) + 1
 
     def _deploy(self):
         item = self._item(self.selected_slot)
@@ -2046,6 +2113,68 @@ class TransplantRunTests(unittest.TestCase):
         self.assertIn(_FarmWorld.TOOL, world.taps)
         self.assertNotIn(_FarmWorld.INTERACT, world.taps)
         self.assertEqual(world.taps.count(_FarmWorld.TOOL), 1)
+
+    def test_dig_grass1_picks_ground_drop_still_named_grass1(self):
+        import transplant_run
+        world = _TransplantWorld()
+        self._sandbox(world)
+        world.inventory.update({
+            "dug_grass": 39, "dug_sapling": 40, "dug_berrybush": 40,
+        })
+        world.add(_unit("grass1", [11], x=1.0, z=0.0))
+        self.assertTrue(transplant_run.is_ground_drop("grass1"))
+        self.assertTrue(transplant_run.is_ground_drop("sapling1"))
+        self.assertTrue(transplant_run.is_ground_drop("berrybush1"))
+        self.assertFalse(transplant_run.is_ground_drop("grassgekko"))
+        self.assertFalse(transplant_run.is_ground_drop("broken_grass04"))
+        got = _transplant_runner(world).dig()
+        self.assertTrue(got["ok"], got["reason"])
+        self.assertEqual(got["code"], "QUOTA_MET")
+        self.assertEqual(world.inventory.get("dug_grass"), 40)
+        self.assertFalse(any(
+            u.get("prefab") == "grass1" and 9 in (u.get("actions") or [])
+            for u in world.nearby
+        ))
+        self.assertFalse(any(farming.is_transplant_source(u) for u in world.nearby))
+        self.assertIn(transplant_run.PICKUP_XY, world.taps)
+        self.assertIn(_FarmWorld.TOOL, world.taps)
+        self.assertNotIn(_FarmWorld.INTERACT, world.taps)
+
+    def test_dig_refreshes_bag_every_n_successful_plants(self):
+        import transplant_run
+        bare = transplant_run.TransplantRunner()
+        self.assertEqual(bare.refresh_bag_every, 8)
+        world = _TransplantWorld()
+        self._sandbox(world)
+        for i in range(8):
+            world.add(_unit("grass", [11], x=1.0 + i * 3.0, z=0.0))
+        runner = _transplant_runner(
+            world, max_steps=8, refresh_bag_every=8,
+            target_grass=40, target_sapling=0, target_berry=0,
+        )
+        got = runner.dig()
+        self.assertEqual(got["details"]["dug"]["dug_grass"], 8)
+        kinds = [step.get("kind") for step in runner.trace if step.get("op") == "tap"]
+        digs = [i for i, kind in enumerate(kinds) if kind == "dig"]
+        opens = [i for i, kind in enumerate(kinds) if kind == "bag_open"]
+        self.assertGreaterEqual(len(digs), 8)
+        self.assertTrue(any(i > digs[7] for i in opens))
+        self.assertIn(_FarmWorld.BAG_CLOSE, world.taps)
+
+        dry = _TransplantWorld()
+        self._sandbox(dry)
+        dry.equipped = {"hand": {"prefab": "shovel", "dur": 20, "left": 20}}
+        for i in range(8):
+            dry.add(_unit("grass", [11], x=1.0 + i * 3.0, z=0.0))
+        dry_runner = _transplant_runner(
+            dry, dry_run=True, max_steps=8, refresh_bag_every=1,
+            target_grass=40, target_sapling=0, target_berry=0,
+        )
+        dry_runner.dig()
+        self.assertEqual(dry.taps, [])
+        dry_kinds = [step.get("kind") for step in dry_runner.trace if step.get("op") == "tap"]
+        self.assertIn("dig", dry_kinds)
+        self.assertNotIn("bag_open", dry_kinds)
 
     def test_dig_trace_pickup_after_tool_and_skips_full_kind(self):
         world = _TransplantWorld()

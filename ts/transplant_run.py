@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """沙盒挖移植体、家园整齐矩阵栽种、枯萎草浆果施肥。纯内存，不截图、不识图。
 
-挖苗：走到目标旁点工具键 (1904, 660)，内存确认植株消失后用 (1955, 828) 捡 dug_* 和副产物。
+挖苗：走到目标旁点工具键 (1904, 660)，内存确认植株消失后用 (1955, 828) 捡掉落。
+真机铲掉 grass1 后地上仍叫 grass1 且带拾取码 9，进包才变成 dug_grass。
 栽种：开背包按真实 slot 点格子，放置 (2005, 115)，绿勾 (1185, 675)。不走快捷栏。
 便便桶施肥走 (2005, 85)，便便走 (2005, 185)。
 """
@@ -32,6 +33,19 @@ DROP_PREFABS = frozenset({
     "dug_berrybush", "dug_berrybush2", "dug_berrybush_juicy",
     "cutgrass", "twigs", "berries", "berries_juicy",
 })
+
+
+def is_ground_drop(prefab):
+    """铲苗后地上待捡的移植体或副产物。调用方还要看 actions 含 9。
+
+    真机掉落进包前仍叫 grass1 / sapling1 / berrybush*。草壁虎、断草不算。
+    """
+    pref = str(prefab or "")
+    if not pref:
+        return False
+    if pref in DROP_PREFABS or farming.transplant_dug_kind(pref):
+        return True
+    return farming.transplant_source_kind(pref) is not None
 ZONE_KINDS = {
     "sapling": ("dug_sapling",),
     "grass": ("dug_grass",),
@@ -204,7 +218,8 @@ class TransplantRunner(farm_run.FarmRunner):
     def __init__(self, target_grass=None, target_sapling=None, target_berry=None,
                  origin=None, rows=5, cols=8, spacing=1.5, zone_gap=3.0,
                  zone="all", max_steps=60, layout="horizontal",
-                 confirm_xy=None, place_xy=None, pickup_xy=None, **kwargs):
+                 confirm_xy=None, place_xy=None, pickup_xy=None,
+                 refresh_bag_every=8, **kwargs):
         super(TransplantRunner, self).__init__(**kwargs)
         quota = farming.TRANSPLANT_TARGET_QUOTA
         self.targets = {
@@ -231,7 +246,9 @@ class TransplantRunner(farm_run.FarmRunner):
         self.confirm_xy = parse_xy(confirm_xy, CONFIRM_XY)
         self.place_xy = parse_xy(place_xy, PLACE_XY)
         self.pickup_xy = parse_xy(pickup_xy, PICKUP_XY)
+        self.refresh_bag_every = self._nonneg(refresh_bag_every, 8)
         self._skip_ids = set()
+        self._successful_digs = 0
 
     @staticmethod
     def _nonneg(value, default):
@@ -332,6 +349,7 @@ class TransplantRunner(farm_run.FarmRunner):
         dug = {kind: 0 for kind in farming.TRANSPLANT_KINDS}
         poop_picked = 0
         self._skip_ids = set()
+        self._successful_digs = 0
         last_gap = self._gaps(self._totals({}))
         for _step in range(self.max_steps):
             snap, units = self._read_world(inventory=True)
@@ -407,6 +425,8 @@ class TransplantRunner(farm_run.FarmRunner):
                 continue
             if kind:
                 dug[kind] = dug.get(kind, 0) + 1
+            self._successful_digs += 1
+            self._refresh_bag_if_due()
             if self.dry_run:
                 self._skip_ids.add(farm_run._unit_key(target))
         snap = self.read(units=False, inventory=True)
@@ -486,8 +506,7 @@ class TransplantRunner(farm_run.FarmRunner):
             for unit in units:
                 if farming.ACTION_PICKUP not in farming._action_set(unit):
                     continue
-                pref = farming._prefab(unit)
-                if pref not in DROP_PREFABS and farming.transplant_dug_kind(pref) is None:
+                if not is_ground_drop(farming._prefab(unit)):
                     continue
                 other = farming._xz(unit)
                 dist = farming._dist_xz(point, other)
@@ -500,6 +519,19 @@ class TransplantRunner(farm_run.FarmRunner):
             if self.dry_run:
                 return
             self._pause()
+
+    def _refresh_bag_if_due(self):
+        """沙盒拾取后 inventory_items 可能还没水合，bag_kind_count 会漏计。
+
+        非 dry_run 连续挖满 refresh_bag_every 棵就开关一次背包，趁开包重读精确计数。
+        """
+        every = self.refresh_bag_every
+        done = self._successful_digs
+        if self.dry_run or every <= 0 or done <= 0 or done % every != 0:
+            return
+        self.open_bag()
+        self.read(units=False, inventory=True)
+        self.close_bag()
 
     def _need_home(self, snap, mode):
         scene = farming._scene(snap)

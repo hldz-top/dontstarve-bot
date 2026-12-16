@@ -573,14 +573,12 @@ def is_clearable_debris(unit):
 
 
 def _transplant_kind(prefab):
-    pref = str(prefab or "")
-    if not pref or pref.startswith("dug_") or pref.startswith("cut"):
-        return None
-    if pref == "sapling" or pref.startswith("sapling_"):
-        return "sapling"
-    if pref == "grass" or pref.startswith("grass_"):
+    dug = transplant_source_kind(prefab)
+    if dug == "dug_grass":
         return "grass"
-    if pref.startswith("berrybush"):
+    if dug == "dug_sapling":
+        return "sapling"
+    if dug == "dug_berrybush":
         return "berry"
     return None
 
@@ -619,19 +617,26 @@ def transplant_dug_kind(prefab):
     return None
 
 
+# 沙盒野生株常带数字后缀（grass1 / sapling1 / berrybush1）。这三类不是草丛。
+_NOT_GRASS_SOURCE = ("grassgekko", "broken_grass", "withered_grass")
+
+
 def transplant_source_kind(prefab):
-    """地上的草、树枝苗、浆果丛对应哪一类挖苗。dug_* 本身不是源。"""
+    """地上的草、树枝苗、浆果丛对应哪一类挖苗。dug_* 本身不是源。
+
+    兼容 grass* / sapling* / berrybush*。排除草壁虎、断草、枯草、
+    cutgrass 和已经进包的 dug_grass / dug_sapling / dug_berrybush*。
+    """
     pref = str(prefab or "")
     if not pref or pref.startswith("dug_") or pref.startswith("cut"):
         return None
-    if pref == "grass" or pref.startswith("grass_"):
+    if pref.startswith(_NOT_GRASS_SOURCE):
+        return None
+    if pref.startswith("grass"):
         return "dug_grass"
-    if pref in ("sapling", "sapling_moon") or pref.startswith("sapling_"):
+    if pref.startswith("sapling"):
         return "dug_sapling"
-    if (
-        pref in ("berrybush", "berrybush2", "berrybush_juicy")
-        or pref.startswith("berrybush")
-    ):
+    if pref.startswith("berrybush"):
         return "dug_berrybush"
     return None
 
