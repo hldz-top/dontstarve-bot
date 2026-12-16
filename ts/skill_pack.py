@@ -30,6 +30,21 @@ from combat import (  # noqa: F401  向后兼容 re-export
     FightHostileSkill,
     SAFE_DAY_DEG,
 )
+# 种田的唯一事实来源在 farming.py。这里 re-export，旧 import 和注册表都能用。
+from farming import (  # noqa: F401  向后兼容 re-export
+    ACTION_DEPLOY_PLANT,
+    ACTION_TEND_PLANT,
+    CROP_SPECS,
+    FARM_PROTECTED_PREFABS,
+    FERTILIZER_SPECS,
+    HomeFarmMaintainSkill,
+    HomeTransplantSkill,
+    NO_WAREHOUSE_FERMENT_PREFABS,
+    SandboxFarmForageSkill,
+    is_farm_protected,
+    should_protect_farm,
+    warehouse_rejects,
+)
 
 CHOP_BTN = (1904, 660)
 INTERACT_BTN = (1980, 845)
@@ -3325,7 +3340,12 @@ class WarehouseSkill:
         self.step_y = step_y
         self.cols = cols or 5
 
-    def execute(self, snap=None, coords=None, surplus_keep=None, **kwargs):
+    def run(self, snap=None, **kwargs):
+        """execute 的别名。exclude_prefabs 默认排除未发酵催长剂起子。"""
+        return self.execute(snap=snap, **kwargs)
+
+    def execute(self, snap=None, coords=None, surplus_keep=None, exclude_prefabs=None,
+                protect_farming=False, goal_mode=None, **kwargs):
         t0 = time.time()
         coords = coords if coords is not None else self.coords
         open_ok, open_xy = _verified_xy(coords, "warehouse_open")
@@ -3363,6 +3383,22 @@ class WarehouseSkill:
                 continue
             if p not in targets:
                 targets.append(p)
+        # 未发酵催长剂永远不进永鲜仓库。种田目标或显式 protect_farming 才护种子/农具，
+        # 默认仍允许把 seeds 当杂物清走，避免改掉木头战役的清包行为。
+        blocked = set(NO_WAREHOUSE_FERMENT_PREFABS)
+        if exclude_prefabs is None:
+            exclude_prefabs = NO_WAREHOUSE_FERMENT_PREFABS
+        blocked.update(str(p) for p in exclude_prefabs if p)
+        protect = should_protect_farm(protect_farming, goal_mode)
+        def _deposit_blocked(pref):
+            if not pref or pref in blocked or warehouse_rejects(pref):
+                return True
+            return bool(protect and is_farm_protected(pref))
+        targets = [p for p in targets if not _deposit_blocked(p)]
+        if protect or blocked:
+            keep_map = {
+                p: n for p, n in keep_map.items() if not _deposit_blocked(p)
+            }
         count_keys = list(targets)
         for p in keep_map:
             if p not in count_keys:
@@ -3468,6 +3504,117 @@ class WarehouseSkill:
             delta=delta,
             t0=t0,
         )
+
+    def withdraw(self, prefabs, snap=None, coords=None, **kwargs):
+        """从仓库左栏取出。按 bag_key 10/11 切道具/食物页签，点格后复核背包增量。
+
+        页签必须走 _verified_xy。左栏 5 列网格原点 (360, 225)，步长 130。
+        """
+        t0 = time.time()
+        coords = coords if coords is not None else self.coords
+        wanted = []
+        for pref in prefabs or []:
+            pref = str(pref or "")
+            if pref and pref not in wanted:
+                wanted.append(pref)
+        if not wanted:
+            return _res(False, "NO_TARGET", "没有要取出的物品", True, t0=t0)
+        open_ok, open_xy = _verified_xy(coords, "warehouse_open")
+        if not open_ok:
+            return _res(
+                False, "UNVERIFIED_COORDS",
+                "warehouse_open 未验证，拒绝盲点取物", False, t0=t0,
+            )
+        if snap is None and self.read_full_fn:
+            snap = self._full() or {}
+        snap = snap or {}
+        grouped = {10: [], 11: []}
+        for it in snap.get("warehouse_items") or []:
+            if not isinstance(it, dict):
+                continue
+            pref = str(it.get("prefab") or "")
+            if pref not in wanted:
+                continue
+            try:
+                bag_key = int(it.get("bag_key"))
+                slot = int(it.get("slot"))
+                num = int(it.get("num") or 0)
+            except (TypeError, ValueError):
+                continue
+            if bag_key not in grouped or num <= 0:
+                continue
+            grouped[bag_key].append((slot, pref))
+        if not grouped[10] and not grouped[11]:
+            return _res(False, "NO_TARGET", "仓库里没有要取的物品", True, t0=t0)
+        tab_for = {10: "warehouse_tab_props", 11: "warehouse_tab_food"}
+        tab_xy = {}
+        missing = []
+        for bag_key, rows in grouped.items():
+            if not rows:
+                continue
+            key = tab_for[bag_key]
+            ok, xy = _verified_xy(coords, key)
+            if not ok:
+                missing.append(key)
+            else:
+                tab_xy[key] = xy
+        if missing:
+            return _res(
+                False, "UNVERIFIED_COORDS",
+                "仓库页签未验证，拒绝盲点: " + ",".join(missing),
+                False, t0=t0,
+            )
+        before = {pref: _count(snap, pref) for pref in wanted}
+        _tap(self.tap_fn, open_xy)
+        self._pause()
+        tapped = []
+        for bag_key in (10, 11):
+            rows = grouped[bag_key]
+            if not rows:
+                continue
+            tab = tab_for[bag_key]
+            _tap(self.tap_fn, tab_xy[tab])
+            self._pause()
+            tapped.append(("tab", tab, tab_xy[tab]))
+            for slot, pref in rows:
+                cell = self._warehouse_left_cell(slot)
+                _tap(self.tap_fn, cell)
+                self._pause()
+                tapped.append(("slot", bag_key, slot, pref, cell))
+        self._close_panels(coords)
+        after_snap = self._full() if self.read_full_fn else None
+        gained = {}
+        if after_snap is not None:
+            for pref in wanted:
+                got = _count(after_snap, pref) - int(before.get(pref) or 0)
+                if got > 0:
+                    gained[pref] = got
+            if not gained:
+                return _res(
+                    False, "NO_TARGET", "取出后背包没有增加", True,
+                    delta={"tapped": tapped, "withdrawn": {}}, t0=t0,
+                )
+        else:
+            for row in tapped:
+                if row[0] != "slot":
+                    continue
+                gained[row[3]] = gained.get(row[3], 0) + 1
+        return _res(
+            True, "OK",
+            "取出 " + ",".join("%s+%s" % (k, v) for k, v in gained.items()),
+            False, delta={"withdrawn": gained, "tapped": tapped}, t0=t0,
+        )
+
+    def _warehouse_left_cell(self, slot):
+        """仓库左栏 5 列。原点 (360, 225)，步长 130，和道具/食物页签无关。"""
+        origin_x = int(getattr(self, "wh_origin_x", 360))
+        origin_y = int(getattr(self, "wh_origin_y", 225))
+        step_x = int(getattr(self, "wh_step_x", 130))
+        step_y = int(getattr(self, "wh_step_y", 130))
+        cols = int(getattr(self, "wh_cols", 5) or 5)
+        col = int(slot) % cols
+        row = int(slot) // cols
+        return (origin_x + col * step_x, origin_y + row * step_y)
 
     def _hydrate_opened(self, snap, before, before_house, before_counts, targets):
         """打开仓库后再读一次。家园懒加载在开面板前往往只给半份存量。
@@ -6037,10 +6184,18 @@ class FreeBagSkill:
     def __init__(self, deposit_skill):
         self.deposit = deposit_skill
 
-    def execute(self, snap=None, exclude=None, **kwargs):
-        """exclude 里的 prefab 这轮不清：科技没造好前，镐不能当杂物存走。"""
+    def execute(self, snap=None, exclude=None, protect_farming=False, goal_mode=None,
+                exclude_prefabs=None, **kwargs):
+        """exclude 里的 prefab 这轮不清：科技没造好前，镐不能当杂物存走。
+
+        protect_farming 或 goal_mode=home_farm 才保护种子和农具。
+        默认不保护，seeds 仍按杂物清走，木头战役单测行为不变。
+        """
         snap = snap or {}
         skip = {str(p) for p in (exclude or ()) if p}
+        protect = should_protect_farm(protect_farming, goal_mode)
+        if protect:
+            skip |= set(FARM_PROTECTED_PREFABS)
         if _count(snap, "log") > 0 and "log" not in skip:
             return self.deposit.execute(snap=snap, targets=["log"], **kwargs)
         free = snap.get("bag_free_slots")
@@ -6052,12 +6207,16 @@ class FreeBagSkill:
             return _res(True, "OK", "背包空格够用", False)
         junk = []
         for pref, num in _inv(snap).items():
+            if protect and is_farm_protected(pref):
+                continue
             if num > 0 and _is_junk(pref) and pref not in skip:
                 junk.append(pref)
         for it in snap.get("inventory_items") or []:
             if not isinstance(it, dict):
                 continue
             pref = it.get("prefab")
+            if protect and is_farm_protected(pref):
+                continue
             if _is_junk(pref) and pref not in skip and pref not in junk:
                 junk.append(pref)
         # 冗余草甲也占格：上限内的保留，多出来的跟杂物一起存掉。
@@ -6065,8 +6224,13 @@ class FreeBagSkill:
         surplus_keep = _bag_surplus_keep(snap)
         if not junk and not surplus_keep:
             return _res(False, "NO_TARGET", "没有可存的非必需杂物，核心工具原料不存", True)
+        dep_kwargs = dict(kwargs)
+        dep_kwargs["protect_farming"] = protect
+        dep_kwargs["goal_mode"] = goal_mode
+        if exclude_prefabs is not None:
+            dep_kwargs["exclude_prefabs"] = exclude_prefabs
         return self.deposit.execute(
-            snap=snap, targets=junk, surplus_keep=surplus_keep or None, **kwargs,
+            snap=snap, targets=junk, surplus_keep=surplus_keep or None, **dep_kwargs,
         )
 
 
@@ -6185,6 +6349,22 @@ def build_registry(tap_fn=None, read_fast_fn=None, read_full_fn=None,
     reg.register("place_chest", place_chest)
     reg.register("night_hold", night)
     reg.register("warehouse_deposit", house)
+    reg.register("home_farm_maintain", HomeFarmMaintainSkill(
+        tap_fn=tap_fn, read_fast_fn=read_fast_fn, read_full_fn=read_full_fn,
+        read_nearby_fn=read_nearby_fn, move_skill=move_skill, coords=coords,
+        warehouse_skill=house,
+        settle_s=0.0 if tap_fn is None else settle,
+    ))
+    reg.register("home_transplant", HomeTransplantSkill(
+        tap_fn=tap_fn, read_fast_fn=read_fast_fn, read_full_fn=read_full_fn,
+        read_nearby_fn=read_nearby_fn, move_skill=move_skill, coords=coords,
+        settle_s=0.0 if tap_fn is None else settle,
+    ))
+    reg.register("sandbox_farm_forage", SandboxFarmForageSkill(
+        tap_fn=tap_fn, read_fast_fn=read_fast_fn, read_full_fn=read_full_fn,
+        read_nearby_fn=read_nearby_fn, move_skill=move_skill, coords=coords,
+        settle_s=0.0 if tap_fn is None else settle,
+    ))
     reg.register("compress_logs", compress)
     reg.register("upgrade_warehouse", upgrade)
     reg.register("return_home_deposit", deposit)

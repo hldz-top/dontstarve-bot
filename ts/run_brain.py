@@ -40,6 +40,8 @@ _GOALS = {
     "tech_and_fill_warehouse": (640, 140),
     # 1 万原木等价：仓库原木 + 木板×4。60~80 格仓库装不下，全靠家园压板（2 倍压缩）。
     "wood_10k": (10000, 80),
+    # 家园种田没有原木通关线，目标持续到人停。
+    "home_farm": (0, 0),
 }
 # 目标名 → (海马体 goal mode, require_science)。表外旧目标仍是 logs 口径，行为不变。
 _GOAL_MODE_META = {
@@ -47,6 +49,7 @@ _GOAL_MODE_META = {
     "tech_and_fill_warehouse": ("tech_and_fill_warehouse", True),
     # 木板走精炼，不需要科学机器前置。
     "wood_10k": ("wood_10k", False),
+    "home_farm": ("home_farm", False),
 }
 
 

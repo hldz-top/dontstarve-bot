@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 
 import combat
+import farming
 import waterline
 
 
@@ -34,6 +35,10 @@ MACRO_NAMES = (
     "upgrade_warehouse",
     # 人工预留的压板入口：模型永不自动派，只在人工显式要求时调用。
     "compress_logs",
+    # 家园种田与沙盒顺路自给。只在 goal.mode=home_farm 时由降级规划派发。
+    "home_farm_maintain",
+    "home_transplant",
+    "sandbox_farm_forage",
 )
 _STATUSES = ("continue", "done", "escalate")
 _AXES = ("axe", "goldenaxe")
@@ -74,7 +79,8 @@ SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思�
 - goal.mode="wood_10k"（1 万根纯原木）只看纯原木口径：本轮 goal.deposited_logs 或仓库真实 goal.warehouse_log 任意一个 ≥ target_logs 就算完成，木板折算（boards×4）不计入通关。绝不把原木压成木板：平时砍树与 wood_10k 一律只囤纯原木，不派任何自动压板宏。仓库 60~80 格装不下时，靠 upgrade_warehouse 家园升星、造木箱扩容，继续砍纯原木入库。
 - warehouse_free_slots == 0 但 warehouse_log_partial == true：仓库里还有一组不满 20 的残组原木可继续叠，这不是「仓满进不去」。此时严禁 status="escalate"，应直接去沙盒砍 1 趟原木（target_logs=20），回城 home_pitstop(deposit_logs=true, clear_junk=false) 补满残组即可通关。
 5. 沙盒每 7 天刷一波猎犬（7 天周期）。平时尽量躲怪不打：树精/蜘蛛/角蛙/Boss 一律躲开不打。收到 recent_events 里的掉血或猎犬撤离事件，先回满休整或调整路线，不要无视危险复读同一个失败宏。家园材料够时，出门前顺手备齐 1 根长矛 + 1 件木甲：仅白天/黄昏、满血、穿木甲持长矛遭遇 1~2 只猎犬时，脊髓才交给战斗模块原地自卫反杀；黑夜、3 只以上或混入树精/蜘蛛/角蛙/Boss 仍然撤离，绝不为换矛熄火。木甲不看耐久、也不提前换残甲：身上那件被打碎时游戏会自动换上背包里的备份。策略只保证「身上穿着 1 件 + 背包常备 1 件」：身上没有木甲、或只有 1 件（穿着但背包没备份／没穿且包里只有 1 件）时，只要干草 ≥6、仓库已有历史存木（goal.deposited_logs 已 ≥8，即使这次 warehouse_log 暂为 null / 仓库面板还没展开），在家园出门前就必须先 craft_gear(["armorwood"]) 凑齐 1 穿 + 1 备再 travel("sandbox")，严禁无甲出门。仓库刚回城尚未展开时 warehouse 可能是 null，不等于仓里没木头，不要因此跳补甲。
-6. 每次只输出一个 JSON 对象，不要 markdown，不要额外解释：{"thought":"简短中文思考","status":"continue"|"done"|"escalate","plan":[{"tool":"...","args":{...}}]}。plan 最多 3 步。tool 只能是下面 10 个。目标已经达成就 status="done" 且 plan=[]。局面无法安全继续就 status="escalate"。
+6. 每次只输出一个 JSON 对象，不要 markdown，不要额外解释：{"thought":"简短中文思考","status":"continue"|"done"|"escalate","plan":[{"tool":"...","args":{...}}]}。plan 最多 3 步。tool 只能是下面 13 个。目标已经达成就 status="done" 且 plan=[]。局面无法安全继续就 status="escalate"。
+7. goal.mode="home_farm"（家园种田）时不要改去砍树。人在家园优先 home_farm_maintain，背包有 dug_* 再接 home_transplant。人在沙盒且没有贴脸敌怪、带着铲子、背包至少 2 格空位时派 sandbox_farm_forage，顺路挖树枝/草/浆果苗，并优先捡牛群附近的便便。未发酵的催长剂起子（soil_amender / fresh / stale / fermented）禁止存进永鲜仓库。种田目标下种子和农具不许当垃圾清掉。
 
 宏签名（场景不对就先 travel，禁止直接派错场景的宏）：
 - travel: {"dest":"sandbox"|"home"}。在家园要执行沙盒宏，第 1 步必须是 travel({"dest":"sandbox"})。在沙盒要回仓，第 1 步必须是 travel({"dest":"home"})。
@@ -87,6 +93,9 @@ SYSTEM_PROMPT = """你是《饥荒：新家园》的大脑皮层，只做慢思�
 - build_science: {"building":"researchlab"}。仅 scene="home"。
 - compress_logs: {"max_boards":10}。人工预留项，模型永不主动派：只有 user 消息明确点名要压少量木板（例如仓库升级只差 boards×3）时才允许调用。wood_10k、仓库快满、砍树回城都禁止自行压板；木板绝不背着下沙盒。
 - upgrade_warehouse: {}。仅 scene="home"。靠近仓库/家园之门时点升级仓库或家园升星；仓库容量没涨就不算成功。
+- home_farm_maintain: {}。仅 scene="home"。除草、逐株照料对话、施肥浇水、收获普通株和巨型株、采收移植菜，收获后立即入库避免腐烂。
+- home_transplant: {}。仅 scene="home"。栽种 dug_*，便便桶优先给草丛和浆果丛施肥，树枝苗不施肥。
+- sandbox_farm_forage: {}。仅 scene="sandbox"。贴脸无敌、有铲子、背包至少 2 格空位时，顺路捡牛群附近便便并挖树枝/草/浆果苗。
 
 科技先行（goal.require_science 为真且 memory.science_machine_built 为假）：
 第一优先级是攒齐造科学机器的材料（金块至少 1，建议 4；石头至少 4，建议 6）。在沙盒派 mine_boulders 挖金矿/石矿；凑齐后回城 build_science({"building":"researchlab"}) 落地科学机器，不要重复造第二台。
@@ -768,7 +777,68 @@ def _ground_torch_pitstop(obs, last_result):
     ])
 
 
+def _carrying_dug(obs):
+    if not isinstance(obs, dict):
+        return False
+    inv = obs.get("inventory") if isinstance(obs.get("inventory"), dict) else {}
+    for key, val in inv.items():
+        if str(key).startswith("dug_") and _as_int(val, 0) > 0:
+            return True
+    return False
+
+
+def _home_farm_plan(obs, hippocampus, last_result):
+    """种田目标的家园降级。其它目标不会进这里。"""
+    if _can_rest_home(obs) and _low_vitals(obs) and not _pitstop_done(last_result):
+        return _pack("三维偏低，家园先回满再种田", "continue", [_step("home_pitstop")])
+    farm_state = getattr(hippocampus, "farm_state", None) if hippocampus is not None else None
+    try:
+        actions = farming.evaluate_home_farm(obs, farm_state)
+    except Exception:
+        actions = []
+    ops = [row.get("op") for row in actions if isinstance(row, dict)]
+    steps = []
+    maintain_ops = {
+        "clear_weeds", "tend_talk", "harvest_giant", "harvest_mature",
+        "fertilize_soil", "water_soil", "fertilize_barren_transplants",
+        "harvest_transplants", "plant_seeds", "deposit_harvest",
+    }
+    if any(op in maintain_ops for op in ops):
+        steps.append(_step("home_farm_maintain"))
+    if "plant_transplants" in ops or _carrying_dug(obs):
+        steps.append(_step("home_transplant"))
+    if steps:
+        return _pack("家园农田需要照料", "continue", steps)
+    return _pack("家园农田已照料，进沙盒顺路挖苗捡便便", "continue", [
+        _step("travel", {"dest": "sandbox"}),
+        _step("sandbox_farm_forage"),
+    ])
+
+
+def _sandbox_farm_plan(obs, hippocampus, last_result):
+    """种田目标的沙盒降级。不顺路就回家看田，不改去砍树。"""
+    try:
+        actions = farming.evaluate_sandbox_farm_forage(obs)
+    except Exception:
+        actions = []
+    if actions:
+        return _pack("沙盒安全，顺路挖苗并捡牛群便便", "continue", [
+            _step("sandbox_farm_forage"),
+        ])
+    if _tool_name(last_result) == "sandbox_farm_forage":
+        return _pack("附近没有可挖的苗，先回家照料农田", "continue", [
+            _step("travel", {"dest": "home"}),
+            _step("home_farm_maintain"),
+        ])
+    return _pack("沙盒这会儿不适合顺路采集，先回家看田", "continue", [
+        _step("travel", {"dest": "home"}),
+        _step("home_farm_maintain"),
+    ])
+
+
 def _home_plan(obs, hippocampus=None, last_result=None):
+    if _goal_mode(hippocampus) == "home_farm":
+        return _home_farm_plan(obs, hippocampus, last_result)
     log = _carried(obs, "log")
     free = _free_slots(obs)
     partial_finish = _partial_endgame_goal(hippocampus)
@@ -860,6 +930,8 @@ def _home_plan(obs, hippocampus=None, last_result=None):
 
 
 def _sandbox_plan(obs, hippocampus, last_result):
+    if _goal_mode(hippocampus) == "home_farm":
+        return _sandbox_farm_plan(obs, hippocampus, last_result)
     tech = _field_plan(obs, hippocampus)
     if tech is not None:
         return tech

@@ -28,6 +28,10 @@ MACRO_NAMES = (
     "upgrade_warehouse",
     # 仓库升级料采集（胡萝卜 / 蝴蝶翅膀 / 便便…），按目标字典逐个派技能。
     "gather_upgrade_materials",
+    # 家园种田、移植自给、沙盒顺路挖苗捡便便。
+    "home_farm_maintain",
+    "home_transplant",
+    "sandbox_farm_forage",
 )
 _STOPS = {
     "DONE", "REFLEX", "PLAYER_DEAD", "BAG_FULL", "BATCH_REACHED", "WATERLINE_LOW",
@@ -1786,6 +1790,77 @@ class Cerebellum(object):
             _reason(got) or "仓库升级完成", delta=_delta(got), steps=1,
         )
 
+    def home_farm_maintain(self, **kwargs):
+        """家园农田巡检。每步前问脊髓，反射命中就停。"""
+        return self._run_farm_macro(
+            "home_farm_maintain", "home", "种田只在家园", "没有注册家园种田技能",
+            kwargs,
+        )
+
+    def home_transplant(self, **kwargs):
+        """家园栽苗。树枝不施肥，草丛和浆果丛优先便便桶。"""
+        return self._run_farm_macro(
+            "home_transplant", "home", "移栽只在家园", "没有注册家园移栽技能",
+            kwargs,
+        )
+
+    def sandbox_farm_forage(self, **kwargs):
+        """沙盒顺路挖苗、牛群附近捡便便。不安全就不进。"""
+        return self._run_farm_macro(
+            "sandbox_farm_forage", "sandbox", "顺路采集只在沙盒",
+            "没有注册沙盒顺路采集技能", kwargs,
+        )
+
+    def _run_farm_macro(self, name, scene, wrong_reason, missing_reason, kwargs):
+        obs = self._observe(force=True)
+        if obs.get("scene_kind") != scene:
+            return self._finish(name, False, "WRONG_SCENE", wrong_reason)
+        reflex = self._check_reflex(obs)
+        if reflex is not None:
+            return self._finish(name, False, "REFLEX", "种田前反射中断", reflex=reflex)
+        skill = _skill(self.registry, name)
+        if skill is None:
+            return self._finish(name, False, "NO_TOOL", missing_reason)
+        farm_state = None
+        hip = self.hippocampus
+        if hip is not None and isinstance(getattr(hip, "farm_state", None), dict):
+            farm_state = hip.farm_state
+        call_kwargs = dict(kwargs or {})
+        call_kwargs.setdefault("farm_state", farm_state)
+        call_kwargs.setdefault(
+            "reflex_fn",
+            lambda snap=None: self._check_reflex(snap if isinstance(snap, dict) else obs),
+        )
+        if name == "home_farm_maintain":
+            call_kwargs.setdefault("warehouse_skill", _skill(self.registry, "warehouse_deposit"))
+        got = _call(skill, "execute", snap=obs, **call_kwargs)
+        self._absorb_farm_delta(got)
+        if got is None:
+            return self._finish(name, False, "NO_TOOL", "种田技能没有返回")
+        if _code(got) == "REFLEX":
+            return self._finish(
+                name, False, "REFLEX", _reason(got) or "种田途中反射",
+                delta=_delta(got), reflex=_delta(got).get("reflex"),
+            )
+        if _ok(got):
+            return self._finish(
+                name, True, "DONE", _reason(got) or "种田完成",
+                delta=_delta(got), steps=len(_delta(got).get("ops") or []) or 1,
+            )
+        return self._finish(
+            name, False, _map_stop(_code(got)), _reason(got) or "种田没有完成",
+            delta=_delta(got),
+        )
+
+    def _absorb_farm_delta(self, got):
+        hip = self.hippocampus
+        if hip is None or not hasattr(hip, "note_farm_delta"):
+            return
+        try:
+            hip.note_farm_delta(_delta(got))
+        except Exception:
+            return
+
     def _home_interact_xy(self):
         """已验证的 btn_interact 优先，否则回退常量。读不到坐标就 None。"""
         ok, xy = skill_pack._verified_xy(self.coords, "btn_interact")
@@ -1951,10 +2026,16 @@ class Cerebellum(object):
                     # `free < 6` 严格对齐。技能默认 need_slots=4，free=4/5 时会直接返回
                     # 「背包空格够用」一件杂物都不清，下一轮又判 free<6 → 无限 home_pitstop
                     # （实机 wood_10k 第 6~16 轮就卡在 free=5）。
-                    junk_got = _call(
-                        bag, "execute", snap=obs, exclude=self._junk_exclude(),
-                        need_slots=6,
-                    )
+                    junk_kwargs = {
+                        "snap": obs,
+                        "exclude": self._junk_exclude(),
+                        "need_slots": 6,
+                    }
+                    if self._goal_mode_name() == "home_farm":
+                        # 只有种田目标才护种子和农具。木头战役仍把 seeds 当杂物清走。
+                        junk_kwargs["protect_farming"] = True
+                        junk_kwargs["goal_mode"] = "home_farm"
+                    junk_got = _call(bag, "execute", **junk_kwargs)
                     obs = self._refresh_home_bag(obs, need_warehouse=True)
                     # 清杂物走的就是存仓：真的开了面板才算水合过。
                     self._sync_warehouse_slots(
@@ -2124,6 +2205,13 @@ class Cerebellum(object):
             if got is not None:
                 return got
         return fallback
+
+    def _goal_mode_name(self):
+        hip = self.hippocampus
+        goal = getattr(hip, "goal", None) if hip is not None else None
+        if not isinstance(goal, dict):
+            return ""
+        return str(goal.get("mode") or "")
 
     def _junk_exclude(self):
         """清包时要留在身上的 prefab。只有「科技先行」目标且机器没造好才护镐。"""

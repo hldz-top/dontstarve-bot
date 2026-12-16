@@ -1,0 +1,1302 @@
+#!/usr/bin/env python3
+"""家园种田与沙盒移植自给。策略、三肥表、动作规划和可注入技能都在这里。
+
+本模块不依赖 skill_pack（避免循环 import）。skill_pack 反过来 re-export，
+仓库冷链和注册表从这里取常量与技能类。
+"""
+import time
+
+import skill_base as SB
+
+
+# 客户端动作表里的整数码。名字是按钮语义，技能只认这些码，不猜界面。
+ACTION_PICK = 8
+ACTION_PICKUP = 9
+ACTION_DIG = 11
+ACTION_PLANT = 30
+ACTION_HARVEST = 31
+ACTION_FERTILIZE = 50
+ACTION_HAMMER = 54
+ACTION_TILL = 114
+ACTION_DEPLOY_PLANT = 136
+ACTION_POUR_WATER = 189
+ACTION_POUR_WATER_TILE = 222
+ACTION_PLANT_SOIL = 223          # PLANTSOIL2
+ACTION_TEND_PLANT = 273          # INTERACT_WITH, tag tendable_farmplant
+ACTION_PLANT_SOILS = 329         # PLANTSOILS
+
+FAMILY_MIN = 4
+NUTRIENT_MIN = 24
+FACE_THREAT_RADIUS = 4.0
+BEEFALO_POOP_RADIUS = 16.0
+PERPETUAL_RATIO = (2, 1)  # 番茄:火龙果
+
+# 养分轴：0 催长剂 N1，1 堆肥 N2，2 粪肥 N3。元组是植株对地皮的净变化。
+CROP_SPECS = {
+    "dragonfruit": {
+        "seed_prefab": "dragonfruit_seeds",
+        "plant_prefab": "farm_plant_dragonfruit",
+        "nutrients": (4, 4, -8),
+        "seasons": ("spring", "summer"),
+        "cn_name": "火龙果",
+    },
+    "tomato": {
+        "seed_prefab": "tomato_seeds",
+        "plant_prefab": "farm_plant_tomato",
+        "nutrients": (-2, -2, 4),
+        "seasons": ("spring", "summer", "autumn"),
+        "cn_name": "番茄",
+    },
+    "potato": {
+        "seed_prefab": "potato_seeds",
+        "plant_prefab": "farm_plant_potato",
+        "nutrients": (2, 2, -4),
+        "seasons": ("autumn", "winter", "spring"),
+        "cn_name": "土豆",
+    },
+    "carrot": {
+        "seed_prefab": "carrot_seeds",
+        "plant_prefab": "farm_plant_carrot",
+        "nutrients": (-4, 2, 2),
+        "seasons": ("autumn", "winter", "spring"),
+        "cn_name": "胡萝卜",
+    },
+    "corn": {
+        "seed_prefab": "corn_seeds",
+        "plant_prefab": "farm_plant_corn",
+        "nutrients": (2, -4, 2),
+        "seasons": ("spring", "summer", "autumn"),
+        "cn_name": "玉米",
+    },
+    "pumpkin": {
+        "seed_prefab": "pumpkin_seeds",
+        "plant_prefab": "farm_plant_pumpkin",
+        "nutrients": (-4, 2, 2),
+        "seasons": ("autumn", "winter"),
+        "cn_name": "南瓜",
+    },
+    "watermelon": {
+        "seed_prefab": "watermelon_seeds",
+        "plant_prefab": "farm_plant_watermelon",
+        "nutrients": (4, -2, -2),
+        "seasons": ("spring", "summer"),
+        "cn_name": "西瓜",
+    },
+    "eggplant": {
+        "seed_prefab": "eggplant_seeds",
+        "plant_prefab": "farm_plant_eggplant",
+        "nutrients": (2, 2, -4),
+        "seasons": ("autumn", "spring"),
+        "cn_name": "茄子",
+    },
+    "asparagus": {
+        "seed_prefab": "asparagus_seeds",
+        "plant_prefab": "farm_plant_asparagus",
+        "nutrients": (2, -4, 2),
+        "seasons": ("winter", "spring"),
+        "cn_name": "芦笋",
+    },
+    "garlic": {
+        "seed_prefab": "garlic_seeds",
+        "plant_prefab": "farm_plant_garlic",
+        "nutrients": (4, -8, 4),
+        "seasons": ("spring", "summer", "autumn", "winter"),
+        "cn_name": "大蒜",
+    },
+    "onion": {
+        "seed_prefab": "onion_seeds",
+        "plant_prefab": "farm_plant_onion",
+        "nutrients": (-8, 4, 4),
+        "seasons": ("summer", "autumn"),
+        "cn_name": "洋葱",
+    },
+    "pepper": {
+        "seed_prefab": "pepper_seeds",
+        "plant_prefab": "farm_plant_pepper",
+        "nutrients": (4, 4, -8),
+        "seasons": ("summer", "autumn"),
+        "cn_name": "辣椒",
+    },
+    "pomegranate": {
+        "seed_prefab": "pomegranate_seeds",
+        "plant_prefab": "farm_plant_pomegranate",
+        "nutrients": (-8, 4, 4),
+        "seasons": ("spring", "summer"),
+        "cn_name": "石榴",
+    },
+    "durian": {
+        "seed_prefab": "durian_seeds",
+        "plant_prefab": "farm_plant_durian",
+        "nutrients": (4, -8, 4),
+        "seasons": ("spring",),
+        "cn_name": "榴莲",
+    },
+}
+
+# 每轴按优先级排列，不是按数值排序。N3 便便桶必须压过鸟粪和生便便。
+FERTILIZER_SPECS = {
+    0: (
+        ("soil_amender_spoiled", 32),
+        ("soil_amender_fermented", 16),
+        ("soil_amender_stale", 16),
+        ("soil_amender_fresh", 8),
+        ("soil_amender", 8),
+        ("spoiled_fish", 16),
+        ("spoiled_fish_small", 8),
+        ("treegrowthsolution", 32),
+        ("glommerfuel", 8),
+    ),
+    1: (
+        ("compost", 24),
+        ("spoiled_food", 8),
+        ("rottenegg", 16),
+        ("glommerfuel", 8),
+    ),
+    2: (
+        ("fertilizer", 16),
+        ("guano", 16),
+        ("poop", 8),
+        ("glommerfuel", 8),
+    ),
+}
+# 便便桶一格 10 次耐久，每次仍是 16 点粪肥。其它肥料一格一次。
+FERTILIZER_USES = {"fertilizer": 10}
+NUTRIENT_AXES = ("n1", "n2", "n3")
+
+# 没发酵完的催长剂起子进永鲜仓库就永远停在这一档。腐熟成品不在这张表里。
+NO_WAREHOUSE_FERMENT_PREFABS = frozenset({
+    "soil_amender",
+    "soil_amender_fresh",
+    "soil_amender_stale",
+    "soil_amender_fermented",
+})
+
+_SEED_PREFABS = tuple(spec["seed_prefab"] for spec in CROP_SPECS.values())
+_SOIL_AMENDER_PREFABS = (
+    "soil_amender",
+    "soil_amender_fresh",
+    "soil_amender_stale",
+    "soil_amender_fermented",
+    "soil_amender_spoiled",
+)
+_DUG_PREFABS = (
+    "dug_grass",
+    "dug_sapling",
+    "dug_berrybush",
+    "dug_berrybush2",
+    "dug_berrybush_juicy",
+)
+FARM_PROTECTED_PREFABS = frozenset(
+    _SEED_PREFABS + _SOIL_AMENDER_PREFABS + _DUG_PREFABS + (
+        "seeds",
+        "farm_plow_item",
+        "farm_hoe",
+        "golden_farm_hoe",
+        "wateringcan",
+        "premiumwateringcan",
+        "fertilizer",
+        "compost",
+        "poop",
+        "guano",
+        "boneshard",
+        "shovel",
+        "goldenshovel",
+        "hammer",
+        "plantregistryhat",
+    )
+)
+
+_HOSTILE_EXACT = {
+    "hound", "firehound", "icehound", "spider", "spider_warrior",
+    "frog", "tentacle", "tallbird", "leif", "treeguard",
+    "crawlinghorror", "terrorbeak", "killerbee", "bee", "mosquito",
+    "merm", "walrus", "knight", "bishop", "rook", "deerclops",
+    "bearger", "dragonfly", "moose",
+}
+_HOSTILE_PREFIXES = ("leif_", "treeguard_", "spider", "hound")
+_CROP_PRODUCTS = tuple(CROP_SPECS.keys())
+_WATER_CANS = ("premiumwateringcan", "wateringcan")
+_SHOVELS = ("goldenshovel", "shovel")
+_HAMMERS = ("hammer",)
+DEFAULT_FORAGE_QUOTA = {
+    "dug_sapling": 2,
+    "dug_grass": 2,
+    "dug_berrybush": 2,
+    "poop": 6,
+}
+_HOME_MAINTAIN_OPS = (
+    "clear_weeds",
+    "tend_talk",
+    "harvest_giant",
+    "harvest_mature",
+    "fertilize_soil",
+    "water_soil",
+    "fertilize_barren_transplants",
+    "harvest_transplants",
+    "plant_seeds",
+    "plant_transplants",
+    "deposit_harvest",
+)
+
+
+def _res(ok, code, reason, retryable, delta=None, t0=None, next_panel=None):
+    return SB.SkillResult(
+        ok=bool(ok),
+        code=code,
+        delta=delta or {},
+        cost_s=round((time.time() - t0), 4) if t0 else 0.0,
+        reason=reason or "",
+        retryable=bool(retryable),
+        next_panel=next_panel,
+    )
+
+
+def _prefab(obj):
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, dict):
+        return str(obj.get("prefab") or obj.get("name") or "")
+    return ""
+
+
+def _int_val(value, default=None):
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _num_val(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _action_set(unit):
+    """没给 actions 就当没有可执行动作，绝不把缺字段猜成能对话。"""
+    if not isinstance(unit, dict) or "actions" not in unit:
+        return set()
+    acts = unit.get("actions")
+    if not isinstance(acts, (list, tuple, set)):
+        return set()
+    out = set()
+    for item in acts:
+        got = _int_val(item)
+        if got is not None:
+            out.add(got)
+    return out
+
+
+def _scene(obs):
+    if not isinstance(obs, dict):
+        return ""
+    return str(obs.get("scene_kind") or obs.get("scene") or "").strip().lower()
+
+
+def _inv(snap):
+    if not isinstance(snap, dict):
+        return {}
+    out = {}
+    inv = snap.get("inventory")
+    if isinstance(inv, dict):
+        for key, val in inv.items():
+            got = _int_val(val, 0)
+            out[str(key)] = got if got is not None else 0
+    for it in snap.get("inventory_items") or []:
+        if not isinstance(it, dict):
+            continue
+        pref = _prefab(it)
+        if not pref or pref in out:
+            continue
+        got = _int_val(it.get("num") or it.get("count"), 1)
+        out[pref] = got if got is not None else 1
+    return out
+
+
+def _count(snap, prefab):
+    if not isinstance(snap, dict):
+        return 0
+    if prefab in snap and not isinstance(snap.get(prefab), (dict, list)):
+        got = _int_val(snap.get(prefab))
+        if got is not None:
+            return got
+    return _inv(snap).get(prefab, 0)
+
+
+def _has_any(snap, names):
+    for name in names:
+        if _count(snap, name) > 0:
+            return True
+    equipped = snap.get("equipped") if isinstance(snap, dict) else None
+    pref = equipped if isinstance(equipped, str) else _prefab(equipped)
+    return pref in set(names)
+
+
+def _free_slots(obs):
+    if not isinstance(obs, dict):
+        return None
+    for key in ("bag_free_slots", "free_slots"):
+        if obs.get(key) is None:
+            continue
+        got = _int_val(obs.get(key))
+        if got is not None:
+            return got
+    return None
+
+
+def _unit_dist(obs, unit):
+    if not isinstance(unit, dict):
+        return None
+    dist = _num_val(unit.get("dist"))
+    if dist is not None:
+        return dist
+    origin = _xz(obs.get("position") if isinstance(obs, dict) else None)
+    point = _xz(unit)
+    if origin is None or point is None:
+        return None
+    dx = origin[0] - point[0]
+    dz = origin[1] - point[1]
+    return (dx * dx + dz * dz) ** 0.5
+
+
+def _xz(pos):
+    if isinstance(pos, dict):
+        x = pos.get("x")
+        z = pos.get("z", pos.get("y"))
+    elif isinstance(pos, (list, tuple)) and len(pos) >= 2:
+        x = pos[0]
+        z = pos[2] if len(pos) > 2 else pos[1]
+    else:
+        return None
+    x = _num_val(x)
+    z = _num_val(z)
+    if x is None or z is None:
+        return None
+    return x, z
+
+
+def _dist_xz(a, b):
+    if a is None or b is None:
+        return None
+    dx = a[0] - b[0]
+    dz = a[1] - b[1]
+    return (dx * dx + dz * dz) ** 0.5
+
+
+def _unit_id(unit):
+    if not isinstance(unit, dict):
+        return None
+    for key in ("unit_id", "id", "uid", "obj", "addr"):
+        if unit.get(key) is not None:
+            return (key, str(unit.get(key)))
+    return ("obj", id(unit))
+
+
+def _nearby(obs):
+    if not isinstance(obs, dict):
+        return []
+    rows = obs.get("nearby")
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def is_farm_protected(prefab):
+    """种子、农具、未发酵催长剂、挖起来的苗。pattern 兜住表外变体。"""
+    pref = str(prefab or "")
+    if not pref:
+        return False
+    if pref in FARM_PROTECTED_PREFABS:
+        return True
+    if pref == "seeds" or pref.endswith("_seeds"):
+        return True
+    if pref.startswith("soil_amender"):
+        return True
+    if pref.startswith("dug_grass") or pref.startswith("dug_sapling"):
+        return True
+    if pref.startswith("dug_berrybush"):
+        return True
+    return False
+
+
+def warehouse_rejects(prefab):
+    """永鲜仓库拒收还在发酵的催长剂起子。腐熟 soil_amender_spoiled 可以进。"""
+    return str(prefab or "") in NO_WAREHOUSE_FERMENT_PREFABS
+
+
+def should_protect_farm(protect_farming=False, goal_mode=None):
+    if protect_farming:
+        return True
+    return str(goal_mode or "") == "home_farm"
+
+
+def is_farm_plant(unit):
+    return _prefab(unit).startswith("farm_plant_")
+
+
+def needs_tend_talk(unit):
+    """每个生长阶段的照料对话只认 273。没有这个码就不是该说话的那一株。"""
+    return is_farm_plant(unit) and ACTION_TEND_PLANT in _action_set(unit)
+
+
+def is_weed_or_debris(unit):
+    pref = _prefab(unit)
+    return pref.startswith("weed_") or pref == "farm_soil_debris"
+
+
+def is_giant_crop(unit):
+    return is_farm_plant(unit) and ACTION_HAMMER in _action_set(unit)
+
+
+def is_mature_crop(unit):
+    if not is_farm_plant(unit) or is_giant_crop(unit):
+        return False
+    acts = _action_set(unit)
+    return ACTION_PICK in acts or ACTION_HARVEST in acts
+
+
+def is_farm_soil(unit):
+    return _prefab(unit) == "farm_soil"
+
+
+def _transplant_kind(prefab):
+    pref = str(prefab or "")
+    if not pref or pref.startswith("dug_") or pref.startswith("cut"):
+        return None
+    if pref == "sapling" or pref.startswith("sapling_"):
+        return "sapling"
+    if pref == "grass" or pref.startswith("grass_"):
+        return "grass"
+    if pref.startswith("berrybush"):
+        return "berry"
+    return None
+
+
+def is_transplant_source(unit):
+    return _transplant_kind(_prefab(unit)) is not None and ACTION_DIG in _action_set(unit)
+
+
+def is_barren_transplant(unit):
+    kind = _transplant_kind(_prefab(unit))
+    # 树枝苗不吃肥。只有草丛和浆果丛缺肥时才出现施肥动作。
+    return kind in ("grass", "berry") and ACTION_FERTILIZE in _action_set(unit)
+
+
+def is_harvestable_transplant(unit):
+    return _transplant_kind(_prefab(unit)) is not None and ACTION_PICK in _action_set(unit)
+
+
+def is_beefalo(unit):
+    return _prefab(unit) == "beefalo_build"
+
+
+def is_poop_loot(unit):
+    return _prefab(unit) == "poop" and ACTION_PICKUP in _action_set(unit)
+
+
+def _hostile_name(prefab):
+    pref = str(prefab or "")
+    if not pref:
+        return False
+    if pref in _HOSTILE_EXACT:
+        return True
+    return any(pref.startswith(prefix) for prefix in _HOSTILE_PREFIXES)
+
+
+def _face_threat(obs):
+    """贴脸才算不安全。远处的猎犬不挡顺路挖苗。"""
+    if not isinstance(obs, dict):
+        return False
+    hostiles = obs.get("hostiles") if isinstance(obs.get("hostiles"), list) else []
+    hostile_ids = set()
+    for unit in hostiles:
+        if not isinstance(unit, dict):
+            continue
+        hostile_ids.add(id(unit))
+        dist = _unit_dist(obs, unit)
+        if dist is None or dist <= FACE_THREAT_RADIUS:
+            return True
+    for unit in _nearby(obs):
+        if id(unit) in hostile_ids:
+            continue
+        if not _hostile_name(_prefab(unit)):
+            continue
+        dist = _unit_dist(obs, unit)
+        if dist is not None and dist <= FACE_THREAT_RADIUS:
+            return True
+    return False
+
+
+def _needs_water(unit):
+    if not isinstance(unit, dict):
+        return False
+    if unit.get("needs_water") is True or unit.get("moisture_stress") is True:
+        return True
+    for key in ("moisture", "water"):
+        val = _num_val(unit.get(key))
+        if val is not None and val < 25:
+            return True
+    acts = _action_set(unit)
+    return ACTION_POUR_WATER in acts or ACTION_POUR_WATER_TILE in acts
+
+
+def _season_of(obs, default="autumn"):
+    if not isinstance(obs, dict):
+        return default
+    for key in ("season", "world_season"):
+        text = str(obs.get(key) or "").strip().lower()
+        if text:
+            return text
+    return default
+
+
+def _crop_by_seed(prefab):
+    pref = str(prefab or "")
+    if pref in CROP_SPECS:
+        return pref
+    for name, spec in CROP_SPECS.items():
+        if spec["seed_prefab"] == pref:
+            return name
+    return None
+
+
+def _available_seeds(seeds_avail):
+    counts = {name: 0 for name in CROP_SPECS}
+    if not isinstance(seeds_avail, dict):
+        return counts
+    for key, val in seeds_avail.items():
+        crop = _crop_by_seed(key)
+        got = _int_val(val, 0) or 0
+        if crop and got > 0:
+            counts[crop] += got
+    return counts
+
+
+def _in_season(crop, season):
+    if not season:
+        return True
+    seasons = CROP_SPECS.get(crop, {}).get("seasons") or ()
+    return season in seasons
+
+
+def net_nutrients(counts):
+    """按实际株数算三肥净变化。不够 2:1 时这里就是真账，不假装是 (0,0,0)。"""
+    total = [0, 0, 0]
+    if not isinstance(counts, dict):
+        return (0, 0, 0)
+    for crop, num in counts.items():
+        spec = CROP_SPECS.get(crop)
+        got = _int_val(num, 0) or 0
+        if not spec or got <= 0:
+            continue
+        formula = spec["nutrients"]
+        for idx in range(3):
+            total[idx] += int(formula[idx]) * got
+    return (total[0], total[1], total[2])
+
+
+def plan_plot_layout(seeds_avail, season="autumn", priority=("dragonfruit", "tomato"),
+                     slots=9, num_plots=1):
+    """番茄:火龙果 = 2:1 时三肥净变化是 (0,0,0)。
+
+    单地块 9 格是 6+3，火龙果家族不到 4，family_ok 为假。
+    双地块 18 格是 12+6，两个家族都满 4。种子不够就回退当季其它种子，
+    并按实际配比算净消耗，不把残局报成永动机。
+    """
+    try:
+        slot_n = max(0, int(slots))
+    except (TypeError, ValueError):
+        slot_n = 0
+    try:
+        plots = max(1, int(num_plots))
+    except (TypeError, ValueError):
+        plots = 1
+    total = slot_n * plots
+    season = str(season or "autumn")
+    avail = _available_seeds(seeds_avail)
+    prio = [name for name in (priority or ()) if name in CROP_SPECS]
+    counts = {name: 0 for name in CROP_SPECS}
+    used = {name: 0 for name in CROP_SPECS}
+
+    perpetual = "tomato" in prio and "dragonfruit" in prio
+    if perpetual and total > 0:
+        groups = min(
+            total // 3,
+            avail.get("tomato", 0) // PERPETUAL_RATIO[0],
+            avail.get("dragonfruit", 0) // PERPETUAL_RATIO[1],
+        )
+        used["tomato"] = groups * PERPETUAL_RATIO[0]
+        used["dragonfruit"] = groups * PERPETUAL_RATIO[1]
+        counts["tomato"] = used["tomato"]
+        counts["dragonfruit"] = used["dragonfruit"]
+
+    remaining = total - sum(counts.values())
+    order = []
+    for name in prio:
+        if name not in order:
+            order.append(name)
+    for name in CROP_SPECS:
+        if name not in order:
+            order.append(name)
+    # 先填当季，再把剩下的种子种上，避免空格子。永动机已经占掉的不再重复扣。
+    for prefer_season in (True, False):
+        if remaining <= 0:
+            break
+        for name in order:
+            if remaining <= 0:
+                break
+            if prefer_season and not _in_season(name, season):
+                continue
+            if not prefer_season and _in_season(name, season) and name in prio:
+                # 当季优先作物上一轮已经试过。非优先的当季作物也试过。
+                # 这里只补上一轮没资格的季外种子。
+                continue
+            spare = avail.get(name, 0) - used.get(name, 0)
+            if spare <= 0:
+                continue
+            take = min(spare, remaining)
+            counts[name] = counts.get(name, 0) + take
+            used[name] = used.get(name, 0) + take
+            remaining -= take
+
+    planted = {name: num for name, num in counts.items() if num > 0}
+    family_counts = dict(planted)
+    family_ok = bool(planted) and all(num >= FAMILY_MIN for num in planted.values())
+    slots_plan = []
+    for name in order:
+        slots_plan.extend([name] * planted.get(name, 0))
+    nutrients = net_nutrients(planted)
+    ratio_ok = (
+        planted.get("tomato", 0) == planted.get("dragonfruit", 0) * PERPETUAL_RATIO[0]
+        and planted.get("dragonfruit", 0) > 0
+        and set(planted) <= {"tomato", "dragonfruit"}
+    )
+    return {
+        "counts": planted,
+        "net_nutrients": nutrients,
+        "family_ok": family_ok,
+        "family_counts": family_counts,
+        "slots_plan": slots_plan,
+        "slots": slot_n,
+        "num_plots": plots,
+        "season": season,
+        "perpetual": bool(ratio_ok and nutrients == (0, 0, 0)),
+    }
+
+
+def _nutrient_tuple(value):
+    if isinstance(value, dict):
+        keys = (("n1", "formula", "growth"), ("n2", "compost"), ("n3", "manure"))
+        out = []
+        for names in keys:
+            got = None
+            for name in names:
+                if value.get(name) is not None:
+                    got = _int_val(value.get(name), 0)
+                    break
+            out.append(0 if got is None else got)
+        return (out[0], out[1], out[2])
+    if isinstance(value, (list, tuple)) and len(value) >= 3:
+        return tuple(_int_val(value[i], 0) or 0 for i in range(3))
+    return (0, 0, 0)
+
+
+def _inventory_uses(inventory_counts):
+    uses = {}
+    if not isinstance(inventory_counts, dict):
+        return uses
+    for pref, num in inventory_counts.items():
+        got = _int_val(num, 0) or 0
+        if got <= 0:
+            continue
+        pref = str(pref)
+        uses[pref] = got * int(FERTILIZER_USES.get(pref, 1))
+    return uses
+
+
+def recommend_fertilizers(soil_nutrients, inventory_counts, expected_delta=(0, 0, 0),
+                          min_level=24):
+    """按地皮现值和本轮净变化找缺口。N3 有便便桶就绝不用生便便顶上。"""
+    soil = list(_nutrient_tuple(soil_nutrients))
+    delta = _nutrient_tuple(expected_delta)
+    try:
+        floor = int(min_level)
+    except (TypeError, ValueError):
+        floor = NUTRIENT_MIN
+    projected = [soil[i] + delta[i] for i in range(3)]
+    missing = [i for i in range(3) if projected[i] < floor]
+    uses = _inventory_uses(inventory_counts)
+    picks = []
+    for axis in missing:
+        for pref, amount in FERTILIZER_SPECS.get(axis, ()):
+            if projected[axis] >= floor:
+                break
+            have = uses.get(pref, 0)
+            if have <= 0:
+                continue
+            need = floor - projected[axis]
+            want = max(1, (need + amount - 1) // amount)
+            take = min(have, want)
+            uses[pref] = have - take
+            projected[axis] += take * amount
+            if pref == "glommerfuel":
+                for other in range(3):
+                    if other != axis:
+                        projected[other] += take * 8
+            picks.append({
+                "axis": axis,
+                "axis_name": NUTRIENT_AXES[axis],
+                "prefab": pref,
+                "amount": amount,
+                "uses": take,
+            })
+    still = [i for i in range(3) if projected[i] < floor]
+    return {
+        "missing_axes": missing,
+        "picks": picks,
+        "projected": (projected[0], projected[1], projected[2]),
+        "still_short": still,
+    }
+
+
+def _op(name, unit, action, **extra):
+    row = {
+        "op": name,
+        "action": action,
+        "prefab": _prefab(unit) if unit is not None else extra.get("prefab") or "",
+        "unit": unit,
+    }
+    uid = _unit_id(unit) if unit is not None else None
+    if uid is not None:
+        row["unit_id"] = uid[1]
+    point = _xz(unit) if unit is not None else None
+    if point is not None:
+        row["x"] = point[0]
+        row["z"] = point[1]
+    row.update(extra)
+    return row
+
+
+def _sorted_units(obs, units):
+    return sorted(units, key=lambda unit: (_unit_dist(obs, unit) is None, _unit_dist(obs, unit) or 0.0))
+
+
+def _crop_products_in_bag(obs):
+    found = []
+    inv = _inv(obs)
+    for name in _CROP_PRODUCTS:
+        if inv.get(name, 0) > 0 or inv.get(name + "_oversized", 0) > 0:
+            if inv.get(name, 0) > 0:
+                found.append(name)
+            if inv.get(name + "_oversized", 0) > 0:
+                found.append(name + "_oversized")
+    return found
+
+
+def _dug_in_bag(obs):
+    found = []
+    for pref, num in _inv(obs).items():
+        if num > 0 and (pref in _DUG_PREFABS or pref.startswith("dug_")):
+            found.append(pref)
+    return found
+
+
+def _manure_prefab(obs):
+    inv = _inv(obs)
+    for pref, _amount in FERTILIZER_SPECS[2]:
+        if inv.get(pref, 0) > 0:
+            return pref
+    return None
+
+
+def _plantable_soil(unit):
+    if not is_farm_soil(unit):
+        return False
+    acts = _action_set(unit)
+    return any(code in acts for code in (
+        ACTION_PLANT_SOIL, ACTION_PLANT_SOILS, ACTION_PLANT,
+        ACTION_DEPLOY_PLANT, ACTION_TILL,
+    ))
+
+
+def evaluate_home_farm(obs, farm_state=None):
+    """只在家园出动作。优先级固定，照料对话不能漏掉任何一株 273。"""
+    if _scene(obs) != "home":
+        return []
+    nearby = _nearby(obs)
+    ops = []
+    weeds = _sorted_units(obs, [u for u in nearby if is_weed_or_debris(u)])
+    for unit in weeds:
+        ops.append(_op("clear_weeds", unit, ACTION_DIG))
+    talks = _sorted_units(obs, [u for u in nearby if needs_tend_talk(u)])
+    for unit in talks:
+        ops.append(_op("tend_talk", unit, ACTION_TEND_PLANT))
+    giants = _sorted_units(obs, [u for u in nearby if is_giant_crop(u)])
+    for unit in giants:
+        ops.append(_op("harvest_giant", unit, ACTION_HAMMER, tool="hammer"))
+    mature = _sorted_units(obs, [u for u in nearby if is_mature_crop(u)])
+    for unit in mature:
+        action = ACTION_HARVEST if ACTION_HARVEST in _action_set(unit) else ACTION_PICK
+        ops.append(_op("harvest_mature", unit, action))
+
+    expected = (0, 0, 0)
+    if isinstance(farm_state, dict):
+        expected = _nutrient_tuple(farm_state.get("expected_delta") or farm_state.get("net_nutrients"))
+    inv = _inv(obs)
+    for unit in _sorted_units(obs, [u for u in nearby if is_farm_soil(u)]):
+        nuts = unit.get("nutrients", unit.get("soil_nutrients"))
+        if nuts is None and ACTION_FERTILIZE not in _action_set(unit):
+            continue
+        advice = recommend_fertilizers(nuts or (0, 0, 0), inv, expected)
+        if advice["picks"]:
+            pick = advice["picks"][0]
+            ops.append(_op(
+                "fertilize_soil", unit, ACTION_FERTILIZE,
+                tool=pick["prefab"], picks=advice["picks"],
+            ))
+        elif ACTION_FERTILIZE in _action_set(unit):
+            tool = _manure_prefab(obs) or (advice["picks"][0]["prefab"] if advice["picks"] else None)
+            if tool:
+                ops.append(_op("fertilize_soil", unit, ACTION_FERTILIZE, tool=tool))
+    for unit in _sorted_units(obs, nearby):
+        if not (is_farm_soil(unit) or is_farm_plant(unit)):
+            continue
+        if not _needs_water(unit):
+            continue
+        action = ACTION_POUR_WATER_TILE if is_farm_soil(unit) else ACTION_POUR_WATER
+        if ACTION_POUR_WATER_TILE in _action_set(unit):
+            action = ACTION_POUR_WATER_TILE
+        elif ACTION_POUR_WATER in _action_set(unit):
+            action = ACTION_POUR_WATER
+        can = next((name for name in _WATER_CANS if inv.get(name, 0) > 0), None)
+        if can or _needs_water(unit):
+            ops.append(_op("water_soil", unit, action, tool=can))
+    for unit in _sorted_units(obs, [u for u in nearby if is_barren_transplant(u)]):
+        tool = _manure_prefab(obs)
+        if tool:
+            ops.append(_op("fertilize_barren_transplants", unit, ACTION_FERTILIZE, tool=tool))
+    for unit in _sorted_units(obs, [u for u in nearby if is_harvestable_transplant(u)]):
+        ops.append(_op("harvest_transplants", unit, ACTION_PICK))
+
+    soils = _sorted_units(obs, [u for u in nearby if _plantable_soil(u)])
+    if soils:
+        season = _season_of(obs)
+        priority = ("dragonfruit", "tomato")
+        if isinstance(farm_state, dict) and farm_state.get("priority_crops"):
+            priority = tuple(farm_state.get("priority_crops"))
+        plan = plan_plot_layout(inv, season=season, priority=priority, slots=len(soils), num_plots=1)
+        for unit, crop in zip(soils, plan["slots_plan"]):
+            spec = CROP_SPECS.get(crop) or {}
+            ops.append(_op(
+                "plant_seeds", unit, ACTION_PLANT_SOIL,
+                crop=crop, seed=spec.get("seed_prefab"), tool=spec.get("seed_prefab"),
+            ))
+    for pref in _dug_in_bag(obs):
+        ops.append(_op("plant_transplants", None, ACTION_DEPLOY_PLANT, prefab=pref, tool=pref))
+    products = _crop_products_in_bag(obs)
+    if products:
+        ops.append({
+            "op": "deposit_harvest",
+            "action": None,
+            "prefab": products[0],
+            "prefabs": products,
+            "unit": None,
+        })
+    return ops
+
+
+def _quota_map(quota):
+    base = dict(DEFAULT_FORAGE_QUOTA)
+    if not isinstance(quota, dict):
+        return base
+    for key, val in quota.items():
+        got = _int_val(val)
+        if got is None:
+            continue
+        base[str(key)] = max(0, got)
+    return base
+
+
+def _dug_prefab_for(prefab):
+    kind = _transplant_kind(prefab)
+    text = str(prefab or "")
+    if kind == "sapling":
+        return "dug_sapling"
+    if kind == "grass":
+        return "dug_grass"
+    if kind == "berry":
+        if "juicy" in text:
+            return "dug_berrybush_juicy"
+        if "berrybush2" in text or text.endswith("2"):
+            return "dug_berrybush2"
+        return "dug_berrybush"
+    return None
+
+
+def _near_beefalo(unit, herds):
+    point = _xz(unit)
+    if point is None:
+        return False
+    for herd in herds:
+        dist = _dist_xz(point, _xz(herd))
+        if dist is not None and dist <= BEEFALO_POOP_RADIUS:
+            return True
+    return False
+
+
+def sandbox_forage_safe(obs):
+    if _scene(obs) != "sandbox":
+        return False
+    if _face_threat(obs):
+        return False
+    if not _has_any(obs, _SHOVELS):
+        return False
+    free = _free_slots(obs)
+    return free is not None and free >= 2
+
+
+def evaluate_sandbox_farm_forage(obs, quota=None):
+    """沙盒安全态才顺路。便便优先牛群旁边，挖苗按配额收手。"""
+    if not sandbox_forage_safe(obs):
+        return []
+    limits = _quota_map(quota)
+    inv = _inv(obs)
+    ops = []
+    herds = [u for u in _nearby(obs) if is_beefalo(u)]
+    poop_need = max(0, limits.get("poop", 0) - inv.get("poop", 0))
+    poops = [u for u in _nearby(obs) if is_poop_loot(u)]
+    poops.sort(key=lambda unit: (
+        0 if _near_beefalo(unit, herds) else 1,
+        _unit_dist(obs, unit) is None,
+        _unit_dist(obs, unit) or 0.0,
+    ))
+    for unit in poops[:poop_need]:
+        ops.append(_op(
+            "collect_poop", unit, ACTION_PICKUP,
+            near_beefalo=_near_beefalo(unit, herds),
+        ))
+    taken = {}
+    sources = _sorted_units(obs, [u for u in _nearby(obs) if is_transplant_source(u)])
+    for unit in sources:
+        dug = _dug_prefab_for(_prefab(unit))
+        if not dug:
+            continue
+        cap_key = dug if dug in limits else (
+            "dug_berrybush" if dug.startswith("dug_berrybush") else dug
+        )
+        cap = limits.get(cap_key, limits.get(dug, 0))
+        have = inv.get(dug, 0) + taken.get(dug, 0)
+        if have >= cap:
+            continue
+        taken[dug] = taken.get(dug, 0) + 1
+        ops.append(_op("uproot_transplant", unit, ACTION_DIG, dug=dug, tool="shovel"))
+    return ops
+
+
+def _call_reflex(reflex_fn, snap):
+    if not callable(reflex_fn):
+        return None
+    try:
+        return reflex_fn(snap)
+    except TypeError:
+        try:
+            return reflex_fn()
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def _invoke_action(action_fn, action_id, unit, snap, tool=None):
+    if not callable(action_fn):
+        return None
+    try:
+        return action_fn(action_id, unit, snap, tool)
+    except TypeError:
+        try:
+            return action_fn(action_id, unit, snap)
+        except TypeError:
+            return action_fn(action_id, unit)
+
+
+def _find_unit(rows, unit):
+    if not isinstance(unit, dict):
+        return None
+    want = _unit_id(unit)
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if want is not None and _unit_id(row) == want:
+            return row
+        if row is unit:
+            return row
+    return None
+
+
+class _FarmSkill(object):
+    def __init__(self, tap_fn=None, read_fast_fn=None, read_full_fn=None,
+                 read_nearby_fn=None, move_skill=None, action_fn=None,
+                 equip_skill=None, coords=None, warehouse_skill=None,
+                 reflex_fn=None, settle_s=0.0):
+        self.tap_fn = tap_fn
+        self.read_fast_fn = read_fast_fn
+        self.read_full_fn = read_full_fn
+        self.read_nearby_fn = read_nearby_fn
+        self.move_skill = move_skill
+        self.action_fn = action_fn
+        self.equip_skill = equip_skill
+        self.coords = coords
+        self.warehouse_skill = warehouse_skill
+        self.reflex_fn = reflex_fn
+        try:
+            self.settle_s = float(settle_s or 0.0)
+        except (TypeError, ValueError):
+            self.settle_s = 0.0
+
+    def run(self, snap=None, **kwargs):
+        return self.execute(snap=snap, **kwargs)
+
+    def _bind(self, kwargs):
+        reflex_fn = kwargs.get("reflex_fn", self.reflex_fn)
+        action_fn = kwargs.get("action_fn", self.action_fn)
+        warehouse = kwargs.get("warehouse_skill", self.warehouse_skill)
+        return reflex_fn, action_fn, warehouse
+
+    def _read(self, snap):
+        for fn in (self.read_nearby_fn, self.read_full_fn, self.read_fast_fn):
+            if not callable(fn):
+                continue
+            try:
+                got = fn()
+            except Exception:
+                got = None
+            if isinstance(got, dict) and got:
+                return got
+        return snap if isinstance(snap, dict) else {}
+
+    def _act(self, action_fn, action_id, unit, snap, tool=None):
+        if callable(action_fn):
+            return _invoke_action(action_fn, action_id, unit, snap, tool)
+        if callable(self.tap_fn):
+            xy = (1980, 845)
+            try:
+                self.tap_fn(xy[0], xy[1])
+            except TypeError:
+                self.tap_fn(xy)
+            if self.settle_s:
+                time.sleep(self.settle_s)
+            return {"ok": True, "via": "tap"}
+        return None
+
+    def _reread_unit(self, unit, snap):
+        fresh = self._read(snap)
+        rows = fresh.get("nearby") if isinstance(fresh, dict) else None
+        found = _find_unit(rows, unit)
+        if found is not None:
+            return found
+        return unit
+
+
+class HomeFarmMaintainSkill(_FarmSkill):
+    """家园农田巡检：除草、逐株 273 对话并复核消失、施肥浇水、收获、零腐烂入库。"""
+
+    name = "home_farm_maintain"
+
+    def execute(self, snap=None, farm_state=None, **kwargs):
+        t0 = time.time()
+        reflex_fn, action_fn, warehouse = self._bind(kwargs)
+        snap = snap if isinstance(snap, dict) else (self._read(None) or {})
+        if _scene(snap) != "home":
+            return _res(False, "WRONG_SCENE", "种田巡检只在家园", False, t0=t0)
+        ops = evaluate_home_farm(snap, farm_state)
+        work = [op for op in ops if op.get("op") != "deposit_harvest"]
+        if not work and not _crop_products_in_bag(snap):
+            return _res(False, "NO_TARGET", "家园农田没有要做的事", True, t0=t0)
+        if work and not callable(action_fn) and not callable(self.tap_fn):
+            return _res(False, "NO_TOOL", "没有动作注入，拒绝盲点照料", False, t0=t0)
+        delta = {
+            "ops": [],
+            "actions": [],
+            "tended": 0,
+            "harvested": 0,
+            "giants_harvested": 0,
+            "weeds_cleared": 0,
+            "watered": 0,
+            "fertilized": 0,
+            "transplanted": 0,
+        }
+        unverified = []
+        for op in work:
+            hit = _call_reflex(reflex_fn, snap)
+            if hit:
+                delta["reflex"] = hit
+                delta["stopped"] = op.get("op")
+                return _res(False, "REFLEX", "种田途中反射中断", False, delta=delta, t0=t0)
+            if op.get("op") == "plant_transplants":
+                # 栽苗交给 HomeTransplantSkill，巡检不抢种植点。
+                continue
+            acted = self._act(action_fn, op.get("action"), op.get("unit"), snap, op.get("tool"))
+            delta["actions"].append(op.get("action"))
+            delta["ops"].append(op.get("op"))
+            if op.get("op") == "tend_talk":
+                fresh = self._reread_unit(op.get("unit"), snap)
+                cleared = ACTION_TEND_PLANT not in _action_set(fresh)
+                if not cleared:
+                    unverified.append("273:%s" % (op.get("prefab") or op.get("unit_id")))
+                else:
+                    delta["tended"] += 1
+            elif op.get("op") == "clear_weeds":
+                delta["weeds_cleared"] += 1
+            elif op.get("op") == "harvest_giant":
+                delta["giants_harvested"] += 1
+                delta["harvested"] += 1
+            elif op.get("op") in ("harvest_mature", "harvest_transplants"):
+                delta["harvested"] += 1
+            elif op.get("op") == "water_soil":
+                delta["watered"] += 1
+            elif op.get("op") in ("fertilize_soil", "fertilize_barren_transplants"):
+                delta["fertilized"] += 1
+            if isinstance(acted, dict) and acted.get("ok") is False:
+                unverified.append(op.get("op"))
+        products = _crop_products_in_bag(snap)
+        if products:
+            delta["deposit_prefabs"] = products
+            deposited = self._deposit(warehouse, snap, products)
+            delta["deposited"] = deposited
+            if not deposited.get("ok"):
+                return _res(
+                    False, deposited.get("code") or "NO_TOOL",
+                    deposited.get("reason") or "收获还在背包，没能零腐烂入库",
+                    True, delta=delta, t0=t0,
+                )
+        if unverified:
+            return _res(
+                False, "BLOCKED",
+                "照料未复核通过，273 仍在: %s" % ",".join(str(item) for item in unverified),
+                True, delta=delta, t0=t0,
+            )
+        if not delta["ops"] and not products:
+            return _res(False, "NO_TARGET", "家园农田没有要做的事", True, delta=delta, t0=t0)
+        return _res(True, "OK", "家园农田巡检完成", False, delta=delta, t0=t0)
+
+    def _deposit(self, warehouse, snap, products):
+        if warehouse is None or not hasattr(warehouse, "execute"):
+            return {"ok": False, "code": "NO_TOOL", "reason": "没有仓库技能，收获无法入库"}
+        try:
+            got = warehouse.execute(
+                snap=snap, targets=list(products),
+                protect_farming=True, goal_mode="home_farm",
+                exclude_prefabs=NO_WAREHOUSE_FERMENT_PREFABS,
+            )
+        except TypeError:
+            try:
+                got = warehouse.execute(snap=snap, targets=list(products))
+            except Exception as exc:
+                return {"ok": False, "code": "BLOCKED", "reason": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "code": "BLOCKED", "reason": str(exc)}
+        ok = bool(getattr(got, "ok", False) if not isinstance(got, dict) else got.get("ok"))
+        code = getattr(got, "code", None) if not isinstance(got, dict) else got.get("code")
+        reason = getattr(got, "reason", "") if not isinstance(got, dict) else got.get("reason")
+        return {"ok": ok, "code": code or "", "reason": reason or ""}
+
+
+class HomeTransplantSkill(_FarmSkill):
+    """家园栽 dug_*。草丛和浆果丛优先便便桶，树枝苗不施肥。"""
+
+    name = "home_transplant"
+
+    def execute(self, snap=None, farm_state=None, **kwargs):
+        t0 = time.time()
+        reflex_fn, action_fn, _warehouse = self._bind(kwargs)
+        snap = snap if isinstance(snap, dict) else (self._read(None) or {})
+        if _scene(snap) != "home":
+            return _res(False, "WRONG_SCENE", "移栽只在家园", False, t0=t0)
+        dug = _dug_in_bag(snap)
+        barren = [u for u in _nearby(snap) if is_barren_transplant(u)]
+        if not dug and not barren:
+            return _res(False, "NO_TARGET", "没有要栽的苗，也没有缺肥的草丛浆果", True, t0=t0)
+        if not callable(action_fn) and not callable(self.tap_fn):
+            return _res(False, "NO_TOOL", "没有动作注入，拒绝盲点移栽", False, t0=t0)
+        delta = {"ops": [], "actions": [], "transplanted": 0, "fertilized": 0, "planted": []}
+        for pref in dug:
+            hit = _call_reflex(reflex_fn, snap)
+            if hit:
+                delta["reflex"] = hit
+                return _res(False, "REFLEX", "移栽途中反射中断", False, delta=delta, t0=t0)
+            count = _count(snap, pref)
+            for _i in range(max(1, count)):
+                self._act(action_fn, ACTION_DEPLOY_PLANT, {"prefab": pref}, snap, pref)
+                delta["actions"].append(ACTION_DEPLOY_PLANT)
+                delta["ops"].append("plant_transplants")
+                delta["transplanted"] += 1
+                delta["planted"].append(pref)
+                if count <= 1:
+                    break
+        tool = _manure_prefab(snap)
+        for unit in barren:
+            hit = _call_reflex(reflex_fn, snap)
+            if hit:
+                delta["reflex"] = hit
+                return _res(False, "REFLEX", "施肥途中反射中断", False, delta=delta, t0=t0)
+            if _transplant_kind(_prefab(unit)) == "sapling":
+                continue
+            if not tool:
+                continue
+            self._act(action_fn, ACTION_FERTILIZE, unit, snap, tool)
+            delta["actions"].append(ACTION_FERTILIZE)
+            delta["ops"].append("fertilize_barren_transplants")
+            delta["fertilized"] += 1
+            delta["fertilizer"] = tool
+        if not delta["ops"]:
+            return _res(False, "NO_TARGET", "移栽没有可执行的动作", True, delta=delta, t0=t0)
+        return _res(True, "OK", "家园移栽完成", False, delta=delta, t0=t0)
+
+
+class SandboxFarmForageSkill(_FarmSkill):
+    """沙盒顺路：牛群旁边捡便便，铲子挖树枝/草/浆果苗。贴脸或没铲子就停。"""
+
+    name = "sandbox_farm_forage"
+
+    def execute(self, snap=None, quota=None, **kwargs):
+        t0 = time.time()
+        reflex_fn, action_fn, _warehouse = self._bind(kwargs)
+        snap = snap if isinstance(snap, dict) else (self._read(None) or {})
+        if _scene(snap) != "sandbox":
+            return _res(False, "WRONG_SCENE", "顺路挖苗只在沙盒", False, t0=t0)
+        if not sandbox_forage_safe(snap):
+            return _res(False, "BLOCKED", "沙盒不安全或缺铲子/背包格，不顺路采集", True, t0=t0)
+        if quota is None:
+            quota = kwargs.get("quota")
+        ops = evaluate_sandbox_farm_forage(snap, quota=quota)
+        if not ops:
+            return _res(False, "NO_TARGET", "附近没有便便或可挖的苗", True, t0=t0)
+        if not callable(action_fn) and not callable(self.tap_fn):
+            return _res(False, "NO_TOOL", "没有动作注入，拒绝盲点采集", False, t0=t0)
+        delta = {
+            "ops": [],
+            "actions": [],
+            "poop_collected": 0,
+            "transplanted": 0,
+            "uprooted": [],
+        }
+        for op in ops:
+            hit = _call_reflex(reflex_fn, snap)
+            if hit:
+                delta["reflex"] = hit
+                return _res(False, "REFLEX", "顺路采集途中反射中断", False, delta=delta, t0=t0)
+            self._act(action_fn, op.get("action"), op.get("unit"), snap, op.get("tool"))
+            delta["actions"].append(op.get("action"))
+            delta["ops"].append(op.get("op"))
+            if op.get("op") == "collect_poop":
+                delta["poop_collected"] += 1
+            elif op.get("op") == "uproot_transplant":
+                delta["transplanted"] += 1
+                if op.get("dug"):
+                    delta["uprooted"].append(op.get("dug"))
+        return _res(True, "OK", "沙盒顺路采集完成", False, delta=delta, t0=t0)

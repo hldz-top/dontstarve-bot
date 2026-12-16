@@ -42,6 +42,9 @@ _TOOL_CN = {
     "gather_carrot": "拔胡萝卜",
     "gather_poop": "捡便便",
     "drop_surplus": "丢多余火把",
+    "home_farm_maintain": "家园种田",
+    "home_transplant": "家园移栽",
+    "sandbox_farm_forage": "沙盒顺路",
 }
 
 # 事件流水左侧的彩色动作标签，比完整工具名更适合一行显示。
@@ -66,6 +69,9 @@ _EVENT_BADGE = {
     "gather_carrot": "采萝卜",
     "gather_poop": "捡便",
     "drop_surplus": "丢弃",
+    "home_farm_maintain": "种田",
+    "home_transplant": "移栽",
+    "sandbox_farm_forage": "顺路",
 }
 
 _GOAL_TITLES = {
@@ -75,6 +81,7 @@ _GOAL_TITLES = {
     "tech_and_fill_warehouse": "满仓战役（科技先行）",
     # 纯原木口径：仓库原木 + 本轮入库，木板×4 只做展示折算，不算进度。
     "wood_10k": "1 万纯原木战役",
+    "home_farm": "家园种田",
 }
 
 _SCENE_LABEL = {"sandbox": "沙盒", "home": "家园", "unknown": "未知"}

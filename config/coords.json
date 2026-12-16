@@ -505,6 +505,18 @@
     "verified": true,
     "note": "仓库左面板 X (934,74)。实测点完再点 panel_close，回到无面板的家园世界"
   },
+  "warehouse_tab_props": {
+    "xf": 0.172917,
+    "yf": 0.069444,
+    "verified": true,
+    "note": "仓库左栏「道具」页签。2400×1080 实测 (415, 75)"
+  },
+  "warehouse_tab_food": {
+    "xf": 0.285417,
+    "yf": 0.069444,
+    "verified": true,
+    "note": "仓库左栏「食物」页签。2400×1080 实测 (685, 75)"
+  },
   "bag_menu_equip": {
     "xf": 0.835417,
     "yf": 0.056481,

@@ -26,7 +26,9 @@ _STAT_KEYS = (
 )
 
 
-_GOAL_MODES = ("logs", "fill_warehouse", "tech_and_fill_warehouse", "wood_10k")
+_GOAL_MODES = (
+    "logs", "fill_warehouse", "tech_and_fill_warehouse", "wood_10k", "home_farm",
+)
 # 造科学机器 researchlab 的家园配方：金块1 + 原木4 + 石头4。多攒一点抗损耗。
 _DEFAULT_GOLD = 4
 _DEFAULT_ROCKS = 6
@@ -81,6 +83,57 @@ def _empty_stats():
 
 def _empty_audit():
     return {"last_ts": 0.0, "trips_since": 0}
+
+
+def _empty_farm_state():
+    """家园田块、移植区和已知牛群。旧记忆文件没有这节时用这份空壳。"""
+    return {
+        "plot_anchors": [],
+        "transplant_anchors": [],
+        "beefalo_anchors": [],
+        "priority_crops": ["dragonfruit", "tomato"],
+        "expected_delta": [0, 0, 0],
+        "stats": {
+            "tended": 0,
+            "harvested": 0,
+            "giants_harvested": 0,
+            "transplanted": 0,
+            "poop_collected": 0,
+            "watered": 0,
+            "fertilized": 0,
+            "weeds_cleared": 0,
+        },
+    }
+
+
+def _farm_anchor(pos):
+    xz = _xz(pos)
+    if xz is None:
+        return None
+    return {"x": xz[0], "z": xz[1]}
+
+
+def _normalize_farm_state(raw):
+    state = _empty_farm_state()
+    if not isinstance(raw, dict):
+        return state
+    for key in ("plot_anchors", "transplant_anchors", "beefalo_anchors"):
+        rows = []
+        for item in raw.get(key) or []:
+            anchor = _farm_anchor(item)
+            if anchor is not None:
+                rows.append(anchor)
+        state[key] = rows
+    crops = raw.get("priority_crops")
+    if isinstance(crops, (list, tuple)) and crops:
+        state["priority_crops"] = [str(item) for item in crops if item]
+    delta = raw.get("expected_delta")
+    if isinstance(delta, (list, tuple)) and len(delta) >= 3:
+        state["expected_delta"] = [_as_int(delta[i], 0) for i in range(3)]
+    stats = raw.get("stats") if isinstance(raw.get("stats"), dict) else {}
+    for key in state["stats"]:
+        state["stats"][key] = _as_int(stats.get(key), 0)
+    return state
 
 
 def _as_int(value, default=0):
@@ -153,6 +206,7 @@ class Hippocampus(object):
         self.stats = _empty_stats()
         self.waterline_audit = _empty_audit()
         self.recent_events = []
+        self.farm_state = _empty_farm_state()
         if load and not self._memory_only and self.path and os.path.isfile(self.path):
             self._load()
 
@@ -441,8 +495,13 @@ class Hippocampus(object):
         return dict(self.waterline_audit)
 
     def goal_done(self):
-        """满仓模式看仓库格数；wood_10k 看纯原木；旧 logs 模式看入库原木。"""
+        """满仓模式看仓库格数；wood_10k 看纯原木；旧 logs 模式看入库原木。
+
+        home_farm 是持续照料，没有原木通关线，不能因为 target_logs=0 被判完成。
+        """
         mode = str(self.goal.get("mode") or "logs")
+        if mode == "home_farm":
+            return False
         if mode == "wood_10k":
             # 纯原木口径：本轮入库或仓库真实存量任一 ≥ target 即完成。
             # 木板×4 只是展示字段，绝不参与通关判定，也不再走自动压板路线。
@@ -561,6 +620,7 @@ class Hippocampus(object):
                 "trips_since": _as_int(self.waterline_audit.get("trips_since"), 0),
             },
             "recent_events": [dict(row) for row in self.recent_events[-_EVENT_CAP:]],
+            "farm_state": _normalize_farm_state(self.farm_state),
         }
 
     def _load(self):
@@ -631,6 +691,7 @@ class Hippocampus(object):
             })
         self.recent_events = events
         self._trim_events()
+        self.farm_state = _normalize_farm_state(raw.get("farm_state"))
 
     def _trim_events(self):
         """急性变化最多 6 条；宏事件总上限仍是 10，旧简报体的用例不变。"""
@@ -679,6 +740,67 @@ class Hippocampus(object):
                 best = row
                 best_dist = dist
         return best
+
+    def note_farm_anchor(self, kind, pos):
+        """记家园田块 / 移植区 / 牛群锚点。同 4 格内不重复堆。"""
+        bucket = {
+            "plot": "plot_anchors",
+            "plot_anchors": "plot_anchors",
+            "transplant": "transplant_anchors",
+            "transplant_anchors": "transplant_anchors",
+            "beefalo": "beefalo_anchors",
+            "beefalo_anchors": "beefalo_anchors",
+        }.get(str(kind or ""))
+        if not bucket:
+            return False
+        if not self._add_farm_anchor(bucket, pos):
+            return False
+        self.save()
+        return True
+
+    def note_farm_delta(self, delta):
+        """把一轮种田结果累进 farm_state.stats。没有增量不落盘。"""
+        if not isinstance(self.farm_state, dict):
+            self.farm_state = _empty_farm_state()
+        if not isinstance(delta, dict):
+            return dict(self.farm_state)
+        stats = self.farm_state.setdefault("stats", {})
+        changed = False
+        for key in (
+            "tended", "harvested", "giants_harvested", "transplanted",
+            "poop_collected", "watered", "fertilized", "weeds_cleared",
+        ):
+            got = _as_int(delta.get(key), 0)
+            if not got:
+                continue
+            stats[key] = _as_int(stats.get(key), 0) + got
+            changed = True
+        for key, bucket in (
+            ("plot_anchors", "plot_anchors"),
+            ("transplant_anchors", "transplant_anchors"),
+            ("beefalo_anchors", "beefalo_anchors"),
+        ):
+            for pos in delta.get(key) or []:
+                if self._add_farm_anchor(bucket, pos):
+                    changed = True
+        if changed:
+            self.save()
+        return dict(self.farm_state)
+
+    def _add_farm_anchor(self, bucket, pos):
+        anchor = _farm_anchor(pos)
+        if anchor is None:
+            return False
+        rows = self.farm_state.setdefault(bucket, [])
+        point = (anchor["x"], anchor["z"])
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            dist = _dist((row.get("x"), row.get("z")), point)
+            if dist is not None and dist <= 4.0:
+                return False
+        rows.append(anchor)
+        return True
 
     def _cap_forests(self):
         if len(self.forests) <= _FOREST_CAP:

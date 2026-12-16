@@ -1151,7 +1151,7 @@ def _warehouse_usage(house_rows, house_unlock_size=None):
 
 
 def split_bag_items(rows, saw_warehouse=False, unlock_size=None,
-                    house_unlock_size=None):
+                    house_unlock_size=None, food_unlock_size=None):
     """把已经读出的物品按包拆开。
 
     rows 每项至少有 obj / bag_key / bag_type / prefab / num。
@@ -1161,7 +1161,8 @@ def split_bag_items(rows, saw_warehouse=False, unlock_size=None,
     HomeDepository 里 bag_type 仍是随身包的条目是镜像，不进 warehouse，也不重复计随身。
     读到了仓库字典键但里面没货，warehouse 是 {}；没读到这个包才是 None。
     unlock_size 是主背包 UnlockSize；house_unlock_size 是仓库（HomeResource）
-    自己的 UnlockSize，没读到就按实机家园 2 级道具仓 60 格算。
+    自己的 UnlockSize，没读到就按实机家园 2 级道具仓 60 格算；
+    food_unlock_size 是食物仓（HomeFood）自己的 UnlockSize，没读到保持 None。
     """
     prefer = []
     equip_only = []
@@ -1295,6 +1296,53 @@ def split_bag_items(rows, saw_warehouse=False, unlock_size=None,
     }
     if saw_warehouse:
         usage = _warehouse_usage(house_rows, house_unlock_size)
+    warehouse_items = None
+    warehouse_food_used = None
+    warehouse_food_capacity = None
+    if saw_warehouse:
+        warehouse_items = []
+        food_slots = []
+        seen_food = set()
+        for row in house_rows:
+            try:
+                key = int(row.get("bag_key"))
+            except (TypeError, ValueError):
+                continue
+            if key not in (BAG_HOME_RES, BAG_HOME_FOOD):
+                continue
+            pref = row.get("prefab") or row.get("name")
+            try:
+                num = int(row.get("num") or 0)
+            except (TypeError, ValueError):
+                num = 0
+            if not pref or num <= 0:
+                continue
+            warehouse_items.append({
+                "slot": row.get("slot"),
+                "bag_key": key,
+                "bag_type": row.get("bag_type") if row.get("bag_type") is not None else key,
+                "prefab": pref,
+                "num": num,
+                "left": row.get("left"),
+            })
+            if key != BAG_HOME_FOOD:
+                continue
+            obj = row.get("obj")
+            food_key = ("obj", obj) if obj is not None else (
+                "slot", key, row.get("slot"), pref)
+            if food_key in seen_food:
+                continue
+            seen_food.add(food_key)
+            food_slots.append(row)
+        warehouse_food_used = len(food_slots)
+        # 食物格上限必须来自 HomeFood 真实 UnlockSize；读不到就保持 None，不猜 60。
+        try:
+            if food_unlock_size is not None:
+                cand = int(food_unlock_size)
+                if 1 <= cand <= 200:
+                    warehouse_food_capacity = cand
+        except (TypeError, ValueError):
+            warehouse_food_capacity = None
     return {
         "items": items,
         "count": count,
@@ -1302,11 +1350,14 @@ def split_bag_items(rows, saw_warehouse=False, unlock_size=None,
         "body_armor": body_armor,
         "equipped_items": equipped_items,
         "warehouse": warehouse,
+        "warehouse_items": warehouse_items,
         "bag_unlock_size": unlock,
         "warehouse_used": usage["warehouse_used"],
         "warehouse_capacity": usage["warehouse_capacity"],
         "warehouse_free_slots": usage["warehouse_free_slots"],
         "warehouse_log_partial": usage["warehouse_log_partial"],
+        "warehouse_food_used": warehouse_food_used,
+        "warehouse_food_capacity": warehouse_food_capacity,
     }
 
 
@@ -1356,8 +1407,9 @@ def _read_inventory_v2(pid, player_self, only_types=None, hotbar_cache=None):
         heads = read_multi(pid, [(v, 40) for _, v in entries])
         bags = []
         unlock_size = None
-        # 仓库自己的 UnlockSize（HomeResource）。读得到就按它算容量，读不到按 60。
+        # 仓库自己的 UnlockSize（HomeResource / HomeFood）。读不到就保持未知。
         house_unlock = None
+        food_unlock = None
         saw_warehouse = False
         want = None if not only_types else set(int(x) for x in only_types)
         for (key, _val), hb in zip(entries, heads):
@@ -1373,6 +1425,8 @@ def _read_inventory_v2(pid, player_self, only_types=None, hotbar_cache=None):
                 saw_warehouse = True
                 if key == BAG_HOME_RES and unlock is not None:
                     house_unlock = unlock
+                if key == BAG_HOME_FOOD and unlock is not None:
+                    food_unlock = unlock
             bags.append({"key": key, "type": typ, "unlock": unlock, "list": lst})
         lists = []
         for bag_row in bags:
@@ -1447,7 +1501,8 @@ def _read_inventory_v2(pid, player_self, only_types=None, hotbar_cache=None):
         # 快读没展开主背包时，不能把只含装备的 count 当成 inventory。
         got = split_bag_items(rows, saw_warehouse=saw_warehouse,
                               unlock_size=unlock_size,
-                              house_unlock_size=house_unlock)
+                              house_unlock_size=house_unlock,
+                              food_unlock_size=food_unlock)
         if want is not None:
             got["partial"] = True
         if not got["items"] and not got["equipped_items"] and not saw_warehouse and want is None:
@@ -1483,7 +1538,8 @@ def _apply_bag_read(out, got, full):
         out["warehouse"] = got.get("warehouse")
     # 仓库容量快照：只有真正读到仓库字典才有值，没读到保持 None（不是 0）。
     for key in ("warehouse_used", "warehouse_capacity",
-                "warehouse_free_slots", "warehouse_log_partial"):
+                "warehouse_free_slots", "warehouse_log_partial",
+                "warehouse_items", "warehouse_food_used", "warehouse_food_capacity"):
         if key in got:
             out[key] = got.get(key)
     if got.get("bag_unlock_size"):

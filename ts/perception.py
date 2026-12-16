@@ -144,6 +144,9 @@ class Perception:
             "warehouse_capacity": st.get("warehouse_capacity"),
             "warehouse_free_slots": st.get("warehouse_free_slots"),
             "warehouse_log_partial": st.get("warehouse_log_partial"),
+            "warehouse_items": st.get("warehouse_items"),
+            "warehouse_food_used": st.get("warehouse_food_used"),
+            "warehouse_food_capacity": st.get("warehouse_food_capacity"),
             "bag_unlock_size": st.get("bag_unlock_size"),
             "bag_free_slots": self._free_slots(inv, items, st.get("bag_unlock_size")),
             "hp": st.get("health", st.get("hp")),
@@ -199,6 +202,9 @@ class Perception:
             "warehouse_capacity": None,
             "warehouse_free_slots": None,
             "warehouse_log_partial": None,
+            "warehouse_items": None,
+            "warehouse_food_used": None,
+            "warehouse_food_capacity": None,
             "bag_unlock_size": None,
             "bag_free_slots": None,
             "hp": None,
@@ -282,6 +288,9 @@ class Perception:
             "warehouse_capacity": None,
             "warehouse_free_slots": None,
             "warehouse_log_partial": None,
+            "warehouse_items": None,
+            "warehouse_food_used": None,
+            "warehouse_food_capacity": None,
             "bag_unlock_size": None,
             "scene_kind": "unknown",
             "zone_id": None,
@@ -294,7 +303,9 @@ class Perception:
         fallback = fallback if isinstance(fallback, dict) else {}
         for key in ("equipped_items", "warehouse", "bag_unlock_size", "hotbar_items",
                     "warehouse_used", "warehouse_capacity",
-                    "warehouse_free_slots", "warehouse_log_partial"):
+                    "warehouse_free_slots", "warehouse_log_partial",
+                    "warehouse_items", "warehouse_food_used",
+                    "warehouse_food_capacity"):
             if isinstance(st, dict) and key in st:
                 snap[key] = st.get(key)
             elif key in fallback:
