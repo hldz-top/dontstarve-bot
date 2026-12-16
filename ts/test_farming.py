@@ -794,7 +794,8 @@ class _FarmWorld(object):
     INTERACT = (1970, 845)
     TOOL = (1904, 660)
     BAG_OPEN = (2100, 330)
-    BAG_CLOSE = (2215, 72)
+    # 跟 farm_run.FALLBACK_XY["bag_close"] 对齐。白 X 中心，不是 panel_close。
+    BAG_CLOSE = (2212, 75)
     EQUIP = (2005, 61)
     FERTILIZE = (2005, 185)
     FERTILIZE_BUCKET = (2005, 85)
@@ -1089,6 +1090,22 @@ class _LazyBagWorld(_FarmWorld):
         return out
 
 
+class _LateHydrateWorld(_FarmWorld):
+    """刚开背包后第一次读明细还是空的，下一帧才水合。"""
+
+    def __init__(self):
+        super(_LateHydrateWorld, self).__init__()
+        self.bag_item_reads = 0
+
+    def snapshot(self, units=True, inventory=False):
+        out = super(_LateHydrateWorld, self).snapshot(units=units, inventory=inventory)
+        if inventory and self.bag_open:
+            self.bag_item_reads += 1
+            if self.bag_item_reads == 1:
+                out["inventory_items"] = []
+        return out
+
+
 def _runner(world, **opts):
     import farm_run
 
@@ -1311,6 +1328,24 @@ class FarmRunMemoryTests(unittest.TestCase):
         self.assertFalse(world.bad_hotbar)
         self.assertTrue(world.nearby[0].get("actions"))
 
+    def test_plant_rereads_late_bag_items_instead_of_need_seeds(self):
+        world = _LateHydrateWorld()
+        world.add({"prefab": None, "actions": [223, 329], "x": 0.0, "z": 0.0})
+        world.add({"prefab": None, "actions": [223, 329], "x": 1.33, "z": 0.0})
+        world.inventory = {"dragonfruit_seeds": 4}
+        world.inventory_items = [{"prefab": "dragonfruit_seeds", "slot": 0, "num": 4}]
+        sleeps = []
+        got = _runner(world, sleep_fn=sleeps.append, settle_s=0.45).plant()
+        self.assertTrue(got["ok"], got)
+        self.assertNotEqual(got["code"], "need_seeds")
+        self.assertEqual(got["details"]["planted"], 2)
+        self.assertFalse(any(
+            row.get("reason") == "need_seeds" for row in got["details"]["failed"]
+        ))
+        self.assertGreaterEqual(world.bag_item_reads, 2)
+        self.assertIn(0.45, sleeps)
+        self.assertIn(_FarmWorld.PLANT, world.taps)
+
     def test_water_refills_at_pond_with_tool_not_interact(self):
         world = _FarmWorld()
         self._tiles(world)
@@ -1485,6 +1520,28 @@ class FarmRunMemoryTests(unittest.TestCase):
         self.assertEqual(farm_run.BAG_ORIGIN, (1591, 216))
         self.assertEqual(farm_run.BAG_STEP, (134, 131))
         self.assertIn("fertilize", farm_run.MODES)
+
+    def test_bag_close_ignores_panel_close_unless_explicit(self):
+        import farm_run
+        self.assertEqual(farm_run.FALLBACK_XY["bag_close"], (2212, 75))
+        self.assertNotIn("bag_close", farm_run.JSON_XY)
+        self.assertEqual(_FarmWorld.BAG_CLOSE, farm_run.FALLBACK_XY["bag_close"])
+        coords = {
+            "panel_close": {"x": 2205, "y": 55, "verified": True},
+            "btn_bag": {"x": 2100, "y": 330, "verified": True},
+            "btn_interact": {"x": 1970, "y": 845, "verified": True},
+        }
+        ui = farm_run.resolve_ui(coords)
+        self.assertEqual(ui["bag_close"], (2212, 75))
+        self.assertEqual(ui["bag_open"], (2100, 330))
+        self.assertNotEqual(ui["bag_close"], (2205, 55))
+        explicit = dict(coords)
+        explicit["bag_close"] = {"x": 2220, "y": 80, "verified": True}
+        self.assertEqual(farm_run.resolve_ui(explicit)["bag_close"], (2220, 80))
+        explicit["bag_close"] = (2212, 90)
+        self.assertEqual(farm_run.resolve_ui(explicit)["bag_close"], (2212, 90))
+        runner = farm_run.FarmRunner(coords=coords, log_fn=lambda _t: None)
+        self.assertEqual(runner.xy("bag_close"), (2212, 75))
 
     def test_ensure_hand_lazy_loads_after_open_bag(self):
         import farm_run
@@ -1883,6 +1940,123 @@ class FarmExperienceTests(unittest.TestCase):
         got = _runner(ripe, interval=45, max_wait=5).watch()
         self.assertEqual(got["code"], "HARVESTED")
         self.assertGreaterEqual(got["details"]["harvested"], 30)
+
+    def test_watch_waters_on_stage_and_stops_before_harvest(self):
+        import farm_run
+        args = farm_run.build_parser().parse_args(
+            ["--mode", "watch", "--stop-before-harvest", "--water-on-stage"],
+        )
+        self.assertEqual(args.mode, "watch")
+        self.assertTrue(args.stop_before_harvest)
+        self.assertTrue(args.water_on_stage)
+        bare_args = farm_run.build_parser().parse_args([])
+        self.assertFalse(bare_args.stop_before_harvest)
+        self.assertFalse(bare_args.water_on_stage)
+        bare = farm_run.FarmRunner(log_fn=lambda _t: None)
+        self.assertFalse(bare.stop_before_harvest)
+        self.assertFalse(bare.water_on_stage)
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "farm_run.py")
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("stop_before_harvest=args.stop_before_harvest", text)
+        self.assertIn("water_on_stage=args.water_on_stage", text)
+
+        world = _FarmWorld()
+        for i in range(6):
+            world.add(_unit(
+                "farm_plant_tomato", [farming.ACTION_TEND_PLANT], x=float(i * 3), z=0.0,
+            ))
+        world.add(_unit(
+            "farm_plant_tomato", [farming.ACTION_HAMMER], x=0.0, z=6.0,
+        ))
+        world.add(_unit("farm_soil_moisture", [], x=40.0, z=40.0))
+        world.equipped = {"hand": {"prefab": "wateringcan", "dur": 80, "left": 80}}
+        world.inventory = {"wateringcan": 1}
+        waters = []
+        harvests = []
+
+        def sleep(seconds):
+            for unit in world.nearby:
+                acts = list(unit.get("actions") or [])
+                pref = str(unit.get("prefab") or "")
+                if not pref.startswith("farm_plant_"):
+                    continue
+                if farming.ACTION_TEND_PLANT in acts or farming.ACTION_HAMMER in acts:
+                    continue
+                unit["actions"] = [farming.ACTION_PICK]
+
+        runner = _runner(
+            world, sleep_fn=sleep, interval=1, max_wait=5,
+            stop_before_harvest=True, water_on_stage=True,
+        )
+        real_water = runner.water
+        real_harvest = runner.harvest
+
+        def water():
+            waters.append(1)
+            return real_water()
+
+        def harvest():
+            harvests.append(1)
+            return real_harvest()
+
+        runner.water = water
+        runner.harvest = harvest
+        got = runner.watch()
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["code"], "MATURE_READY")
+        details = got["details"]
+        for key in ("mature", "giant", "plants", "tended", "elapsed", "rounds"):
+            self.assertIn(key, details)
+        self.assertEqual(details["giant"], 1)
+        self.assertEqual(details["mature"], 6)
+        self.assertEqual(details["plants"], 7)
+        self.assertEqual(details["mature"] + details["giant"], details["plants"])
+        self.assertEqual(details["tended"], 6)
+        self.assertGreaterEqual(len(waters), 1)
+        self.assertEqual(harvests, [])
+        self.assertTrue(world.watered)
+        self.assertIn(_FarmWorld.TOOL, world.taps)
+        self.assertTrue(any(
+            farming.ACTION_PICK in (u.get("actions") or []) for u in world.nearby
+        ))
+        self.assertTrue(any(
+            farming.ACTION_HAMMER in (u.get("actions") or []) for u in world.nearby
+        ))
+        self.assertFalse(any(farming.is_farm_drop(u) for u in world.nearby))
+
+        quiet = _FarmWorld()
+        for i in range(5):
+            quiet.add(_unit(
+                "farm_plant_tomato", [farming.ACTION_TEND_PLANT], x=float(i * 3), z=0.0,
+            ))
+        quiet.add(_unit("farm_soil_moisture", [], x=40.0, z=40.0))
+        quiet.equipped = {"hand": {"prefab": "wateringcan", "dur": 80, "left": 80}}
+        quiet.inventory = {"wateringcan": 1}
+        skipped = []
+
+        def quiet_sleep(_seconds):
+            for unit in quiet.nearby:
+                acts = list(unit.get("actions") or [])
+                pref = str(unit.get("prefab") or "")
+                if pref.startswith("farm_plant_") and farming.ACTION_TEND_PLANT not in acts:
+                    unit["actions"] = [farming.ACTION_PICK]
+
+        quiet_runner = _runner(
+            quiet, sleep_fn=quiet_sleep, interval=1, max_wait=5,
+            stop_before_harvest=True, water_on_stage=True,
+        )
+        real_quiet_water = quiet_runner.water
+
+        def quiet_water():
+            skipped.append(1)
+            return real_quiet_water()
+
+        quiet_runner.water = quiet_water
+        held = quiet_runner.watch()
+        self.assertEqual(held["code"], "MATURE_READY")
+        self.assertEqual(skipped, [])
+        self.assertEqual(quiet.watered, [])
 
 
 class _TransplantWorld(_FarmWorld):

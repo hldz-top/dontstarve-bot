@@ -6,7 +6,7 @@
 
   交互/收割/拾取/对话       (1970, 845)
   工具键（锄/壶/池塘打水）  (1904, 660)
-  背包开 (2100, 330)  关 (2215, 72)
+  背包开 (2100, 330)  关 (2212, 75) 白 X，不是 panel_close 红 X
   栽种/催长剂/堆肥（第 2 颗）(2005, 185)   装备（第 1 颗）(2005, 61)
   便便桶 fertilizer 单格不可堆叠，施肥按钮在 (2005, 85)，不走 185
   背包格 origin=(1591, 216) step=(134, 131) 5 列，slot 0..19
@@ -32,7 +32,8 @@ FALLBACK_XY = {
     "interact": (1970, 845),
     "tool": (1904, 660),
     "bag_open": (2100, 330),
-    "bag_close": (2215, 72),
+    # 背包白 X 中心。panel_close (2205, 55) 是地图/任务红 X，点上去关不掉包。
+    "bag_close": (2212, 75),
     "plant": (2005, 185),
     "equip": (2005, 61),
     "fertilize": (2005, 185),
@@ -40,10 +41,10 @@ FALLBACK_XY = {
     "fertilize_bucket": (2005, 85),
 }
 # 只拿已验证的世界按钮。装备兜底 (2005, 61) 与 bag_menu_equip 一致。
+# bag_close 不映射 panel_close。显式传入 bag_close 仍走 resolve_ui 的 explicit 覆盖。
 JSON_XY = {
     "interact": "btn_interact",
     "bag_open": "btn_bag",
-    "bag_close": "panel_close",
 }
 BAG_ORIGIN = (1591, 216)
 BAG_STEP = (134, 131)
@@ -108,7 +109,10 @@ def _xy_of(coords, key):
 
 
 def resolve_ui(coords=None):
-    """交互/背包开关优先 coords.json。工具键、栽种、装备用实机兜底。"""
+    """交互和开背包优先 coords.json。关背包用白 X 兜底，不借用 panel_close。
+
+    调用方显式传入 bag_close 才覆盖兜底。工具键、栽种、装备用实机兜底。
+    """
     out = dict(FALLBACK_XY)
     explicit = {name: _xy_of(coords, name) for name in FALLBACK_XY}
     for name, key in JSON_XY.items():
@@ -304,7 +308,8 @@ class FarmRunner(object):
                  axis="z", primary="dragonfruit", secondary="tomato",
                  verbose=False, settle_s=0.0, row_tol=0.55,
                  formula_per_tile=1, compost_per_tile=1, manure_per_tile=1,
-                 interval=45, max_wait=3600, pattern="1to1"):
+                 interval=45, max_wait=3600, pattern="1to1",
+                 stop_before_harvest=False, water_on_stage=False):
         self.read_fn = read_fn
         self.tap_fn = tap_fn
         self.move_skill = move_skill
@@ -344,6 +349,8 @@ class FarmRunner(object):
             self.max_wait = 3600.0
         if self.max_wait < 0:
             self.max_wait = 3600.0
+        self.stop_before_harvest = bool(stop_before_harvest)
+        self.water_on_stage = bool(water_on_stage)
         self.ui = resolve_ui(coords)
         origin = _xy_of(coords, "bag_origin") if coords is not None else None
         step = _xy_of(coords, "bag_step") if coords is not None else None
@@ -1048,6 +1055,11 @@ class FarmRunner(object):
         self.open_bag()
         snap = self.read(units=False, inventory=True)
         item = find_bag_item(snap, seed)
+        # 刚开包时明细偶发还没水合，空读会把整类种子判没并跳过后面所有坑。
+        if (item is None or count_prefab(snap, seed) <= 0) and not self.dry_run:
+            self._pause()
+            snap = self.read(units=False, inventory=True)
+            item = find_bag_item(snap, seed)
         if item is None or count_prefab(snap, seed) <= 0:
             self.close_bag()
             return False, "need_seeds"
@@ -1383,7 +1395,9 @@ class FarmRunner(object):
     def watch(self):
         """守望成熟。有 273 立刻照料；全部成熟或成熟 >= 30 立刻收割。
 
-        dry_run 只读一轮就返回，不睡满 max_wait。
+        water_on_stage 时，一轮待对话 >= 6（阶段切换）照料后再浇一次。
+        stop_before_harvest 时成熟只回报 MATURE_READY，不收割。
+        巨型作物算进成熟数。dry_run 只读一轮就返回，不睡满 max_wait。
         """
         elapsed = 0.0
         rounds = 0
@@ -1401,9 +1415,11 @@ class FarmRunner(object):
             plants = [u for u in units if farming.is_farm_plant(u)]
             talks = [u for u in plants if farming.needs_tend_talk(u)]
             mature = [u for u in plants if farming.is_mature_crop(u)]
+            giant = [u for u in plants if farming.is_giant_crop(u)]
+            ready_count = len(mature) + len(giant)
             self._v(
-                "[farm] watch plants=%d tend=%d mature=%d elapsed=%.0f"
-                % (len(plants), len(talks), len(mature), elapsed)
+                "[farm] watch plants=%d tend=%d mature=%d giant=%d elapsed=%.0f"
+                % (len(plants), len(talks), len(mature), len(giant), elapsed)
             )
             if talks:
                 got = self.tend()
@@ -1413,6 +1429,9 @@ class FarmRunner(object):
                         False, "READ_FAILED", got.get("reason"), mode="watch",
                         elapsed=elapsed, tended=tended, rounds=rounds,
                     )
+                # 用照料前的对话数判断阶段切换，清完再浇就来不及。
+                if self.water_on_stage and len(talks) >= 6:
+                    self.water()
                 if self.dry_run:
                     return self._result(
                         True, "WATCHING",
@@ -1432,16 +1451,29 @@ class FarmRunner(object):
                             plants=len(plants), tended=tended, elapsed=elapsed,
                         )
                 continue
-            ready = len(mature) > 0 and (
-                len(mature) >= len(plants) or len(mature) >= 30
+            ready = ready_count > 0 and (
+                ready_count >= len(plants) or ready_count >= 30
             )
             if ready:
+                if self.stop_before_harvest:
+                    return self._result(
+                        True, "MATURE_READY",
+                        "守望成熟待收，成熟 %d + 巨型 %d / 植株 %d" % (
+                            len(mature), len(giant), len(plants),
+                        ),
+                        mode="watch",
+                        mature=len(mature), giant=len(giant), plants=len(plants),
+                        tended=tended, elapsed=elapsed, rounds=rounds,
+                    )
                 got = self.harvest()
                 ok = True if self.dry_run else bool(got.get("ok"))
                 return self._result(
                     ok, "HARVESTED",
-                    "守望收割，成熟 %d / 植株 %d" % (len(mature), len(plants)),
-                    mode="watch", mature=len(mature), plants=len(plants),
+                    "守望收割，成熟 %d + 巨型 %d / 植株 %d" % (
+                        len(mature), len(giant), len(plants),
+                    ),
+                    mode="watch", mature=len(mature), giant=len(giant),
+                    plants=len(plants),
                     tended=tended, elapsed=elapsed, rounds=rounds,
                     harvested=(got.get("details") or {}).get("harvested"),
                     picked=(got.get("details") or {}).get("picked"),
@@ -1529,6 +1561,14 @@ def build_parser():
         "--max-wait", type=float, default=3600,
         help="watch 模式最长等待秒，默认 3600",
     )
+    parser.add_argument(
+        "--stop-before-harvest", action="store_true",
+        help="watch 成熟后停手，不收割，方便先拍全熟成果",
+    )
+    parser.add_argument(
+        "--water-on-stage", action="store_true",
+        help="watch 一轮待对话 >= 6（阶段切换）时，照料后再浇一次水",
+    )
     parser.add_argument("--verbose", action="store_true")
     return parser
 
@@ -1548,6 +1588,8 @@ def main(argv=None):
         manure_per_tile=args.manure_per_tile,
         interval=args.interval,
         max_wait=args.max_wait,
+        stop_before_harvest=args.stop_before_harvest,
+        water_on_stage=args.water_on_stage,
     )
     result = runner.run(args.mode)
     return 0 if result.get("ok") else 1
