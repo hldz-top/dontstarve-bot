@@ -239,6 +239,13 @@ DEFAULT_FORAGE_QUOTA = {
     "dug_berrybush": 2,
     "poop": 6,
 }
+# 沙盒挖苗的标准配额。浆果三种 dug_* 都记在 dug_berrybush 这一格上。
+TRANSPLANT_TARGET_QUOTA = {
+    "dug_grass": 40,
+    "dug_sapling": 40,
+    "dug_berrybush": 40,
+}
+TRANSPLANT_KINDS = ("dug_sapling", "dug_grass", "dug_berrybush")
 _HOME_MAINTAIN_OPS = (
     "clear_weeds",
     "tend_talk",
@@ -592,6 +599,43 @@ def is_harvestable_transplant(unit):
     return _transplant_kind(_prefab(unit)) is not None and ACTION_PICK in _action_set(unit)
 
 
+def transplant_dug_kind(prefab):
+    """背包/仓库里的挖苗归到 40 配额键。其它 prefab 返回 None。
+
+    dug_berrybush / dug_berrybush2 / dug_berrybush_juicy 都算 dug_berrybush。
+    """
+    pref = str(prefab or "")
+    if not pref:
+        return None
+    if pref == "dug_grass" or pref.startswith("dug_grass_"):
+        return "dug_grass"
+    if pref == "dug_sapling" or pref.startswith("dug_sapling_"):
+        return "dug_sapling"
+    if (
+        pref in ("dug_berrybush", "dug_berrybush2", "dug_berrybush_juicy")
+        or pref.startswith("dug_berrybush")
+    ):
+        return "dug_berrybush"
+    return None
+
+
+def transplant_source_kind(prefab):
+    """地上的草、树枝苗、浆果丛对应哪一类挖苗。dug_* 本身不是源。"""
+    pref = str(prefab or "")
+    if not pref or pref.startswith("dug_") or pref.startswith("cut"):
+        return None
+    if pref == "grass" or pref.startswith("grass_"):
+        return "dug_grass"
+    if pref in ("sapling", "sapling_moon") or pref.startswith("sapling_"):
+        return "dug_sapling"
+    if (
+        pref in ("berrybush", "berrybush2", "berrybush_juicy")
+        or pref.startswith("berrybush")
+    ):
+        return "dug_berrybush"
+    return None
+
+
 def is_beefalo(unit):
     return _prefab(unit) == "beefalo_build"
 
@@ -850,6 +894,126 @@ def assign_alternating_rows(pits, primary="dragonfruit", secondary="tomato",
                 "z": point[1],
             })
     return plan
+
+
+def _grid_origin(origin):
+    point = _xz(origin)
+    if point is not None:
+        return point
+    if isinstance(origin, (list, tuple)) and len(origin) >= 2:
+        return _xz(origin)
+    return None
+
+
+def _obstacle_points(obstacles):
+    points = []
+    for item in obstacles or []:
+        point = _xz(item)
+        if point is not None:
+            points.append(point)
+    return points
+
+
+def plan_transplant_grid(origin, rows=5, cols=8, spacing=1.5, obstacles=None,
+                         obstacle_radius=1.15, skip_blocked=False):
+    """从 origin 铺 rows×cols 等距格，默认 5×8=40。
+
+    偶数行从左到右，奇数行从右到左，少折返。
+    距离任一障碍 <= obstacle_radius 的格 blocked=True。
+    skip_blocked 为真时这些格不进返回列表。
+    """
+    point = _grid_origin(origin)
+    if point is None:
+        return []
+    ox, oz = point
+    try:
+        row_n = max(0, int(rows))
+    except (TypeError, ValueError):
+        row_n = 5
+    try:
+        col_n = max(0, int(cols))
+    except (TypeError, ValueError):
+        col_n = 8
+    try:
+        step = float(spacing)
+    except (TypeError, ValueError):
+        step = 1.5
+    try:
+        radius = float(obstacle_radius)
+    except (TypeError, ValueError):
+        radius = 1.15
+    blocked_pts = _obstacle_points(obstacles)
+    planned = []
+    for row_i in range(row_n):
+        cols_iter = range(col_n) if row_i % 2 == 0 else range(col_n - 1, -1, -1)
+        for col_i in cols_iter:
+            x = ox + col_i * step
+            z = oz + row_i * step
+            blocked = False
+            for obs in blocked_pts:
+                dist = _dist_xz((x, z), obs)
+                if dist is not None and dist <= radius:
+                    blocked = True
+                    break
+            if blocked and skip_blocked:
+                continue
+            planned.append({
+                "row": row_i,
+                "col": col_i,
+                "x": x,
+                "z": z,
+                "blocked": blocked,
+            })
+    return planned
+
+
+def plan_three_transplant_zones(origin, rows=5, cols=8, spacing=1.5, zone_gap=3.0,
+                                obstacles=None, layout="horizontal",
+                                obstacle_radius=1.15, skip_blocked=False):
+    """树枝、草、浆果三块对齐矩阵。区与区之间留 zone_gap 通道，不重叠。
+
+    layout=horizontal 沿 X 并排；vertical 沿 Z 纵排。
+    顺序固定：dug_sapling、dug_grass、dug_berrybush。
+    """
+    point = _grid_origin(origin)
+    if point is None:
+        return {}
+    try:
+        gap = float(zone_gap)
+    except (TypeError, ValueError):
+        gap = 3.0
+    try:
+        step = float(spacing)
+    except (TypeError, ValueError):
+        step = 1.5
+    try:
+        row_n = max(0, int(rows))
+    except (TypeError, ValueError):
+        row_n = 5
+    try:
+        col_n = max(0, int(cols))
+    except (TypeError, ValueError):
+        col_n = 8
+    span_x = max(0, col_n - 1) * step
+    span_z = max(0, row_n - 1) * step
+    vertical = str(layout or "horizontal").strip().lower() in (
+        "vertical", "v", "column", "z",
+    )
+    zones = {}
+    for index, kind in enumerate(TRANSPLANT_KINDS):
+        if vertical:
+            origin_i = (point[0], point[1] + index * (span_z + gap))
+        else:
+            origin_i = (point[0] + index * (span_x + gap), point[1])
+        cells = plan_transplant_grid(
+            origin_i, rows=row_n, cols=col_n, spacing=step,
+            obstacles=obstacles, obstacle_radius=obstacle_radius,
+            skip_blocked=skip_blocked,
+        )
+        for cell in cells:
+            cell["kind"] = kind
+        zones[kind] = cells
+    return zones
 
 
 def _slots_alternating_rows(planted, primary, secondary, row_width=6):
