@@ -795,10 +795,12 @@ class _FarmWorld(object):
     TOOL = (1904, 660)
     BAG_OPEN = (2100, 330)
     BAG_CLOSE = (2215, 72)
-    EQUIP = (2005, 115)
-    FERTILIZE = (2005, 115)
+    EQUIP = (2005, 61)
+    FERTILIZE = (2005, 185)
     PLANT = (2005, 185)
     MENU = EQUIP
+    BAG_ORIGIN = (1591, 216)
+    BAG_STEP = (134, 131)
     HOTBAR = (748, 980)
     FERTILIZER_PREFABS = frozenset({
         "soil_amender_fermented", "soil_amender_high", "soil_amender_med",
@@ -897,10 +899,10 @@ class _FarmWorld(object):
         if xy == self.BAG_OPEN:
             self.bag_open = True
             return
-            if xy == self.BAG_CLOSE:
-                self.bag_open = False
-                self.selected_slot = None
-                return
+        if xy == self.BAG_CLOSE:
+            self.bag_open = False
+            self.selected_slot = None
+            return
         if xy == self.INTERACT:
             self._interact()
             return
@@ -918,9 +920,13 @@ class _FarmWorld(object):
                 self._menu(xy)
 
     def _slot_at(self, xy):
-        col = int(round((xy[0] - 1600) / 130.0))
-        row = int(round((xy[1] - 225) / 130.0))
-        if 0 <= col < 5 and 0 <= row < 4 and abs(xy[0] - (1600 + col * 130)) < 2:
+        col = int(round((xy[0] - self.BAG_ORIGIN[0]) / float(self.BAG_STEP[0])))
+        row = int(round((xy[1] - self.BAG_ORIGIN[1]) / float(self.BAG_STEP[1])))
+        if (
+            0 <= col < 5 and 0 <= row < 4
+            and abs(xy[0] - (self.BAG_ORIGIN[0] + col * self.BAG_STEP[0])) < 2
+            and abs(xy[1] - (self.BAG_ORIGIN[1] + row * self.BAG_STEP[1])) < 2
+        ):
             return row * 5 + col
         return None
 
@@ -942,13 +948,6 @@ class _FarmWorld(object):
         )
         if drop is not None:
             self.nearby.remove(drop)
-            return
-        debris = self._near(
-            lambda u: u.get("prefab") == "farm_soil_debris" and 11 in (u.get("actions") or []),
-            1.5,
-        )
-        if debris is not None:
-            self.nearby.remove(debris)
             return
         talk = self._near(
             lambda u: str(u.get("prefab") or "").startswith("farm_plant_") and 273 in (u.get("actions") or []),
@@ -974,6 +973,17 @@ class _FarmWorld(object):
                 hand["left"] = 80
                 return
             self.watered.append((round(self.position[0], 2), round(self.position[2], 2)))
+            return
+        if pref == "shovel":
+            debris = self._near(
+                lambda u: u.get("prefab") == "farm_soil_debris"
+                and 11 in (u.get("actions") or []),
+                1.5,
+            )
+            if debris is not None:
+                self.nearby.remove(debris)
+                if hand.get("dur") is not None:
+                    hand["dur"] = max(0, hand["dur"] - 1)
 
     def _dig(self):
         for unit in self.nearby:
@@ -997,17 +1007,20 @@ class _FarmWorld(object):
             return
         pref = item.get("prefab")
         if xy == self.EQUIP:
-            if pref in ("farm_hoe", "wateringcan", "premiumwateringcan"):
+            if pref in ("farm_hoe", "wateringcan", "premiumwateringcan", "shovel"):
                 self.equipped = {"hand": {
                     "prefab": pref,
                     "dur": item.get("dur", item.get("left", 20)),
                     "left": item.get("left", item.get("dur", 20)),
                 }}
                 return
-            if pref in self.FERTILIZER_PREFABS:
-                self._apply_fertilizer(item, pref)
             return
         if xy != self.PLANT:
+            return
+        if pref in self.FERTILIZER_PREFABS:
+            self._apply_fertilizer(item, pref)
+            self.bag_open = False
+            self.selected_slot = None
             return
         if not str(pref or "").endswith("_seeds") and pref != "seeds":
             return
@@ -1032,8 +1045,10 @@ class _FarmWorld(object):
         self._commit_fertilizer(item, pref)
 
     def _commit_fertilizer(self, item, pref):
+        import farm_run
+        durable = pref in farm_run.DURABILITY_FERTILIZERS
         dur = item.get("dur", item.get("left"))
-        if dur is not None:
+        if durable and dur is not None:
             after = max(0, int(dur) - 1)
             if "dur" in item:
                 item["dur"] = after
@@ -1137,12 +1152,18 @@ class FarmRunMemoryTests(unittest.TestCase):
         world.add({"prefab": "dragonfruit", "actions": [9], "x": 1.2, "z": 1.1})
         world.add(_unit("farm_soil_debris", [11], x=5.0, z=1.0))
         world.add({"prefab": "farm_soil_debris", "actions": [], "x": 6.0, "z": 1.0})
+        world.inventory = {"shovel": 1}
+        world.inventory_items = [
+            {"prefab": "shovel", "slot": 0, "num": 1, "dur": 20, "left": 20},
+        ]
         runner = _runner(world)
         harvested = runner.harvest()
         self.assertTrue(harvested["ok"], harvested["reason"])
         self.assertEqual(harvested["details"]["mature_left"], 0)
         self.assertEqual(harvested["details"]["drops_left"], 0)
         self.assertFalse(any(8 in (u.get("actions") or []) for u in world.nearby))
+        self.assertIn(_FarmWorld.INTERACT, world.taps)
+        world.taps = []
         cleared = runner.clear()
         self.assertTrue(cleared["ok"], cleared["reason"])
         self.assertFalse(any(
@@ -1150,10 +1171,25 @@ class FarmRunMemoryTests(unittest.TestCase):
             for u in world.nearby
         ))
         self.assertTrue(any(u.get("prefab") == "farm_soil_debris" for u in world.nearby))
-        self.assertIn(_FarmWorld.INTERACT, world.taps)
+        self.assertEqual(world.equipped["hand"]["prefab"], "shovel")
+        self.assertIn(_FarmWorld.TOOL, world.taps)
+        self.assertNotIn(_FarmWorld.INTERACT, world.taps)
+        self.assertIn(_FarmWorld.EQUIP, world.taps)
+        self.assertLess(world.taps.index(_FarmWorld.EQUIP), world.taps.index(_FarmWorld.TOOL))
         self.assertNotIn(_FarmWorld.HOTBAR, world.taps)
         self.assertFalse(world.bad_hotbar)
         self.assertTrue(any(step.get("kind") == "harvest" for step in runner.trace))
+        self.assertTrue(any(step.get("kind") == "clear" for step in runner.trace))
+
+    def test_clear_without_shovel_returns_need_shovel(self):
+        world = _FarmWorld()
+        world.add(_unit("farm_soil_debris", [11], x=1.0, z=1.0))
+        got = _runner(world).clear()
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["code"], "need_shovel")
+        self.assertTrue(any(u.get("prefab") == "farm_soil_debris" for u in world.nearby))
+        self.assertNotIn(_FarmWorld.TOOL, world.taps)
+        self.assertNotIn(_FarmWorld.INTERACT, world.taps)
 
     def test_till_equips_hoe_from_memory_slot_and_grows_pits(self):
         world = _FarmWorld()
@@ -1173,11 +1209,11 @@ class FarmRunMemoryTests(unittest.TestCase):
         report = farming.tile_pit_report(world.nearby, 10.0, 10.0)
         self.assertEqual(report["empty"], 9)
         self.assertEqual(world.equipped["hand"]["prefab"], "farm_hoe")
-        self.assertIn((1600 + 2 * 130, 225), world.taps)
+        self.assertIn((1591 + 2 * 134, 216), world.taps)
         self.assertIn(_FarmWorld.MENU, world.taps)
         self.assertIn(_FarmWorld.TOOL, world.taps)
         self.assertNotIn(_FarmWorld.HOTBAR, world.taps)
-        self.assertLess(world.taps.index((1860, 225)), world.taps.index(_FarmWorld.MENU))
+        self.assertLess(world.taps.index((1859, 216)), world.taps.index(_FarmWorld.MENU))
         self.assertLess(world.taps.index(_FarmWorld.MENU), world.taps.index(_FarmWorld.TOOL))
 
     def test_till_need_hoe_when_missing_or_exhausted(self):
@@ -1228,11 +1264,11 @@ class FarmRunMemoryTests(unittest.TestCase):
                 self.assertEqual(farming.crop_name_of(pit), "tomato")
         slot_taps = [xy for xy in world.taps if xy[1] < 900 and xy[0] >= 1600 and xy != _FarmWorld.MENU
                      and xy not in (_FarmWorld.BAG_OPEN, _FarmWorld.BAG_CLOSE, _FarmWorld.INTERACT, _FarmWorld.TOOL)]
-        self.assertIn((1990, 225), world.taps)
-        self.assertIn((1860, 485), world.taps)
-        self.assertIn((1990, 355), world.taps)
-        self.assertLess(world.taps.index((1990, 225)), world.taps.index((1860, 485)))
-        self.assertLess(world.taps.index((1860, 485)), world.taps.index((1990, 355)))
+        self.assertIn((1993, 216), world.taps)
+        self.assertIn((1859, 478), world.taps)
+        self.assertIn((1993, 347), world.taps)
+        self.assertLess(world.taps.index((1993, 216)), world.taps.index((1859, 478)))
+        self.assertLess(world.taps.index((1859, 478)), world.taps.index((1993, 347)))
         self.assertNotIn(_FarmWorld.HOTBAR, world.taps)
         self.assertFalse(world.bad_hotbar)
         self.assertTrue(all(step.get("y", 0) < 900 for step in runner.trace if step.get("op") == "tap"))
@@ -1325,13 +1361,16 @@ class FarmRunMemoryTests(unittest.TestCase):
         world.add({"prefab": None, "actions": [329], "x": 30.0, "z": 31.33})
         world.inventory = {
             "dragonfruit_seeds": 2, "tomato_seeds": 2, "wateringcan": 1,
-            "farm_hoe": 1, "soil_amender_fermented": 4, "compost": 4,
+            "farm_hoe": 1, "shovel": 1,
+            "soil_amender_fermented": 4, "compost": 4,
             "fertilizer": 4,
         }
         world.inventory_items = [
+            {"prefab": "shovel", "slot": 0, "num": 1, "dur": 20, "left": 20},
             {"prefab": "dragonfruit_seeds", "slot": 3, "num": 2},
             {"prefab": "tomato_seeds", "slot": 8, "num": 2},
             {"prefab": "farm_hoe", "slot": 1, "num": 1, "dur": 20, "left": 20},
+            {"prefab": "wateringcan", "slot": 4, "num": 1, "dur": 40, "left": 40},
             {"prefab": "soil_amender_fermented", "slot": 5, "num": 4},
             {"prefab": "compost", "slot": 6, "num": 4},
             {"prefab": "fertilizer", "slot": 7, "num": 4},
@@ -1375,8 +1414,10 @@ class FarmRunMemoryTests(unittest.TestCase):
     def test_fallback_bag_menu_coords_split_plant_and_equip(self):
         import farm_run
         self.assertEqual(farm_run.FALLBACK_XY["plant"], (2005, 185))
-        self.assertEqual(farm_run.FALLBACK_XY["equip"], (2005, 115))
-        self.assertEqual(farm_run.FALLBACK_XY["fertilize"], (2005, 115))
+        self.assertEqual(farm_run.FALLBACK_XY["equip"], (2005, 61))
+        self.assertEqual(farm_run.FALLBACK_XY["fertilize"], (2005, 185))
+        self.assertEqual(farm_run.BAG_ORIGIN, (1591, 216))
+        self.assertEqual(farm_run.BAG_STEP, (134, 131))
         self.assertIn("fertilize", farm_run.MODES)
 
     def test_ensure_hand_lazy_loads_after_open_bag(self):
@@ -1395,7 +1436,7 @@ class FarmRunMemoryTests(unittest.TestCase):
         self.assertTrue(got["ok"], got["reason"])
         self.assertEqual(world.equipped["hand"]["prefab"], "farm_hoe")
         self.assertIn(_FarmWorld.BAG_OPEN, world.taps)
-        self.assertIn((1600 + 4 * 130, 225), world.taps)
+        self.assertIn((1591 + 4 * 134, 216), world.taps)
         self.assertIn(_FarmWorld.EQUIP, world.taps)
         self.assertIn(_FarmWorld.BAG_CLOSE, world.taps)
         self.assertFalse(world.bad_hotbar)
@@ -1435,14 +1476,41 @@ class FarmRunMemoryTests(unittest.TestCase):
         self.assertEqual(prefs.count("compost"), 4)
         self.assertEqual(prefs.count("fertilizer"), 4)
         self.assertNotIn(_FarmWorld.HOTBAR, world.taps)
-        self.assertNotIn(_FarmWorld.PLANT, world.taps)
+        self.assertIn(_FarmWorld.FERTILIZE, world.taps)
+        self.assertFalse(any(step.get("kind") == "plant" for step in runner.trace))
         self.assertFalse(world.bad_hotbar)
-        self.assertIn((1600, 225), world.taps)
-        self.assertIn((1730, 225), world.taps)
-        self.assertIn((1860, 225), world.taps)
+        self.assertIn((1591, 216), world.taps)
+        self.assertIn((1725, 216), world.taps)
+        self.assertIn((1859, 216), world.taps)
+        self.assertNotIn(_FarmWorld.BAG_CLOSE, world.taps)
         walks = [step for step in runner.trace if step.get("op") == "walk"]
         self.assertEqual(len(walks), 4)
         self.assertTrue(all(step.get("arrive") == 0.8 for step in walks))
+
+    def test_fertilize_stackable_compost_with_left_zero(self):
+        world = _FarmWorld()
+        world.add(_unit("farm_soil_moisture", [], x=10.0, z=10.0))
+        world.add({"prefab": None, "actions": [114, 196, 222], "x": 10.0, "z": 10.0})
+        world.inventory = {"compost": 20}
+        world.inventory_items = [
+            {"prefab": "compost", "slot": 1, "num": 20, "left": 0},
+        ]
+        runner = _runner(
+            world, formula_per_tile=0, compost_per_tile=1, manure_per_tile=0,
+        )
+        got = runner.fertilize()
+        self.assertTrue(got["ok"], got["reason"])
+        self.assertEqual(
+            got["details"]["applied"],
+            {"formula": 0, "compost": 1, "manure": 0},
+        )
+        self.assertEqual(world.inventory_items[0]["left"], 0)
+        self.assertEqual(world.inventory_items[0]["num"], 19)
+        self.assertEqual(len(world.fertilized), 1)
+        self.assertEqual(world.fertilized[0][2], "compost")
+        self.assertNotIn(_FarmWorld.BAG_CLOSE, world.taps)
+        self.assertNotIn(_FarmWorld.HOTBAR, world.taps)
+        self.assertFalse(world.bad_hotbar)
 
     def test_fertilize_missing_reports_need_fertilizer_and_keeps_going(self):
         world = _FarmWorld()

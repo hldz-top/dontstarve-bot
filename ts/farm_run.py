@@ -4,11 +4,12 @@
 实机按钮按 2400×1080。coords.json 里已验证的交互/背包开关优先，
 缺的用下面这组兜底（种子第一颗是“吃”，栽种在第二颗；工具/肥料第一颗就是装备/施肥）：
 
-  交互/收割/拾取/对话/清杂  (1970, 845)
+  交互/收割/拾取/对话       (1970, 845)
   工具键（锄/壶/池塘打水）  (1904, 660)
   背包开 (2100, 330)  关 (2215, 72)
-  栽种（第 2 颗）(2005, 185)   装备/施肥（第 1 颗）(2005, 115)
-  背包格 origin=(1600, 225) step=(130, 130) 5 列，slot 0..19
+  栽种/施肥（第 2 颗）(2005, 185)   装备（第 1 颗）(2005, 61)
+  背包格 origin=(1591, 216) step=(134, 131) 5 列，slot 0..19
+  清杂 farm_soil_debris 必须先装备 shovel，再走近点工具键（点交互无效）。
   池塘兜底 (20.5, 0.8)。池塘边只点工具键，禁止点交互，免得误开破路灯维修。
 
 read_fn / tap_fn / move_skill 都可注入。真机路径才碰 gamestate_fast 和 adb。
@@ -31,17 +32,17 @@ FALLBACK_XY = {
     "bag_open": (2100, 330),
     "bag_close": (2215, 72),
     "plant": (2005, 185),
-    "equip": (2005, 115),
-    "fertilize": (2005, 115),
+    "equip": (2005, 61),
+    "fertilize": (2005, 185),
 }
-# 只拿已验证的世界按钮。bag_menu_equip 是另一颗 (2005, 61)，不能拿来当栽种/装备。
+# 只拿已验证的世界按钮。装备兜底 (2005, 61) 与 bag_menu_equip 一致。
 JSON_XY = {
     "interact": "btn_interact",
     "bag_open": "btn_bag",
     "bag_close": "panel_close",
 }
-BAG_ORIGIN = (1600, 225)
-BAG_STEP = (130, 130)
+BAG_ORIGIN = (1591, 216)
+BAG_STEP = (134, 131)
 BAG_COLS = 5
 BAG_SLOTS = 20
 HOTBAR_Y_MIN = 900
@@ -53,6 +54,11 @@ FORMULA_PREFABS = (
     "soil_amender_fermented", "soil_amender_high", "soil_amender_med",
     "soil_amender_low", "spoiled_fish", "spoiled_fish_small",
 )
+# 有耐久字段的肥料；其余可堆叠肥料内存里 left=0 是正常的，只看 num。
+DURABILITY_FERTILIZERS = frozenset({
+    "soil_amender_fermented", "soil_amender_high", "soil_amender_med",
+    "soil_amender_low", "fertilizer",
+})
 COMPOST_PREFABS = ("compostwrap", "compost", "spoiled_food")
 MANURE_PREFABS = ("fertilizer", "poop", "guano")
 FERTILIZER_GROUPS = (
@@ -192,10 +198,11 @@ def count_prefab(snap, prefab):
 
 
 def find_fertilizer_item(snap, prefabs):
-    """按优先级找一个还有余量（数量>0 且耐久未耗尽）的肥料格。"""
+    """按优先级找一个还有余量的肥料格。可堆叠肥料忽略 left=0，只看 num。"""
     items = snap.get("inventory_items") if isinstance(snap, dict) else None
     for prefab in prefabs or ():
         best = None
+        durable = prefab in DURABILITY_FERTILIZERS
         for it in items or []:
             if not isinstance(it, dict) or it.get("prefab") != prefab:
                 continue
@@ -204,9 +211,9 @@ def find_fertilizer_item(snap, prefabs):
             if slot is None or num <= 0:
                 continue
             dur = _dur(it)
-            if dur is not None and dur <= 0:
+            if durable and dur is not None and dur <= 0:
                 continue
-            rank = (dur if dur is not None else -1.0, num, -slot)
+            rank = (dur if durable and dur is not None else -1.0, num, -slot)
             if best is None or rank > best[0]:
                 best = (rank, it)
         if best is not None:
@@ -581,8 +588,9 @@ class FarmRunner(object):
             tools=tools, seeds=seeds,
         )
 
-    def _act_near(self, picker, arrive, limit, kind, cap=80):
-        """走近并点交互。picker(units) 给出这一轮要处理的实体。"""
+    def _act_near(self, picker, arrive, limit, kind, cap=80,
+                  tap_name="interact", confirm_polls=1):
+        """走近并点交互/工具键。picker(units) 给出这一轮要处理的实体。"""
         done = 0
         skipped = []
         fails = {}
@@ -608,7 +616,7 @@ class FarmRunner(object):
             if not self._approach(point[0], point[1], arrive, limit):
                 fails[key] = fails.get(key, 0) + 1
                 continue
-            tapped = self.tap(self.xy("interact"), kind)
+            tapped = self.tap(self.xy(tap_name), kind)
             if not tapped.get("ok"):
                 fails[key] = fails.get(key, 0) + 1
                 continue
@@ -616,10 +624,21 @@ class FarmRunner(object):
             if self.dry_run:
                 fails[key] = 2
                 continue
-            snap, units = self._read_world(inventory=False)
-            if units is None:
+            polls = max(1, int(confirm_polls or 1))
+            still = None
+            read_failed = False
+            for poll in range(polls):
+                snap, units = self._read_world(inventory=False)
+                if units is None:
+                    read_failed = True
+                    break
+                still = [u for u in picker(units) if _same_unit(u, target)]
+                if not still:
+                    break
+                if poll < polls - 1:
+                    self._pause()
+            if read_failed:
                 return done, skipped, "READ_FAILED"
-            still = [u for u in picker(units) if _same_unit(u, target)]
             if still:
                 fails[key] = fails.get(key, 0) + 1
         return done, skipped, None
@@ -660,7 +679,24 @@ class FarmRunner(object):
         def debris(units):
             return [u for u in units if farming.is_clearable_debris(u)]
 
-        cleared, skipped, err = self._act_near(debris, 1.2, DEBRIS_DIST, "clear")
+        snap, units = self._read_world(inventory=True)
+        if units is None:
+            return self._result(False, "READ_FAILED", "清杂时内存读失败", mode="clear", cleared=0)
+        if not debris(units):
+            return self._result(
+                True, "OK", "清理杂物 0，剩余 0",
+                mode="clear", cleared=0, left=0,
+            )
+        equipped = self.ensure_hand("shovel")
+        if not equipped.get("ok"):
+            return self._result(
+                False, equipped.get("code") or "need_shovel", equipped.get("reason"),
+                mode="clear", cleared=0,
+            )
+        cleared, skipped, err = self._act_near(
+            debris, 1.2, DEBRIS_DIST, "clear",
+            tap_name="tool", confirm_polls=CONFIRM_POLLS,
+        )
         if err:
             return self._result(False, err, "清杂时内存读失败", mode="clear", cleared=cleared)
         _snap, units = self._read_world(inventory=False)
@@ -675,6 +711,8 @@ class FarmRunner(object):
     def _tool_reason(self, prefab):
         if prefab == HOE_PREFAB:
             return "need_hoe", "背包没有 farm_hoe，或锄头耐久已耗尽，需要先制作"
+        if prefab == "shovel":
+            return "need_shovel", "背包没有 shovel，或铲子耐久已耗尽，需要先制作"
         return "need_can", "背包没有可用的 wateringcan，或水壶耐久已耗尽"
 
     def ensure_hand(self, prefab):
@@ -995,7 +1033,8 @@ class FarmRunner(object):
             self.close_bag()
             return False, tapped.get("reason") or "tap"
         self.tap(self.xy("fertilize"), "fertilize")
-        self.close_bag()
+        # 施肥后游戏自动收起背包；再点 bag_close 会误点小地图，只清状态不再点击。
+        self.bag_open = False
         if self.dry_run:
             return True, "dry-run"
         for attempt in range(CONFIRM_POLLS):
