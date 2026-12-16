@@ -24,6 +24,21 @@ ACTION_POUR_WATER_TILE = 222
 ACTION_PLANT_SOIL = 223          # PLANTSOIL2
 ACTION_TEND_PLANT = 273          # INTERACT_WITH, tag tendable_farmplant
 ACTION_PLANT_SOILS = 329         # PLANTSOILS
+# 实机田心那条空 prefab UnitItem 上，114/222 旁边总会再带 196。名字不在动作表里单列，只认这个码。
+ACTION_FARM_PLOT = 196
+FARM_TILE_ACTIONS = (ACTION_TILL, ACTION_FARM_PLOT, ACTION_POUR_WATER_TILE)
+
+# 2×2 已开垦农田：4 块田心，每块 3×3=9 坑，整片是 6 排 × 6 列 = 36 坑。
+FARM_GRID_TILES = 4
+PITS_PER_TILE = 9
+TOTAL_FARM_PITS = 36
+PIT_OFFSETS = (-1.33, 0.0, 1.33)
+# 本田坑离田心最远约 1.88；邻田最近的坑约 2.67。2.15 只包住自己的 9 个格。
+TILE_MATCH_RADIUS = 2.15
+PIT_POINT_MATCH = 0.7
+FARM_DROP_PREFABS = frozenset({
+    "tomato", "dragonfruit", "tomato_seeds", "dragonfruit_seeds", "seeds",
+})
 
 FAMILY_MIN = 4
 NUTRIENT_MIN = 24
@@ -435,8 +450,45 @@ def should_protect_farm(protect_farming=False, goal_mode=None):
     return str(goal_mode or "") == "home_farm"
 
 
+def _crop_stem(prefab):
+    """farm_plant_tomato / farm_plant_dragonfruit_build → 作物名。
+
+    实机火龙果植株是 farm_plant_dragonfruit_build，去掉 _build 才对得上表。
+    """
+    pref = str(prefab or "")
+    if not pref.startswith("farm_plant_"):
+        return None
+    stem = pref[len("farm_plant_"):]
+    if stem.endswith("_build"):
+        stem = stem[: -len("_build")]
+    return stem or None
+
+
 def is_farm_plant(unit):
-    return _prefab(unit).startswith("farm_plant_")
+    """植株。farm_plant_dragonfruit 与 farm_plant_dragonfruit_build 都算。"""
+    return _crop_stem(_prefab(unit)) is not None
+
+
+def crop_name_of(unit):
+    """植株归类。火龙果的 _build 后缀映射回 dragonfruit，不是另一种作物。"""
+    pref = unit if isinstance(unit, str) else _prefab(unit)
+    stem = _crop_stem(pref)
+    if not stem:
+        return None
+    return stem
+
+
+def seed_prefab_for(crop):
+    spec = CROP_SPECS.get(str(crop or "")) or {}
+    seed = spec.get("seed_prefab")
+    if seed:
+        return seed
+    text = str(crop or "").strip()
+    if not text:
+        return ""
+    if text.endswith("_seeds"):
+        return text
+    return text + "_seeds"
 
 
 def needs_tend_talk(unit):
@@ -460,8 +512,57 @@ def is_mature_crop(unit):
     return ACTION_PICK in acts or ACTION_HARVEST in acts
 
 
+def _blank_prefab(unit):
+    """实机空土坑 / 田心的 prefab 是 None 或空字符串，不是缺字段猜出来的。"""
+    if isinstance(unit, str):
+        return unit == ""
+    if not isinstance(unit, dict) or "prefab" not in unit:
+        return False
+    pref = unit.get("prefab")
+    return pref is None or pref == ""
+
+
+def _has_plant_soil_action(unit):
+    acts = _action_set(unit)
+    return ACTION_PLANT_SOIL in acts or ACTION_PLANT_SOILS in acts
+
+
 def is_farm_soil(unit):
-    return _prefab(unit) == "farm_soil"
+    """耕地土。farm_soil，或实机 prefab 为空且动作含 223/329 的空土坑。
+
+    收获后的旧坑、田边装饰也会 prefab=""，但 actions=[]。那种不是土。
+    """
+    if _prefab(unit) == "farm_soil":
+        return True
+    return _blank_prefab(unit) and _has_plant_soil_action(unit)
+
+
+def is_plantable_pit(unit):
+    """可下种的空土坑。只认 223/329，不把 actions=[] 的空 prefab 算进去。"""
+    if not _has_plant_soil_action(unit):
+        return False
+    return _prefab(unit) in ("", "farm_soil")
+
+
+def is_farm_tile(unit):
+    """一块已开垦农田的中心。水分地皮，或空 prefab 且动作含 114/196/222。"""
+    if not isinstance(unit, dict):
+        return False
+    if _prefab(unit) == "farm_soil_moisture":
+        return True
+    if not _blank_prefab(unit):
+        return False
+    acts = _action_set(unit)
+    return any(code in acts for code in FARM_TILE_ACTIONS)
+
+
+def is_farm_drop(unit):
+    """地上的果实或种子。没有拾取码 9 的同名实体不算掉落。"""
+    return _prefab(unit) in FARM_DROP_PREFABS and ACTION_PICKUP in _action_set(unit)
+
+
+def is_clearable_debris(unit):
+    return _prefab(unit) == "farm_soil_debris" and ACTION_DIG in _action_set(unit)
 
 
 def _transplant_kind(prefab):
@@ -600,13 +701,196 @@ def net_nutrients(counts):
     return (total[0], total[1], total[2])
 
 
-def plan_plot_layout(seeds_avail, season="autumn", priority=("dragonfruit", "tomato"),
-                     slots=9, num_plots=1):
-    """番茄:火龙果 = 2:1 时三肥净变化是 (0,0,0)。
+def find_farm_tiles(units):
+    """按 (round(x), round(z)) 去重，返回田心列表。
 
+    同一中心上会同时有 farm_soil_moisture 和一条空 prefab 的 UnitItem。
+    水分地皮优先当代表，坐标用它的。
+    """
+    buckets = {}
+    for unit in units or []:
+        if not is_farm_tile(unit):
+            continue
+        point = _xz(unit)
+        if point is None:
+            continue
+        key = (int(round(point[0])), int(round(point[1])))
+        row = buckets.get(key)
+        if row is None:
+            buckets[key] = {
+                "x": point[0],
+                "z": point[1],
+                "key": key,
+                "unit": unit,
+                "prefab": _prefab(unit),
+            }
+            continue
+        if _prefab(unit) == "farm_soil_moisture" and row.get("prefab") != "farm_soil_moisture":
+            row["x"] = point[0]
+            row["z"] = point[1]
+            row["unit"] = unit
+            row["prefab"] = "farm_soil_moisture"
+    rows = list(buckets.values())
+    rows.sort(key=lambda item: (item["key"][1], item["key"][0]))
+    return rows
+
+
+def iter_pit_points(cx, cz):
+    """一块田的 3×3 理论坑位。dx, dz ∈ {-1.33, 0, +1.33}。"""
+    for dz in PIT_OFFSETS:
+        for dx in PIT_OFFSETS:
+            yield (cx + dx, cz + dz)
+
+
+def _units_on_tile(units, cx, cz, radius=TILE_MATCH_RADIUS):
+    found = []
+    center = (cx, cz)
+    for unit in units or []:
+        if not isinstance(unit, dict):
+            continue
+        point = _xz(unit)
+        if point is None:
+            continue
+        dist = _dist_xz(point, center)
+        if dist is not None and dist <= radius:
+            found.append(unit)
+    return found
+
+
+def tile_pit_report(units, cx, cz):
+    """一块田的空坑 / 植株 / 杂物 / 缺坑，以及离已有坑最远的理论格点。"""
+    on_tile = _units_on_tile(units, cx, cz)
+    empty = [unit for unit in on_tile if is_plantable_pit(unit)]
+    plants = [unit for unit in on_tile if is_farm_plant(unit)]
+    debris = [unit for unit in on_tile if _prefab(unit) == "farm_soil_debris"]
+    occupied_pts = []
+    for unit in empty + plants:
+        point = _xz(unit)
+        if point is not None:
+            occupied_pts.append(point)
+    missing = []
+    for cand in iter_pit_points(cx, cz):
+        if any(
+            (dist is not None and dist <= PIT_POINT_MATCH)
+            for dist in (_dist_xz(cand, occ) for occ in occupied_pts)
+        ):
+            continue
+        if occupied_pts:
+            nearest = min(
+                (dist if dist is not None else 99.0)
+                for dist in (_dist_xz(cand, occ) for occ in occupied_pts)
+            )
+        else:
+            nearest = _dist_xz(cand, (cx, cz)) or 0.0
+        missing.append((nearest, cand))
+    missing.sort(key=lambda item: (-item[0], item[1][0], item[1][1]))
+    occupied = len(empty) + len(plants)
+    return {
+        "x": cx,
+        "z": cz,
+        "empty": len(empty),
+        "plants": len(plants),
+        "debris": len(debris),
+        "occupied": occupied,
+        "missing": max(0, PITS_PER_TILE - occupied),
+        "missing_points": [point for _dist, point in missing],
+        "empty_units": empty,
+        "plant_units": plants,
+        "debris_units": debris,
+    }
+
+
+def _cluster_rows(pits, axis="z", row_tol=0.65):
+    """按 axis 聚类。相近 row_tol 归同一排，排按该轴从小到大。"""
+    idx = 0 if str(axis) == "x" else 1
+    other = 1 - idx
+    keyed = []
+    for order, pit in enumerate(pits or []):
+        point = _xz(pit)
+        if point is None:
+            continue
+        keyed.append((point, pit, order))
+    keyed.sort(key=lambda item: (item[0][idx], item[0][other], item[2]))
+    rows = []
+    for point, pit, order in keyed:
+        if not rows:
+            rows.append({"anchor": point[idx], "items": [(point, pit, order)]})
+            continue
+        anchor = rows[-1]["anchor"]
+        if abs(point[idx] - anchor) <= float(row_tol):
+            rows[-1]["items"].append((point, pit, order))
+            vals = [item[0][idx] for item in rows[-1]["items"]]
+            rows[-1]["anchor"] = sum(vals) / float(len(vals))
+        else:
+            rows.append({"anchor": point[idx], "items": [(point, pit, order)]})
+    return rows, other
+
+
+def assign_alternating_rows(pits, primary="dragonfruit", secondary="tomato",
+                            axis="z", row_tol=0.65):
+    """一排 primary、一排 secondary。偶数排 primary，奇数排 secondary。
+
+    2×2 农田 6 排 × 6 列时正好 18 + 18。排内按另一轴蛇形，少折返。
+    """
+    primary = str(primary or "dragonfruit")
+    secondary = str(secondary or "tomato")
+    rows, other = _cluster_rows(pits, axis=axis, row_tol=row_tol)
+    plan = []
+    for row_i, row in enumerate(rows):
+        crop = primary if row_i % 2 == 0 else secondary
+        items = list(row["items"])
+        items.sort(key=lambda item: (item[0][other], item[2]), reverse=(row_i % 2 == 1))
+        for point, pit, _order in items:
+            plan.append({
+                "pit": pit,
+                "row": row_i,
+                "crop": crop,
+                "seed_prefab": seed_prefab_for(crop),
+                "x": point[0],
+                "z": point[1],
+            })
+    return plan
+
+
+def _slots_alternating_rows(planted, primary, secondary, row_width=6):
+    """计数已经是 1:1 时，能排满 6 格就按排交替，否则逐格交替。"""
+    left_p = int(planted.get(primary, 0) or 0)
+    left_s = int(planted.get(secondary, 0) or 0)
+    if left_p <= 0 and left_s <= 0:
+        return []
+    if (
+        row_width > 1
+        and left_p == left_s
+        and left_p % row_width == 0
+    ):
+        plan = []
+        for _i in range(left_p // row_width):
+            plan.extend([primary] * row_width)
+            plan.extend([secondary] * row_width)
+        return plan
+    plan = []
+    while left_p > 0 or left_s > 0:
+        if left_p > 0:
+            plan.append(primary)
+            left_p -= 1
+        if left_s > 0:
+            plan.append(secondary)
+            left_s -= 1
+    return plan
+
+
+def plan_plot_layout(seeds_avail, season="autumn", priority=("dragonfruit", "tomato"),
+                     slots=9, num_plots=1, layout_mode="perpetual_2to1"):
+    """两种配方。
+
+    默认 perpetual_2to1：番茄:火龙果 = 2:1，三肥净变化是 (0,0,0)。
     单地块 9 格是 6+3，火龙果家族不到 4，family_ok 为假。
-    双地块 18 格是 12+6，两个家族都满 4。种子不够就回退当季其它种子，
-    并按实际配比算净消耗，不把残局报成永动机。
+    双地块 18 格是 12+6，两个家族都满 4。
+
+    alternating_1to1：一排火龙果一排番茄。36 坑、种子够时正好 18+18。
+    1:1 不是永动机，net_nutrients 按真实株数报，不假装是 (0,0,0)。
+
+    种子不够就回退当季其它种子，并按实际配比算净消耗。
     """
     try:
         slot_n = max(0, int(slots))
@@ -623,7 +907,23 @@ def plan_plot_layout(seeds_avail, season="autumn", priority=("dragonfruit", "tom
     counts = {name: 0 for name in CROP_SPECS}
     used = {name: 0 for name in CROP_SPECS}
 
-    perpetual = "tomato" in prio and "dragonfruit" in prio
+    mode = str(layout_mode or "perpetual_2to1").strip().lower().replace("-", "_")
+    alternating = mode in ("alternating_1to1", "alternating", "1to1", "one_to_one")
+    primary = prio[0] if prio else "dragonfruit"
+    secondary = prio[1] if len(prio) > 1 else (
+        "tomato" if primary != "tomato" else "dragonfruit"
+    )
+    if (
+        alternating and total > 0
+        and primary in CROP_SPECS and secondary in CROP_SPECS and primary != secondary
+    ):
+        pairs = min(total // 2, avail.get(primary, 0), avail.get(secondary, 0))
+        if pairs > 0:
+            used[primary] = pairs
+            used[secondary] = pairs
+            counts[primary] = pairs
+            counts[secondary] = pairs
+    perpetual = (not alternating) and "tomato" in prio and "dragonfruit" in prio
     if perpetual and total > 0:
         groups = min(
             total // 3,
@@ -668,8 +968,15 @@ def plan_plot_layout(seeds_avail, season="autumn", priority=("dragonfruit", "tom
     family_counts = dict(planted)
     family_ok = bool(planted) and all(num >= FAMILY_MIN for num in planted.values())
     slots_plan = []
-    for name in order:
-        slots_plan.extend([name] * planted.get(name, 0))
+    if alternating and planted.get(primary) and planted.get(secondary):
+        slots_plan = _slots_alternating_rows(planted, primary, secondary)
+        for name in order:
+            if name in (primary, secondary):
+                continue
+            slots_plan.extend([name] * planted.get(name, 0))
+    else:
+        for name in order:
+            slots_plan.extend([name] * planted.get(name, 0))
     nutrients = net_nutrients(planted)
     ratio_ok = (
         planted.get("tomato", 0) == planted.get("dragonfruit", 0) * PERPETUAL_RATIO[0]
@@ -686,6 +993,7 @@ def plan_plot_layout(seeds_avail, season="autumn", priority=("dragonfruit", "tom
         "num_plots": plots,
         "season": season,
         "perpetual": bool(ratio_ok and nutrients == (0, 0, 0)),
+        "layout_mode": "alternating_1to1" if alternating else "perpetual_2to1",
     }
 
 
@@ -815,12 +1123,14 @@ def _manure_prefab(obs):
 
 
 def _plantable_soil(unit):
-    if not is_farm_soil(unit):
+    """可下种的坑。实机只认 223/329；旧 farm_soil 上的种植码仍兼容。"""
+    if is_plantable_pit(unit):
+        return True
+    if _prefab(unit) != "farm_soil":
         return False
     acts = _action_set(unit)
     return any(code in acts for code in (
-        ACTION_PLANT_SOIL, ACTION_PLANT_SOILS, ACTION_PLANT,
-        ACTION_DEPLOY_PLANT, ACTION_TILL,
+        ACTION_PLANT, ACTION_DEPLOY_PLANT, ACTION_TILL,
     ))
 
 

@@ -671,5 +671,852 @@ class NervousMountTests(unittest.TestCase):
         self.assertEqual(row["badge"], "种田")
 
 
+class LiveMemoryFarmTests(unittest.TestCase):
+    """实机内存特征：火龙果 _build、空 prefab 土坑、2×2 四块田、一排一排交替。"""
+
+    def test_dragonfruit_build_is_dragonfruit(self):
+        unit = _unit("farm_plant_dragonfruit_build", [273], x=1, z=2)
+        self.assertTrue(farming.is_farm_plant(unit))
+        self.assertTrue(farming.needs_tend_talk(unit))
+        self.assertEqual(farming.crop_name_of(unit), "dragonfruit")
+        self.assertEqual(farming.crop_name_of("farm_plant_dragonfruit_build"), "dragonfruit")
+        self.assertEqual(farming.crop_name_of(_unit("farm_plant_tomato", [8])), "tomato")
+        ripe = _unit("farm_plant_dragonfruit_build", [8])
+        self.assertTrue(farming.is_mature_crop(ripe))
+        self.assertFalse(farming.is_farm_plant(_unit("farm_soil", [223])))
+        self.assertEqual(farming.seed_prefab_for("dragonfruit"), "dragonfruit_seeds")
+
+    def test_blank_prefab_pit_needs_plant_action(self):
+        pit = {"prefab": None, "actions": [223, 329], "x": 1.0, "z": 2.0}
+        self.assertTrue(farming.is_farm_soil(pit))
+        self.assertTrue(farming.is_plantable_pit(pit))
+        self.assertTrue(farming._plantable_soil(pit))
+        blank = {"prefab": "", "actions": []}
+        self.assertFalse(farming.is_farm_soil(blank))
+        self.assertFalse(farming.is_plantable_pit(blank))
+        self.assertFalse(farming.is_plantable_pit({"prefab": None, "actions": []}))
+        self.assertFalse(farming.is_plantable_pit({"prefab": None}))
+        self.assertTrue(farming.is_farm_soil(_unit("farm_soil", [])))
+        self.assertFalse(farming.is_plantable_pit(_unit("farm_soil", [])))
+
+    def test_find_farm_tiles_dedup_and_gap(self):
+        self.assertEqual(farming.FARM_GRID_TILES, 4)
+        self.assertEqual(farming.PITS_PER_TILE, 9)
+        self.assertEqual(farming.TOTAL_FARM_PITS, 36)
+        units = []
+        centers = [(0.0, 0.0), (4.0, 0.0), (0.0, 4.0), (4.0, 4.0)]
+        for cx, cz in centers:
+            units.append(_unit("farm_soil_moisture", [], x=cx, z=cz))
+            units.append({
+                "prefab": None, "actions": [114, 196, 222], "x": cx, "z": cz,
+            })
+        tiles = farming.find_farm_tiles(units)
+        self.assertEqual(len(tiles), 4)
+        self.assertEqual(
+            sorted((round(t["x"]), round(t["z"])) for t in tiles),
+            [(0, 0), (0, 4), (4, 0), (4, 4)],
+        )
+        offsets = [-1.33, 0.0, 1.33]
+        points = [(dx, dz) for dz in offsets for dx in offsets]
+        for dx, dz in points[:6]:
+            units.append({
+                "prefab": None, "actions": [223], "x": dx, "z": dz, "id": "p-%s-%s" % (dx, dz),
+            })
+        units.append({"prefab": "", "actions": [], "x": points[6][0], "z": points[6][1]})
+        report = farming.tile_pit_report(units, 0.0, 0.0)
+        self.assertEqual(report["empty"], 6)
+        self.assertEqual(report["missing"], 3)
+        missing = {(round(x, 2), round(z, 2)) for x, z in report["missing_points"]}
+        self.assertEqual(missing, {(round(x, 2), round(z, 2)) for x, z in points[6:]})
+        self.assertEqual(report["missing_points"][0][0] or report["missing_points"][0][1], report["missing_points"][0][0])
+        nearest = []
+        occupied = points[:6]
+        for cand in report["missing_points"]:
+            nearest.append(min(
+                ((cand[0] - ox) ** 2 + (cand[1] - oz) ** 2) ** 0.5 for ox, oz in occupied
+            ))
+        self.assertEqual(nearest, sorted(nearest, reverse=True))
+
+    def test_alternating_rows_36_is_18_and_18_snake(self):
+        pits = []
+        offsets = [-1.33, 0.0, 1.33]
+        centers = [(0.0, 0.0), (4.0, 0.0), (0.0, 4.0), (4.0, 4.0)]
+        n = 0
+        for cx, cz in centers:
+            for dz in offsets:
+                for dx in offsets:
+                    pits.append({
+                        "prefab": None, "actions": [223, 329],
+                        "x": cx + dx, "z": cz + dz, "id": n,
+                    })
+                    n += 1
+        self.assertEqual(len(pits), 36)
+        plan = farming.assign_alternating_rows(pits, axis="z", row_tol=0.65)
+        self.assertEqual(len(plan), 36)
+        self.assertEqual(sum(1 for row in plan if row["crop"] == "dragonfruit"), 18)
+        self.assertEqual(sum(1 for row in plan if row["crop"] == "tomato"), 18)
+        rows = {}
+        for row in plan:
+            rows.setdefault(row["row"], []).append(row)
+        self.assertEqual(sorted(rows), [0, 1, 2, 3, 4, 5])
+        for row_i, items in rows.items():
+            self.assertEqual(len(items), 6)
+            crop = "dragonfruit" if row_i % 2 == 0 else "tomato"
+            seed = crop + "_seeds"
+            self.assertTrue(all(item["crop"] == crop for item in items))
+            self.assertTrue(all(item["seed_prefab"] == seed for item in items))
+            xs = [item["x"] for item in items]
+            ordered = sorted(xs, reverse=(row_i % 2 == 1))
+            self.assertEqual(xs, ordered)
+        got = farming.plan_plot_layout(
+            {"dragonfruit_seeds": 20, "tomato_seeds": 20},
+            season="summer", slots=9, num_plots=4, layout_mode="alternating_1to1",
+        )
+        self.assertEqual(got["counts"], {"dragonfruit": 18, "tomato": 18})
+        self.assertEqual(got["layout_mode"], "alternating_1to1")
+        self.assertFalse(got["perpetual"])
+        self.assertTrue(got["family_ok"])
+        self.assertEqual(got["slots_plan"].count("dragonfruit"), 18)
+        self.assertEqual(got["slots_plan"].count("tomato"), 18)
+        self.assertEqual(got["slots_plan"][:6], ["dragonfruit"] * 6)
+        self.assertEqual(got["slots_plan"][6:12], ["tomato"] * 6)
+        kept = farming.plan_plot_layout(
+            {"tomato_seeds": 40, "dragonfruit_seeds": 20},
+            season="summer", slots=9, num_plots=1,
+        )
+        self.assertEqual(kept["counts"], {"tomato": 6, "dragonfruit": 3})
+        self.assertEqual(kept["layout_mode"], "perpetual_2to1")
+
+
+class _FarmWorld(object):
+    """假内存 + 假点击。按实机兜底坐标响应，不连 adb。"""
+
+    INTERACT = (1970, 845)
+    TOOL = (1904, 660)
+    BAG_OPEN = (2100, 330)
+    BAG_CLOSE = (2215, 72)
+    EQUIP = (2005, 115)
+    FERTILIZE = (2005, 115)
+    PLANT = (2005, 185)
+    MENU = EQUIP
+    HOTBAR = (748, 980)
+    FERTILIZER_PREFABS = frozenset({
+        "soil_amender_fermented", "soil_amender_high", "soil_amender_med",
+        "soil_amender_low", "spoiled_fish", "spoiled_fish_small",
+        "compostwrap", "compost", "spoiled_food",
+        "fertilizer", "poop", "guano",
+    })
+
+    def __init__(self):
+        self.position = [0.0, 0.0, 0.0]
+        self.nearby = []
+        self.inventory = {}
+        self.inventory_items = []
+        self.equipped = {"hand": {"prefab": None, "dur": None}}
+        self.bag_open = False
+        self.selected_slot = None
+        self.taps = []
+        self.watered = []
+        self.fertilized = []
+        self.fert_delay_reads = 0
+        self._fert_pending = None
+        self._fert_delay_left = 0
+        self.bad_hotbar = False
+        self.bad_lamp = False
+        self._seq = 1
+
+    def add(self, unit):
+        row = dict(unit)
+        if row.get("id") is None:
+            row["id"] = self._seq
+            self._seq += 1
+        self.nearby.append(row)
+        return row
+
+    def snapshot(self, units=True, inventory=False):
+        if inventory and not units and self._fert_pending is not None:
+            if self._fert_delay_left > 0:
+                self._fert_delay_left -= 1
+            else:
+                item, pref = self._fert_pending
+                self._fert_pending = None
+                self._commit_fertilizer(item, pref)
+        rows = []
+        if units:
+            px, pz = self.position[0], self.position[2]
+            for unit in self.nearby:
+                row = dict(unit)
+                dx = px - float(row.get("x") or 0)
+                dz = pz - float(row.get("z") or 0)
+                row["dist"] = (dx * dx + dz * dz) ** 0.5
+                rows.append(row)
+        out = {
+            "scene_kind": "home",
+            "position": list(self.position),
+            "nearby": rows if units else None,
+        }
+        if inventory:
+            out["inventory"] = dict(self.inventory)
+            out["inventory_items"] = [dict(it) for it in self.inventory_items]
+            hand = self.equipped.get("hand") if isinstance(self.equipped, dict) else None
+            out["equipped"] = {"hand": dict(hand)} if isinstance(hand, dict) else dict(self.equipped)
+        return out
+
+    def _near(self, pred, limit):
+        best = None
+        best_d = None
+        px, pz = self.position[0], self.position[2]
+        for unit in self.nearby:
+            if not pred(unit):
+                continue
+            dx = px - float(unit.get("x") or 0)
+            dz = pz - float(unit.get("z") or 0)
+            dist = (dx * dx + dz * dz) ** 0.5
+            if dist > limit:
+                continue
+            if best is None or dist < best_d:
+                best = unit
+                best_d = dist
+        return best
+
+    def _item(self, slot):
+        for it in self.inventory_items:
+            if it.get("slot") == slot and (it.get("num") or 0) > 0:
+                return it
+        return None
+
+    def tap(self, x, y=None):
+        if y is None and isinstance(x, (list, tuple)):
+            x, y = x[0], x[1]
+        xy = (int(x), int(y))
+        self.taps.append(xy)
+        if xy[1] >= 900:
+            self.bad_hotbar = True
+        if xy == self.HOTBAR:
+            self.bad_hotbar = True
+        if xy == self.BAG_OPEN:
+            self.bag_open = True
+            return
+            if xy == self.BAG_CLOSE:
+                self.bag_open = False
+                self.selected_slot = None
+                return
+        if xy == self.INTERACT:
+            self._interact()
+            return
+        if xy == self.TOOL:
+            self._tool()
+            return
+        if self.bag_open:
+            slot = self._slot_at(xy)
+            if slot is not None:
+                self.selected_slot = slot
+                return
+            if xy == self.EQUIP:
+                self._menu(xy)
+            elif xy == self.PLANT:
+                self._menu(xy)
+
+    def _slot_at(self, xy):
+        col = int(round((xy[0] - 1600) / 130.0))
+        row = int(round((xy[1] - 225) / 130.0))
+        if 0 <= col < 5 and 0 <= row < 4 and abs(xy[0] - (1600 + col * 130)) < 2:
+            return row * 5 + col
+        return None
+
+    def _interact(self):
+        plant = self._near(
+            lambda u: str(u.get("prefab") or "").startswith("farm_plant_") and 8 in (u.get("actions") or []),
+            1.6,
+        )
+        if plant is not None:
+            plant["actions"] = [a for a in plant.get("actions") or [] if int(a) != 8]
+            self.add({
+                "prefab": "tomato", "actions": [9],
+                "x": plant.get("x"), "z": plant.get("z"),
+            })
+            return
+        drop = self._near(
+            lambda u: u.get("prefab") in farming.FARM_DROP_PREFABS and 9 in (u.get("actions") or []),
+            1.6,
+        )
+        if drop is not None:
+            self.nearby.remove(drop)
+            return
+        debris = self._near(
+            lambda u: u.get("prefab") == "farm_soil_debris" and 11 in (u.get("actions") or []),
+            1.5,
+        )
+        if debris is not None:
+            self.nearby.remove(debris)
+            return
+        talk = self._near(
+            lambda u: str(u.get("prefab") or "").startswith("farm_plant_") and 273 in (u.get("actions") or []),
+            1.6,
+        )
+        if talk is not None:
+            talk["actions"] = [a for a in talk.get("actions") or [] if int(a) != 273]
+            return
+        pond = self._near(lambda u: "pond" in str(u.get("prefab") or ""), 2.5)
+        if pond is not None:
+            self.bad_lamp = True
+
+    def _tool(self):
+        hand = (self.equipped.get("hand") or {}) if isinstance(self.equipped, dict) else {}
+        pref = hand.get("prefab")
+        if pref == "farm_hoe":
+            self._dig()
+            return
+        if pref in ("wateringcan", "premiumwateringcan"):
+            pond = self._near(lambda u: "pond" in str(u.get("prefab") or ""), 2.2)
+            if pond is not None or (abs(self.position[0] - 20.5) < 1.5 and abs(self.position[2] - 0.8) < 1.5):
+                hand["dur"] = 80
+                hand["left"] = 80
+                return
+            self.watered.append((round(self.position[0], 2), round(self.position[2], 2)))
+
+    def _dig(self):
+        for unit in self.nearby:
+            if not farming.is_plantable_pit(unit) and not farming.is_farm_plant(unit):
+                continue
+            dx = self.position[0] - float(unit.get("x") or 0)
+            dz = self.position[2] - float(unit.get("z") or 0)
+            if (dx * dx + dz * dz) ** 0.5 <= 0.45:
+                return
+        self.add({
+            "prefab": None, "actions": [223, 329],
+            "x": self.position[0], "z": self.position[2],
+        })
+        hand = self.equipped.get("hand") or {}
+        if hand.get("dur") is not None:
+            hand["dur"] = hand["dur"] - 1
+
+    def _menu(self, xy=None):
+        item = self._item(self.selected_slot)
+        if item is None:
+            return
+        pref = item.get("prefab")
+        if xy == self.EQUIP:
+            if pref in ("farm_hoe", "wateringcan", "premiumwateringcan"):
+                self.equipped = {"hand": {
+                    "prefab": pref,
+                    "dur": item.get("dur", item.get("left", 20)),
+                    "left": item.get("left", item.get("dur", 20)),
+                }}
+                return
+            if pref in self.FERTILIZER_PREFABS:
+                self._apply_fertilizer(item, pref)
+            return
+        if xy != self.PLANT:
+            return
+        if not str(pref or "").endswith("_seeds") and pref != "seeds":
+            return
+        pit = self._near(lambda u: farming.is_plantable_pit(u), 1.0)
+        if pit is None:
+            return
+        crop = "dragonfruit" if "dragonfruit" in str(pref) else "tomato"
+        pit["prefab"] = (
+            "farm_plant_dragonfruit_build" if crop == "dragonfruit" else "farm_plant_tomato"
+        )
+        pit["actions"] = []
+        item["num"] = max(0, int(item.get("num") or 0) - 1)
+        self.inventory[pref] = max(0, int(self.inventory.get(pref) or 0) - 1)
+        if pref == "dragonfruit_seeds" and item["num"] > 0 and item.get("slot") == 3:
+            item["slot"] = 12
+
+    def _apply_fertilizer(self, item, pref):
+        if self.fert_delay_reads > 0:
+            self._fert_pending = (item, pref)
+            self._fert_delay_left = self.fert_delay_reads
+            return
+        self._commit_fertilizer(item, pref)
+
+    def _commit_fertilizer(self, item, pref):
+        dur = item.get("dur", item.get("left"))
+        if dur is not None:
+            after = max(0, int(dur) - 1)
+            if "dur" in item:
+                item["dur"] = after
+            if "left" in item:
+                item["left"] = after
+            if "dur" not in item and "left" not in item:
+                item["dur"] = after
+        else:
+            item["num"] = max(0, int(item.get("num") or 0) - 1)
+            self.inventory[pref] = max(0, int(self.inventory.get(pref) or 0) - 1)
+        self.fertilized.append((
+            round(self.position[0], 2), round(self.position[2], 2), pref,
+        ))
+
+
+class _LazyBagWorld(_FarmWorld):
+    """家园不先开背包时 inventory_items 未水合为空。"""
+
+    def snapshot(self, units=True, inventory=False):
+        out = super().snapshot(units=units, inventory=inventory)
+        if inventory and not self.bag_open:
+            out["inventory_items"] = []
+        return out
+
+
+def _runner(world, **opts):
+    import farm_run
+
+    opts.setdefault("sleep_fn", lambda _s: None)
+    opts.setdefault("log_fn", lambda _text: None)
+    move = type("Move", (), {})()
+
+    def walk_to(pos_fn, target, arrive_dist=0.9, max_steps=10, **kwargs):
+        z = target[2] if len(target) > 2 else target[1]
+        world.position = [float(target[0]), 0.0, float(z)]
+        return {"arrived": True, "dist": 0.0}
+
+    move.walk_to = walk_to
+    return farm_run.FarmRunner(
+        read_fn=world.snapshot, tap_fn=world.tap, move_skill=move, **opts,
+    )
+
+
+class FarmRunMemoryTests(unittest.TestCase):
+    def test_source_does_not_see(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "farm_run.py")
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        for banned in ("screencap", "locate_tpl", "hud_locator", "cv2", "pytesseract", "grab_fn"):
+            self.assertNotIn(banned, text, banned)
+        self.assertIn("allow_discover=False", text)
+        self.assertIn("skill_pack._walk", text)
+
+    def test_hand_info_accepts_both_shapes(self):
+        import farm_run
+        self.assertEqual(
+            farm_run.hand_info({"equipped": {"hand": {"prefab": "farm_hoe", "dur": 12}}}),
+            ("farm_hoe", 12.0),
+        )
+        self.assertEqual(
+            farm_run.hand_info({"equipped": {"prefab": "wateringcan", "left": 9}}),
+            ("wateringcan", 9.0),
+        )
+
+    def _tiles(self, world, centers=((0, 0), (4, 0), (0, 4), (4, 4))):
+        for cx, cz in centers:
+            world.add(_unit("farm_soil_moisture", [], x=cx, z=cz))
+            world.add({"prefab": None, "actions": [114, 196, 222], "x": cx, "z": cz})
+
+    def test_status_counts_tiles_tools_and_does_not_tap(self):
+        world = _FarmWorld()
+        self._tiles(world)
+        world.add({"prefab": None, "actions": [223], "x": 1.33, "z": 0.0})
+        world.add(_unit("farm_plant_dragonfruit_build", [8], x=0.0, z=1.33))
+        world.add(_unit("farm_plant_tomato", [273], x=0.0, z=-1.33))
+        world.add(_unit("farm_soil_debris", [11], x=4.0, z=1.0))
+        world.add({"prefab": "", "actions": [], "x": 2.0, "z": 2.0})
+        world.inventory = {"farm_hoe": 1, "dragonfruit_seeds": 18, "tomato_seeds": 18, "tomato": 2}
+        world.inventory_items = [
+            {"prefab": "farm_hoe", "slot": 1, "num": 1, "dur": 11, "left": 11},
+            {"prefab": "dragonfruit_seeds", "slot": 3, "num": 18},
+            {"prefab": "tomato_seeds", "slot": 4, "num": 18},
+        ]
+        world.equipped = {"hand": {"prefab": "wateringcan", "dur": 40, "left": 40}}
+        got = _runner(world).status()
+        self.assertTrue(got["ok"], got["reason"])
+        self.assertEqual(got["details"]["tile_count"], 4)
+        self.assertEqual(got["details"]["mature"], 1)
+        self.assertEqual(got["details"]["tend"], 1)
+        self.assertEqual(got["details"]["debris"], 1)
+        self.assertEqual(got["details"]["seeds"]["dragonfruit_seeds"], 18)
+        self.assertEqual(got["details"]["seeds"]["tomato"], 2)
+        self.assertTrue(got["details"]["tools"]["wateringcan"]["in_hand"])
+        self.assertEqual(got["details"]["tools"]["farm_hoe"]["bag_dur"], 11)
+        self.assertEqual(world.taps, [])
+
+    def test_harvest_and_clear_use_interact_not_hotbar(self):
+        world = _FarmWorld()
+        world.add(_unit("farm_plant_dragonfruit_build", [8], x=1.0, z=1.0))
+        world.add(_unit("farm_plant_tomato", [8], x=3.0, z=1.0))
+        world.add({"prefab": "dragonfruit", "actions": [9], "x": 1.2, "z": 1.1})
+        world.add(_unit("farm_soil_debris", [11], x=5.0, z=1.0))
+        world.add({"prefab": "farm_soil_debris", "actions": [], "x": 6.0, "z": 1.0})
+        runner = _runner(world)
+        harvested = runner.harvest()
+        self.assertTrue(harvested["ok"], harvested["reason"])
+        self.assertEqual(harvested["details"]["mature_left"], 0)
+        self.assertEqual(harvested["details"]["drops_left"], 0)
+        self.assertFalse(any(8 in (u.get("actions") or []) for u in world.nearby))
+        cleared = runner.clear()
+        self.assertTrue(cleared["ok"], cleared["reason"])
+        self.assertFalse(any(
+            u.get("prefab") == "farm_soil_debris" and 11 in (u.get("actions") or [])
+            for u in world.nearby
+        ))
+        self.assertTrue(any(u.get("prefab") == "farm_soil_debris" for u in world.nearby))
+        self.assertIn(_FarmWorld.INTERACT, world.taps)
+        self.assertNotIn(_FarmWorld.HOTBAR, world.taps)
+        self.assertFalse(world.bad_hotbar)
+        self.assertTrue(any(step.get("kind") == "harvest" for step in runner.trace))
+
+    def test_till_equips_hoe_from_memory_slot_and_grows_pits(self):
+        world = _FarmWorld()
+        world.add(_unit("farm_soil_moisture", [], x=10.0, z=10.0))
+        world.add({"prefab": None, "actions": [114, 196, 222], "x": 10.0, "z": 10.0})
+        offsets = [-1.33, 0.0, 1.33]
+        points = [(10.0 + dx, 10.0 + dz) for dz in offsets for dx in offsets]
+        for x, z in points[:8]:
+            world.add({"prefab": None, "actions": [223], "x": x, "z": z})
+        world.inventory_items = [
+            {"prefab": "farm_hoe", "slot": 2, "num": 1, "dur": 15, "left": 15},
+        ]
+        world.inventory = {"farm_hoe": 1}
+        world.equipped = {"hand": {"prefab": "axe", "dur": 20}}
+        got = _runner(world).till()
+        self.assertTrue(got["ok"], got["reason"])
+        report = farming.tile_pit_report(world.nearby, 10.0, 10.0)
+        self.assertEqual(report["empty"], 9)
+        self.assertEqual(world.equipped["hand"]["prefab"], "farm_hoe")
+        self.assertIn((1600 + 2 * 130, 225), world.taps)
+        self.assertIn(_FarmWorld.MENU, world.taps)
+        self.assertIn(_FarmWorld.TOOL, world.taps)
+        self.assertNotIn(_FarmWorld.HOTBAR, world.taps)
+        self.assertLess(world.taps.index((1860, 225)), world.taps.index(_FarmWorld.MENU))
+        self.assertLess(world.taps.index(_FarmWorld.MENU), world.taps.index(_FarmWorld.TOOL))
+
+    def test_till_need_hoe_when_missing_or_exhausted(self):
+        world = _FarmWorld()
+        world.add(_unit("farm_soil_moisture", [], x=10.0, z=10.0))
+        world.add({"prefab": None, "actions": [114, 196, 222], "x": 10.0, "z": 10.0})
+        missing = _runner(world).till()
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["code"], "need_hoe")
+        self.assertIn("farm_hoe", missing["reason"])
+        self.assertIn("制作", missing["reason"])
+        self.assertNotIn(_FarmWorld.TOOL, world.taps)
+
+        world.inventory_items = [
+            {"prefab": "farm_hoe", "slot": 1, "num": 1, "dur": 0, "left": 0},
+        ]
+        world.inventory = {"farm_hoe": 1}
+        world.taps = []
+        dead = _runner(world).till()
+        self.assertEqual(dead["code"], "need_hoe")
+        self.assertIn("耐久", dead["reason"])
+        self.assertEqual(world.taps, [])
+
+    def test_plant_alternates_and_rereads_slot(self):
+        world = _FarmWorld()
+        pits = []
+        for x in (0.0, 1.33):
+            pits.append(world.add({"prefab": None, "actions": [223, 329], "x": x, "z": 0.0}))
+            pits.append(world.add({"prefab": None, "actions": [223], "x": x, "z": 1.33}))
+        world.inventory = {"dragonfruit_seeds": 4, "tomato_seeds": 4}
+        world.inventory_items = [
+            {"prefab": "dragonfruit_seeds", "slot": 3, "num": 4},
+            {"prefab": "tomato_seeds", "slot": 8, "num": 4},
+        ]
+        runner = _runner(world)
+        got = runner.plant()
+        self.assertTrue(got["ok"], got["reason"])
+        self.assertEqual(got["details"]["by_crop"], {"dragonfruit": 2, "tomato": 2})
+        kinds = {}
+        for pit in pits:
+            kinds.setdefault(farming.crop_name_of(pit), 0)
+            kinds[farming.crop_name_of(pit)] += 1
+        self.assertEqual(kinds, {"dragonfruit": 2, "tomato": 2})
+        for pit in pits:
+            if abs(pit["z"]) < 0.2:
+                self.assertEqual(farming.crop_name_of(pit), "dragonfruit")
+            else:
+                self.assertEqual(farming.crop_name_of(pit), "tomato")
+        slot_taps = [xy for xy in world.taps if xy[1] < 900 and xy[0] >= 1600 and xy != _FarmWorld.MENU
+                     and xy not in (_FarmWorld.BAG_OPEN, _FarmWorld.BAG_CLOSE, _FarmWorld.INTERACT, _FarmWorld.TOOL)]
+        self.assertIn((1990, 225), world.taps)
+        self.assertIn((1860, 485), world.taps)
+        self.assertIn((1990, 355), world.taps)
+        self.assertLess(world.taps.index((1990, 225)), world.taps.index((1860, 485)))
+        self.assertLess(world.taps.index((1860, 485)), world.taps.index((1990, 355)))
+        self.assertNotIn(_FarmWorld.HOTBAR, world.taps)
+        self.assertFalse(world.bad_hotbar)
+        self.assertTrue(all(step.get("y", 0) < 900 for step in runner.trace if step.get("op") == "tap"))
+        self.assertTrue(any(step.get("op") == "walk" and step.get("arrive") == 0.6 for step in runner.trace))
+        walks = [step for step in runner.trace if step.get("op") == "walk"]
+        self.assertAlmostEqual(walks[0]["x"], 0.0)
+        self.assertAlmostEqual(walks[1]["x"], 1.33)
+        self.assertNotIn(_FarmWorld.HOTBAR, slot_taps)
+
+    def test_plant_need_seeds_does_not_touch_hotbar(self):
+        world = _FarmWorld()
+        world.add({"prefab": None, "actions": [329], "x": 0.0, "z": 0.0})
+        got = _runner(world).plant()
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["code"], "need_seeds")
+        self.assertNotIn(_FarmWorld.HOTBAR, world.taps)
+        self.assertFalse(world.bad_hotbar)
+        self.assertTrue(world.nearby[0].get("actions"))
+
+    def test_water_refills_at_pond_with_tool_not_interact(self):
+        world = _FarmWorld()
+        self._tiles(world)
+        world.add({"prefab": "pond", "actions": [], "x": 20.5, "z": 0.8})
+        world.equipped = {"hand": {"prefab": "wateringcan", "dur": 10, "left": 10}}
+        world.inventory = {"wateringcan": 1}
+        got = _runner(world).water()
+        self.assertTrue(got["ok"], got["reason"])
+        self.assertTrue(got["details"]["refilled"])
+        self.assertEqual(got["details"]["watered"], 4)
+        self.assertGreaterEqual(world.equipped["hand"]["dur"], 80)
+        self.assertNotIn(_FarmWorld.INTERACT, world.taps)
+        self.assertFalse(world.bad_lamp)
+        self.assertIn(_FarmWorld.TOOL, world.taps)
+        self.assertGreaterEqual(world.taps.count(_FarmWorld.TOOL), 5)
+
+    def test_water_refill_trace_and_skip_when_full(self):
+        world = _FarmWorld()
+        self._tiles(world)
+        world.add({"prefab": "pond", "actions": [], "x": 20.5, "z": 0.8})
+        world.equipped = {"hand": {"prefab": "wateringcan", "dur": 10, "left": 10}}
+        runner = _runner(world)
+        got = runner.water()
+        self.assertTrue(got["ok"], got["reason"])
+        walks = [step for step in runner.trace if step.get("op") == "walk"]
+        self.assertAlmostEqual(walks[0]["x"], 20.5)
+        self.assertAlmostEqual(walks[0]["z"], 0.8)
+        self.assertNotIn(_FarmWorld.INTERACT, world.taps)
+        self.assertFalse(world.bad_lamp)
+
+        full = _FarmWorld()
+        self._tiles(full)
+        full.add({"prefab": "pond", "actions": [], "x": 20.5, "z": 0.8})
+        full.equipped = {"hand": {"prefab": "wateringcan", "dur": 40, "left": 40}}
+        runner = _runner(full)
+        got = runner.water()
+        self.assertTrue(got["ok"], got["reason"])
+        self.assertFalse(got["details"]["refilled"])
+        walks = [step for step in runner.trace if step.get("op") == "walk"]
+        self.assertNotAlmostEqual(walks[0]["x"], 20.5)
+        self.assertEqual(full.taps.count(_FarmWorld.TOOL), 4)
+        self.assertNotIn(_FarmWorld.INTERACT, full.taps)
+
+    def test_tend_closes_bag_then_talks_until_zero(self):
+        world = _FarmWorld()
+        world.add(_unit("farm_plant_tomato", [273], x=1.0, z=0.0))
+        world.add(_unit("farm_plant_dragonfruit_build", [273], x=3.0, z=0.5))
+        runner = _runner(world)
+        runner.bag_open = True
+        got = runner.tend()
+        self.assertTrue(got["ok"], got["reason"])
+        self.assertEqual(got["details"]["left"], 0)
+        self.assertEqual(got["details"]["tended"], 2)
+        self.assertEqual(world.taps[0], _FarmWorld.BAG_CLOSE)
+        self.assertIn(_FarmWorld.INTERACT, world.taps)
+        self.assertFalse(any(273 in (u.get("actions") or []) for u in world.nearby))
+
+    def test_full_chain_and_dry_run_does_not_tap(self):
+        world = _FarmWorld()
+        self._tiles(world)
+        offsets = [-1.33, 0.0, 1.33]
+        for cx, cz in ((0.0, 0.0), (4.0, 0.0), (0.0, 4.0), (4.0, 4.0)):
+            for dz in offsets:
+                for dx in offsets:
+                    world.add(_unit("farm_plant_potato", [], x=cx + dx, z=cz + dz))
+        world.add(_unit("farm_plant_tomato", [8], x=8.0, z=8.0))
+        world.add({"prefab": "tomato_seeds", "actions": [9], "x": 8.2, "z": 8.1})
+        world.add(_unit("farm_soil_debris", [11], x=8.5, z=7.5))
+        world.add(_unit("farm_plant_dragonfruit_build", [273], x=7.0, z=7.0))
+        world.add({"prefab": None, "actions": [223], "x": 30.0, "z": 30.0})
+        world.add({"prefab": None, "actions": [329], "x": 30.0, "z": 31.33})
+        world.inventory = {
+            "dragonfruit_seeds": 2, "tomato_seeds": 2, "wateringcan": 1,
+            "farm_hoe": 1, "soil_amender_fermented": 4, "compost": 4,
+            "fertilizer": 4,
+        }
+        world.inventory_items = [
+            {"prefab": "dragonfruit_seeds", "slot": 3, "num": 2},
+            {"prefab": "tomato_seeds", "slot": 8, "num": 2},
+            {"prefab": "farm_hoe", "slot": 1, "num": 1, "dur": 20, "left": 20},
+            {"prefab": "soil_amender_fermented", "slot": 5, "num": 4},
+            {"prefab": "compost", "slot": 6, "num": 4},
+            {"prefab": "fertilizer", "slot": 7, "num": 4},
+        ]
+        world.equipped = {"hand": {"prefab": "wateringcan", "dur": 40, "left": 40}}
+        got = _runner(world).full()
+        self.assertTrue(got["ok"], got["reason"])
+        self.assertEqual(list(got["details"]["stages"]), [
+            "harvest", "clear", "till", "fertilize", "plant", "water", "tend",
+        ])
+        self.assertIn("fertilize", got["details"]["stages"])
+        self.assertEqual(
+            got["details"]["stages"]["fertilize"]["details"]["applied"],
+            {"formula": 4, "compost": 4, "manure": 4},
+        )
+        self.assertTrue(all(got["details"]["stages"][name]["ok"] for name in got["details"]["stages"]))
+        self.assertFalse(any(8 in (u.get("actions") or []) for u in world.nearby if farming.is_farm_plant(u)))
+        self.assertFalse(any(farming.is_clearable_debris(u) for u in world.nearby))
+        self.assertFalse(any(farming.needs_tend_talk(u) for u in world.nearby))
+        self.assertFalse(any(farming.is_plantable_pit(u) for u in world.nearby))
+        self.assertFalse(world.bad_hotbar)
+
+        bare = _FarmWorld()
+        bare.add(_unit("farm_plant_tomato", [8], x=1, z=1))
+        calls = []
+
+        def boom(x, y=None):
+            calls.append((x, y))
+            raise AssertionError("dry-run 不应点击")
+
+        import farm_run
+        runner = farm_run.FarmRunner(
+            read_fn=bare.snapshot, tap_fn=boom, move_skill=object(),
+            dry_run=True, log_fn=lambda _t: None, sleep_fn=lambda _s: None,
+        )
+        planned = runner.harvest()
+        self.assertEqual(calls, [])
+        self.assertTrue(any(step.get("op") == "tap" for step in runner.trace))
+        self.assertTrue(planned.get("ok") or planned.get("code") in ("OK", "BLOCKED", "DRY_RUN"))
+
+    def test_fallback_bag_menu_coords_split_plant_and_equip(self):
+        import farm_run
+        self.assertEqual(farm_run.FALLBACK_XY["plant"], (2005, 185))
+        self.assertEqual(farm_run.FALLBACK_XY["equip"], (2005, 115))
+        self.assertEqual(farm_run.FALLBACK_XY["fertilize"], (2005, 115))
+        self.assertIn("fertilize", farm_run.MODES)
+
+    def test_ensure_hand_lazy_loads_after_open_bag(self):
+        import farm_run
+        world = _LazyBagWorld()
+        world.inventory = {"farm_hoe": 1}
+        world.inventory_items = [
+            {"prefab": "farm_hoe", "slot": 4, "num": 1, "dur": 12, "left": 12},
+        ]
+        world.equipped = {"hand": {"prefab": "axe", "dur": 20}}
+        self.assertIsNone(farm_run.find_bag_item(
+            world.snapshot(units=False, inventory=True), "farm_hoe",
+        ))
+        runner = _runner(world)
+        got = runner.ensure_hand("farm_hoe")
+        self.assertTrue(got["ok"], got["reason"])
+        self.assertEqual(world.equipped["hand"]["prefab"], "farm_hoe")
+        self.assertIn(_FarmWorld.BAG_OPEN, world.taps)
+        self.assertIn((1600 + 4 * 130, 225), world.taps)
+        self.assertIn(_FarmWorld.EQUIP, world.taps)
+        self.assertIn(_FarmWorld.BAG_CLOSE, world.taps)
+        self.assertFalse(world.bad_hotbar)
+
+        empty = _LazyBagWorld()
+        empty.equipped = {"hand": {"prefab": "axe", "dur": 20}}
+        got = _runner(empty).ensure_hand("farm_hoe")
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["code"], "need_hoe")
+        self.assertIn(_FarmWorld.BAG_OPEN, empty.taps)
+        self.assertIn(_FarmWorld.BAG_CLOSE, empty.taps)
+
+    def test_fertilize_three_types_on_four_tiles(self):
+        world = _FarmWorld()
+        self._tiles(world)
+        world.inventory = {
+            "soil_amender_fermented": 4, "compost": 4, "fertilizer": 4,
+        }
+        world.inventory_items = [
+            {"prefab": "soil_amender_fermented", "slot": 0, "num": 4},
+            {"prefab": "compost", "slot": 1, "num": 4},
+            {"prefab": "fertilizer", "slot": 2, "num": 4},
+        ]
+        runner = _runner(world)
+        got = runner.fertilize()
+        self.assertTrue(got["ok"], got["reason"])
+        self.assertEqual(got["code"], "OK")
+        self.assertEqual(
+            got["details"]["applied"],
+            {"formula": 4, "compost": 4, "manure": 4},
+        )
+        self.assertEqual(got["details"]["tiles"], 4)
+        self.assertEqual(got["details"]["missing"], [])
+        self.assertEqual(len(world.fertilized), 12)
+        prefs = [pref for _x, _z, pref in world.fertilized]
+        self.assertEqual(prefs.count("soil_amender_fermented"), 4)
+        self.assertEqual(prefs.count("compost"), 4)
+        self.assertEqual(prefs.count("fertilizer"), 4)
+        self.assertNotIn(_FarmWorld.HOTBAR, world.taps)
+        self.assertNotIn(_FarmWorld.PLANT, world.taps)
+        self.assertFalse(world.bad_hotbar)
+        self.assertIn((1600, 225), world.taps)
+        self.assertIn((1730, 225), world.taps)
+        self.assertIn((1860, 225), world.taps)
+        walks = [step for step in runner.trace if step.get("op") == "walk"]
+        self.assertEqual(len(walks), 4)
+        self.assertTrue(all(step.get("arrive") == 0.8 for step in walks))
+
+    def test_fertilize_missing_reports_need_fertilizer_and_keeps_going(self):
+        world = _FarmWorld()
+        self._tiles(world)
+        world.inventory = {"compost": 4}
+        world.inventory_items = [
+            {"prefab": "compost", "slot": 1, "num": 4},
+        ]
+        logs = []
+        got = _runner(world, log_fn=logs.append).fertilize()
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["code"], "need_fertilizer")
+        self.assertEqual(
+            got["details"]["applied"],
+            {"formula": 0, "compost": 4, "manure": 0},
+        )
+        self.assertIn("缺催长剂", got["details"]["missing"])
+        self.assertIn("缺便便", got["details"]["missing"])
+        self.assertTrue(any("缺催长剂" in text for text in logs))
+        self.assertTrue(any("缺便便" in text for text in logs))
+        self.assertEqual(len(world.fertilized), 4)
+        self.assertNotIn(_FarmWorld.HOTBAR, world.taps)
+        self.assertFalse(world.bad_hotbar)
+
+    def test_fertilize_poll_succeeds_when_second_read_updates(self):
+        world = _FarmWorld()
+        world.add(_unit("farm_soil_moisture", [], x=10.0, z=10.0))
+        world.add({"prefab": None, "actions": [114, 196, 222], "x": 10.0, "z": 10.0})
+        world.inventory = {"compost": 1}
+        world.inventory_items = [
+            {"prefab": "compost", "slot": 1, "num": 1},
+        ]
+        world.fert_delay_reads = 1
+        sleeps = []
+        runner = _runner(
+            world, sleep_fn=sleeps.append, settle_s=0.45,
+            formula_per_tile=0, compost_per_tile=1, manure_per_tile=0,
+        )
+        got = runner.fertilize()
+        self.assertTrue(got["ok"], got["reason"])
+        self.assertEqual(
+            got["details"]["applied"],
+            {"formula": 0, "compost": 1, "manure": 0},
+        )
+        self.assertEqual(len(world.fertilized), 1)
+        self.assertTrue(sleeps)
+
+    def test_till_stops_when_memory_does_not_grow(self):
+        world = _FarmWorld()
+        world.add(_unit("farm_soil_moisture", [], x=10.0, z=10.0))
+        world.add({"prefab": None, "actions": [114, 196, 222], "x": 10.0, "z": 10.0})
+        world.equipped = {"hand": {"prefab": "farm_hoe", "dur": 20}}
+
+        def no_grow(x, y=None):
+            world.taps.append((int(x), int(y) if y is not None else 0))
+
+        class _Move(object):
+            def walk_to(self, pos_fn, target, arrive_dist=0.9, max_steps=10, **kwargs):
+                z = target[2] if len(target) > 2 else target[1]
+                world.position = [float(target[0]), 0.0, float(z)]
+                return {"arrived": True, "dist": 0.0}
+
+        import farm_run
+        runner = farm_run.FarmRunner(
+            read_fn=world.snapshot, tap_fn=no_grow, move_skill=_Move(),
+            log_fn=lambda _t: None, sleep_fn=lambda _s: None,
+        )
+        got = runner.till()
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["code"], "TILL_STALLED")
+        tool_taps = [xy for xy in world.taps if xy == _FarmWorld.TOOL]
+        self.assertGreaterEqual(len(tool_taps), 1)
+        self.assertLessEqual(len(tool_taps), 4)
+
+
 if __name__ == "__main__":
     unittest.main()
