@@ -3,8 +3,9 @@
 
 挖苗：走到目标旁点工具键 (1904, 660)，内存确认植株消失后用 (1955, 828) 捡掉落。
 真机铲掉 grass1 后地上仍叫 grass1 且带拾取码 9，进包才变成 dug_grass。
-栽种：开背包按真实 slot 点格子，放置 (2005, 115)，绿勾 (1185, 675)。不走快捷栏。
-便便桶施肥走 (2005, 85)，便便走 (2005, 185)。
+栽种：开背包按真实 slot 点格子，放置 (2005, 150)，居中绿勾 (1272, 745)。不走快捷栏。
+预览红叉/绿勾走 preview_ui_xy。点红叉退出后背包会自己弹出，再 close_bag()。
+便便桶施肥走 (2005, 65)（150 是拆分、250 是丢弃），便便走 (2005, 185)。
 """
 import argparse
 import os
@@ -15,8 +16,15 @@ import farm_run
 
 MODES = ("status", "dig", "plant_grid", "fertilize_transplants")
 PICKUP_XY = (1955, 828)
-PLACE_XY = (2005, 115)
-CONFIRM_XY = (1185, 675)
+PLACE_XY = (2005, 150)
+CONFIRM_XY = (1272, 745)
+# 居中红叉实测默认。正中投影是 (1128, 745)，差 2px，在 8px 精度内。
+# 有角色/格子坐标时走 preview_ui_xy，没有坐标才退回这一颗。
+CANCEL_XY = (1130, 745)
+# 便便桶菜单「施肥」中心。同菜单 150 是拆分，250 是丢弃。便便/鸟粪仍走 (2005, 185)。
+FERTILIZE_BUCKET_XY = (2005, 65)
+# 真机官方自动网格间距。草/树苗 1.0，浆果丛 2.0。矩阵间距仍由调用方 spacing 决定。
+TRANSPLANT_GRID_STEP = {"grass": 1.0, "sapling": 1.0, "berrybush": 2.0}
 DEFAULT_ORIGIN = (-24.0, -4.0)
 DIG_ARRIVE = 1.1
 PLANT_ARRIVE = 0.35
@@ -93,6 +101,29 @@ def parse_xy(value, default):
         return (int(float(parts[0])), int(float(parts[1])))
     except ValueError:
         return default
+
+
+def preview_ui_xy(pos, cell):
+    """0° 视角下，栽种预览格子相对角色的红叉/绿勾。8px 精度。
+
+    sx = 1200 + 72 * (px - cx)
+    sy = 540 - 65 * (pz - cz)
+    btn_y = clamp(round(sy + 205), 120, 985)
+    红叉在 sx-72，绿勾在 sx+72，x 钳在 [80, 2320]。
+    pos/cell 可以是 (x, z)、(x, y, z) 或带 x/z 的字典。解不开返回 None。
+    """
+    origin = farming._xz(pos)
+    point = farming._xz(cell)
+    if origin is None or point is None:
+        return None
+    cx, cz = origin
+    px, pz = point
+    sx = 1200.0 + 72.0 * (px - cx)
+    sy = 540.0 - 65.0 * (pz - cz)
+    btn_y = min(985, max(120, int(round(sy + 205))))
+    x_xy = (max(80, min(2320, int(round(sx - 72)))), btn_y)
+    ok_xy = (max(80, min(2320, int(round(sx + 72)))), btn_y)
+    return (x_xy, ok_xy)
 
 
 def _count_map(mapping, kind):
@@ -244,7 +275,15 @@ class TransplantRunner(farm_run.FarmRunner):
         self.max_steps = self._nonneg(max_steps, 60)
         self.layout = str(layout or "horizontal")
         self.confirm_xy = parse_xy(confirm_xy, CONFIRM_XY)
+        self.cancel_xy = CANCEL_XY
+        # CLI 默认字符串会解析成 CONFIRM_XY，那不算覆盖，仍走投影。
+        self._confirm_overridden = (
+            confirm_xy is not None and self.confirm_xy != CONFIRM_XY
+        )
         self.place_xy = parse_xy(place_xy, PLACE_XY)
+        # farm_run 兜底仍是旧点。移植施肥只改本实例，不碰农田那条路径。
+        if isinstance(getattr(self, "ui", None), dict):
+            self.ui["fertilize_bucket"] = FERTILIZE_BUCKET_XY
         self.pickup_xy = parse_xy(pickup_xy, PICKUP_XY)
         self.refresh_bag_every = self._nonneg(refresh_bag_every, 8)
         self._skip_ids = set()
@@ -610,9 +649,32 @@ class TransplantRunner(farm_run.FarmRunner):
     def _landed(self, units, cell, kind):
         return self._occupied(units, cell, kind)
 
+    def _preview_points(self, cell):
+        """预览红叉/绿勾。显式 confirm 覆盖只替换绿勾，红叉仍走投影。"""
+        pos = self._position()
+        got = preview_ui_xy(pos, cell) if pos is not None else None
+        if not got:
+            return self.cancel_xy, self.confirm_xy
+        x_xy, ok_xy = got
+        if self._confirm_overridden:
+            ok_xy = self.confirm_xy
+        return x_xy, ok_xy
+
+    def _exit_preview(self, cell):
+        """点红叉退出栽种预览。真机退出后背包会自动重新弹出，顺手关掉。
+
+        白叉是 bag_close (2212, 75)，不是 panel_close。先把 bag_open 记上，
+        否则 close_bag 以为包没开，会漏点。
+        """
+        x_xy, _ok_xy = self._preview_points(cell)
+        self.tap(x_xy, "cancel")
+        self.bag_open = True
+        self.close_bag()
+
     def _plant_dug(self, cell, kind):
         if not self._approach(cell["x"], cell["z"], PLANT_ARRIVE, PLANT_LIMIT):
             return False, "走不到格点"
+        _x_xy, ok_xy = self._preview_points(cell)
         self.open_bag()
         snap = self.read(units=False, inventory=True)
         item = find_dug_item(snap, kind)
@@ -629,7 +691,7 @@ class TransplantRunner(farm_run.FarmRunner):
             self.close_bag()
             return False, "hotbar"
         self.tap(self.place_xy, "place")
-        self.tap(self.confirm_xy, "confirm")
+        self.tap(ok_xy, "confirm")
         if self.dry_run:
             self.bag_open = False
             return True, "dry-run"
@@ -642,20 +704,21 @@ class TransplantRunner(farm_run.FarmRunner):
             return True, "spent"
         item = find_dug_item(snap, kind)
         if item is None:
-            self.close_bag()
+            self._exit_preview(cell)
             return False, "need_dug"
         slot_at = farm_run.slot_xy(item.get("slot"), self.bag_origin, self.bag_step)
         if slot_at is None:
-            self.close_bag()
+            self._exit_preview(cell)
             return False, "no_slot"
         self.tap(slot_at, "bag_slot")
         self.tap(self.place_xy, "place")
-        self.tap(self.confirm_xy, "confirm")
+        self.tap(ok_xy, "confirm")
         confirmed = self._poll_dug(cell, kind, before)
         fresh = self.read(units=False, inventory=True)
-        self.close_bag()
         if confirmed or bag_kind_count(fresh, kind) < before:
+            self.close_bag()
             return True, "planted"
+        self._exit_preview(cell)
         return False, "unconfirmed"
 
     def _poll_dug(self, cell, kind, before):
@@ -783,11 +846,11 @@ def build_parser():
         help="三区并排或纵排",
     )
     parser.add_argument(
-        "--confirm", default="1185,675",
+        "--confirm", default="1272,745",
         help="放置后的绿勾确认坐标 X,Y",
     )
     parser.add_argument(
-        "--place", default="2005,115",
+        "--place", default="2005,150",
         help="移植体放置按钮 X,Y",
     )
     parser.add_argument("--verbose", action="store_true")

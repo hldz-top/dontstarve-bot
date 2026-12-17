@@ -2061,8 +2061,10 @@ class FarmExperienceTests(unittest.TestCase):
 
 class _TransplantWorld(_FarmWorld):
     PICKUP = (1955, 828)
-    PLACE = (2005, 115)
-    CONFIRM = (1185, 675)
+    PLACE = (2005, 150)
+    CONFIRM = (1272, 745)
+    # 移植路径便便桶施肥是 (2005, 65)。农田兜底仍是父类的 (2005, 85)。
+    FERTILIZE_BUCKET = (2005, 65)
 
     def __init__(self):
         super(_TransplantWorld, self).__init__()
@@ -2245,9 +2247,16 @@ class TransplantRunTests(unittest.TestCase):
         self.assertEqual(args.spacing, 1.5)
         self.assertEqual(args.zone_gap, 3.0)
         self.assertEqual(args.max_steps, 60)
+        self.assertEqual(args.place, "2005,150")
+        self.assertEqual(args.confirm, "1272,745")
         self.assertEqual(transplant_run.PICKUP_XY, (1955, 828))
-        self.assertEqual(transplant_run.PLACE_XY, (2005, 115))
-        self.assertEqual(transplant_run.CONFIRM_XY, (1185, 675))
+        self.assertEqual(transplant_run.PLACE_XY, (2005, 150))
+        self.assertEqual(transplant_run.CONFIRM_XY, (1272, 745))
+        self.assertEqual(transplant_run.CANCEL_XY, (1130, 745))
+        self.assertEqual(transplant_run.FERTILIZE_BUCKET_XY, (2005, 65))
+        self.assertEqual(transplant_run.TRANSPLANT_GRID_STEP, {
+            "grass": 1.0, "sapling": 1.0, "berrybush": 2.0,
+        })
 
     def test_status_sums_bag_warehouse_and_planted(self):
         world = _TransplantWorld()
@@ -2558,10 +2567,13 @@ class TransplantRunTests(unittest.TestCase):
         self.assertFalse(any(farming.is_barren_transplant(u) for u in world.nearby))
         sap = next(u for u in world.nearby if u.get("prefab") == "sapling")
         self.assertIn(50, sap.get("actions") or [])
-        self.assertIn((2005, 85), world.taps)
+        self.assertIn((2005, 65), world.taps)
+        self.assertNotIn((2005, 85), world.taps)
         self.assertNotIn((2005, 185), world.taps)
         self.assertEqual(world.inventory_items[0]["dur"], 6)
         self.assertFalse(world.bad_hotbar)
+        bucket_runner = _transplant_runner(world, max_steps=1)
+        self.assertEqual(bucket_runner.xy("fertilize_bucket"), (2005, 65))
 
         berries = _TransplantWorld()
         berries.add(_unit("berrybush", [50], x=2.0, z=1.0))
@@ -2569,6 +2581,7 @@ class TransplantRunTests(unittest.TestCase):
         got = _transplant_runner(berries, max_steps=5).fertilize_transplants()
         self.assertTrue(got["ok"], got["reason"])
         self.assertEqual(got["details"]["fertilized"], 1)
+        self.assertNotIn((2005, 65), berries.taps)
         self.assertNotIn((2005, 85), berries.taps)
         self.assertIn((2005, 185), berries.taps)
         self.assertEqual(berries.inventory["poop"], 2)
@@ -2580,8 +2593,76 @@ class TransplantRunTests(unittest.TestCase):
         self.assertFalse(got["ok"])
         self.assertEqual(got["code"], "need_manure")
         self.assertIn(50, dry.nearby[0].get("actions") or [])
+        self.assertNotIn((2005, 65), dry.taps)
         self.assertNotIn((2005, 85), dry.taps)
         self.assertNotIn((2005, 185), dry.taps)
+
+    def test_preview_ui_xy_projects_and_clamps(self):
+        import transplant_run
+        centered = transplant_run.preview_ui_xy((0.0, 0.0), {"x": 0.0, "z": 0.0})
+        self.assertEqual(centered, ((1128, 745), (1272, 745)))
+        self.assertEqual(centered[1], transplant_run.CONFIRM_XY)
+        self.assertEqual(transplant_run.CANCEL_XY, (1130, 745))
+        self.assertLessEqual(abs(centered[0][0] - transplant_run.CANCEL_XY[0]), 8)
+
+        # (x, y, z) 角色坐标 + 东 1、北 1 的格子。
+        shifted = transplant_run.preview_ui_xy((10.0, 0.0, 4.0), (11.0, 5.0))
+        self.assertEqual(shifted, ((1200, 680), (1344, 680)))
+
+        low_x = transplant_run.preview_ui_xy((0.0, 0.0), (-20.0, 0.0))
+        self.assertEqual(low_x, ((80, 745), (80, 745)))
+        high_x = transplant_run.preview_ui_xy((0.0, 0.0), (20.0, 0.0))
+        self.assertEqual(high_x, ((2320, 745), (2320, 745)))
+        high_y = transplant_run.preview_ui_xy((0.0, 0.0), (0.0, -10.0))
+        self.assertEqual(high_y, ((1128, 985), (1272, 985)))
+        low_y = transplant_run.preview_ui_xy((0.0, 0.0), (0.0, 10.0))
+        self.assertEqual(low_y, ((1128, 120), (1272, 120)))
+        # 半像素走 round 的银行家舍入，不改成 int(x + 0.5)。
+        half = transplant_run.preview_ui_xy((0.0, 0.0), (0.0, 0.5 / 65.0))
+        self.assertEqual(half[0][1], 744)
+        self.assertIsNone(transplant_run.preview_ui_xy(None, (0.0, 0.0)))
+        self.assertIsNone(transplant_run.preview_ui_xy((0.0, 0.0), None))
+
+    def test_offset_preview_uses_projection_then_cancel_closes_bag(self):
+        import transplant_run
+        world = _TransplantWorld()
+        _give(world, "dug_grass", 1, 1)
+        runner = _transplant_runner(
+            world, origin=(0.0, 0.0), rows=1, cols=1, spacing=1.5,
+            zone="grass", max_steps=2,
+        )
+
+        def walk_to(pos_fn, target, arrive_dist=0.9, max_steps=10, **kwargs):
+            z = target[2] if len(target) > 2 else target[1]
+            # 停在格点东 0.5，仍小于 PLANT_LIMIT 0.55，绿勾不再是居中默认。
+            world.position = [float(target[0]) + 0.5, 0.0, float(z)]
+            return {"arrived": True, "dist": 0.5}
+
+        runner.move_skill.walk_to = walk_to
+        got = runner.plant_grid()
+        self.assertFalse(got["ok"])
+        walks = [step for step in runner.trace if step.get("op") == "walk"]
+        self.assertTrue(walks)
+        cell = {"x": walks[0]["x"], "z": walks[0]["z"]}
+        pos = (cell["x"] + 0.5, cell["z"])
+        x_xy, ok_xy = transplant_run.preview_ui_xy(pos, cell)
+        self.assertNotEqual(ok_xy, transplant_run.CONFIRM_XY)
+        confirms = [
+            (step["x"], step["y"]) for step in runner.trace
+            if step.get("op") == "tap" and step.get("kind") == "confirm"
+        ]
+        cancels = [
+            (step["x"], step["y"]) for step in runner.trace
+            if step.get("op") == "tap" and step.get("kind") == "cancel"
+        ]
+        self.assertTrue(confirms)
+        self.assertTrue(all(xy == ok_xy for xy in confirms))
+        self.assertEqual(cancels, [x_xy])
+        kinds = [step.get("kind") for step in runner.trace if step.get("op") == "tap"]
+        self.assertLess(kinds.index("cancel"), kinds.index("bag_close"))
+        self.assertIn(_FarmWorld.BAG_CLOSE, world.taps)
+        self.assertNotIn(transplant_run.CONFIRM_XY, world.taps)
+        self.assertEqual(world.inventory["dug_grass"], 1)
 
 
 class _WrongCropWorld(_FarmWorld):
