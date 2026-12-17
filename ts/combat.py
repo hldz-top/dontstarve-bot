@@ -992,7 +992,7 @@ KITE_ARMOR_PREFABS = ("footballhat", "armorwood", "armorgrass")
 KITE_SIGHT_RADIUS = 12.0
 KITE_HAZARD_CLEARANCE = 2.6
 KITE_DODGE_ANGLES = (0.0, 45.0, -45.0, 90.0, -90.0)
-KITE_MAX_CYCLES = 8
+KITE_MAX_CYCLES = 14
 # 前缀兜底的顺序不能乱：spider_warrior 必须排在 spider 前，
 # pig_guard 必须排在 pig_ 前，否则短前缀会把战士/守卫拐走。
 KITE_PREFIX_FALLBACK = (
@@ -1013,7 +1013,7 @@ _POND_HINTS = ("pond",)
 
 
 def _kite_row(label, hits, dodge_dist, dodge_wait_s, bait_first, attack_range,
-              swing_sleep, max_pack, loot, herd_radius=None):
+              swing_sleep, max_pack, loot, herd_radius=None, bait_poke=False):
     row = {
         "label": label,
         "hits": int(hits),
@@ -1024,6 +1024,8 @@ def _kite_row(label, hits, dodge_dist, dodge_wait_s, bait_first, attack_range,
         "swing_sleep": float(swing_sleep),
         "max_pack": int(max_pack),
         "loot": tuple(loot),
+        # 中立怪走近不还手。不先轻捅一刀，第一轮连打会被 0 CD 原地反拍。
+        "bait_poke": bool(bait_poke),
     }
     if herd_radius is not None:
         row["herd_radius"] = float(herd_radius)
@@ -1032,86 +1034,90 @@ def _kite_row(label, hits, dodge_dist, dodge_wait_s, bait_first, attack_range,
 
 # 刀数和躲距落在实机摸索区间里：打1躲1 的 3.8~4.5，打5走1 的 4.6~4.8。
 # 真机手感不对时用 --hits / --dodge-dist 盖掉，不必改这张表。
+# adb tap 自带约 0.16s。swing_sleep 压在 0.20~0.28，连击才落得进攻击间隔。
+# 牛/象打 5 刀大约 1.8s，稳在牛 3.5s 的攻击间隔里。
 KITE_PROFILES = {
     "spider": _kite_row(
         "连击压制", 99, 0.0, 0.0, False, 2.2, 0.25, 2,
         ("silk", "spidergland", "monstermeat"),
     ),
     "tallbird": _kite_row(
-        "打1躲1", 1, 4.5, 0.45, True, 2.4, 0.32, 1, ("meat",),
+        "打1躲1", 1, 4.5, 0.45, True, 2.4, 0.26, 1, ("meat",),
     ),
     "frog": _kite_row(
-        "打1躲1", 1, 3.8, 0.40, True, 2.2, 0.30, 1, ("froglegs",),
+        "打1躲1", 1, 3.8, 0.40, True, 2.2, 0.24, 1, ("froglegs",),
     ),
     "merm": _kite_row(
-        "打1躲1", 1, 4.0, 0.45, True, 2.3, 0.32, 1, ("froglegs",),
+        "打1躲1", 1, 4.0, 0.45, True, 2.3, 0.26, 1, ("froglegs",),
     ),
     "tentacle": _kite_row(
-        "打1躲1", 1, 4.2, 0.50, True, 2.6, 0.34, 1, ("tentaclespike",),
+        "打1躲1", 1, 4.2, 0.50, True, 2.6, 0.28, 1, ("tentaclespike",),
     ),
     "spider_warrior": _kite_row(
-        "打1躲1", 1, 4.3, 0.42, True, 2.3, 0.30, 1,
+        "打1躲1", 1, 4.3, 0.42, True, 2.3, 0.24, 1,
         ("silk", "spidergland", "monstermeat"),
     ),
     "hound": _kite_row(
-        "打2躲1", 2, 4.0, 0.42, True, 2.2, 0.30, 2,
+        "打2躲1", 2, 4.0, 0.42, True, 2.2, 0.24, 2,
         ("monstermeat", "houndstooth"),
     ),
     "firehound": _kite_row(
-        "打2躲1", 2, 4.2, 0.42, True, 2.2, 0.30, 2,
+        "打2躲1", 2, 4.2, 0.42, True, 2.2, 0.24, 2,
         ("monstermeat", "houndstooth"),
     ),
     "icehound": _kite_row(
-        "打2躲1", 2, 4.1, 0.42, True, 2.2, 0.30, 2,
+        "打2躲1", 2, 4.1, 0.42, True, 2.2, 0.24, 2,
         ("monstermeat", "houndstooth"),
     ),
     "pigman": _kite_row(
-        "打2躲1", 2, 3.8, 0.50, True, 2.3, 0.32, 2, ("meat", "pigskin"),
+        "打2躲1", 2, 4.0, 0.45, True, 2.3, 0.22, 2, ("meat", "pigskin"),
+        bait_poke=True,
     ),
     # 新家园真机猪人是 pig_build。engine_prefab 去掉 _build 后是 pig，不是 pigman。
     "pig": _kite_row(
-        "打2躲1", 2, 3.8, 0.50, True, 2.3, 0.32, 2, ("meat", "pigskin"),
+        "打2躲1", 2, 4.0, 0.45, True, 2.3, 0.22, 2, ("meat", "pigskin"),
+        bait_poke=True,
     ),
     "pigguard": _kite_row(
-        "打2躲1", 2, 3.9, 0.50, True, 2.3, 0.32, 2, ("meat", "pigskin"),
+        "打2躲1", 2, 3.9, 0.50, True, 2.3, 0.26, 2, ("meat", "pigskin"),
     ),
     # pig_guard_build 去掉 _build 是 pig_guard，走法和猪人守卫相同。
     "pig_guard": _kite_row(
-        "打2躲1", 2, 3.9, 0.50, True, 2.3, 0.32, 2, ("meat", "pigskin"),
+        "打2躲1", 2, 3.9, 0.50, True, 2.3, 0.26, 2, ("meat", "pigskin"),
     ),
     "knight": _kite_row(
-        "打2躲1", 2, 3.6, 0.55, True, 2.4, 0.34, 2, ("gears",),
+        "打2躲1", 2, 3.6, 0.55, True, 2.4, 0.28, 2, ("gears",),
     ),
     "leif": _kite_row(
-        "打3躲1", 3, 5.0, 0.70, True, 2.8, 0.36, 1, ("livinglog", "monstermeat"),
+        "打3躲1", 3, 5.0, 0.70, True, 2.8, 0.28, 1, ("livinglog", "monstermeat"),
     ),
     "leif_sparse": _kite_row(
-        "打3躲1", 3, 4.8, 0.70, True, 2.8, 0.36, 1, ("livinglog", "monstermeat"),
+        "打3躲1", 3, 4.8, 0.70, True, 2.8, 0.28, 1, ("livinglog", "monstermeat"),
     ),
     "leif_lumpy": _kite_row(
-        "打3躲1", 3, 4.7, 0.70, True, 2.8, 0.36, 1, ("livinglog", "monstermeat"),
+        "打3躲1", 3, 4.7, 0.70, True, 2.8, 0.28, 1, ("livinglog", "monstermeat"),
     ),
     "treeguard": _kite_row(
-        "打3躲1", 3, 5.0, 0.72, True, 2.8, 0.36, 1, ("livinglog", "monstermeat"),
+        "打3躲1", 3, 5.0, 0.72, True, 2.8, 0.28, 1, ("livinglog", "monstermeat"),
     ),
     "catcoon": _kite_row(
-        "打3躲1", 3, 4.5, 0.48, True, 2.3, 0.30, 1, ("meat",),
+        "打3躲1", 3, 4.5, 0.48, True, 2.3, 0.26, 1, ("meat",),
     ),
     "beefalo": _kite_row(
-        "打5走1", 5, 4.8, 0.65, True, 2.8, 0.34, 1,
-        ("meat", "beefalowool", "horn"), herd_radius=14.0,
+        "打5走1", 5, 4.8, 0.55, True, 2.8, 0.20, 1,
+        ("meat", "beefalowool", "horn"), herd_radius=14.0, bait_poke=True,
     ),
     "koalefant_summer": _kite_row(
-        "打5走1", 5, 4.6, 0.65, True, 2.8, 0.34, 1,
-        ("meat", "trunk_summer"), herd_radius=14.0,
+        "打5走1", 5, 4.8, 0.55, True, 2.8, 0.20, 1,
+        ("meat", "trunk_summer"), herd_radius=14.0, bait_poke=True,
     ),
     "koalefant_winter": _kite_row(
-        "打5走1", 5, 4.7, 0.65, True, 2.8, 0.34, 1,
-        ("meat", "trunk_winter"), herd_radius=14.0,
+        "打5走1", 5, 4.8, 0.55, True, 2.8, 0.20, 1,
+        ("meat", "trunk_winter"), herd_radius=14.0, bait_poke=True,
     ),
     "koalefant": _kite_row(
-        "打5走1", 5, 4.6, 0.65, True, 2.8, 0.34, 1,
-        ("meat", "trunk_summer"), herd_radius=14.0,
+        "打5走1", 5, 4.8, 0.55, True, 2.8, 0.20, 1,
+        ("meat", "trunk_summer"), herd_radius=14.0, bait_poke=True,
     ),
 }
 
@@ -1749,7 +1755,9 @@ def kite_rhythm(trace):
 class KiteCombatSkill:
     """主动走位走A。依赖全部可注入，离线单测不碰 adb、不截图。
 
-    节奏：战前门槛 → 可选引诱后撤 → 贴近打 N 刀 → 立刻拉开 → 等挥空 → 再读内存。
+    节奏：战前门槛 → 中立怪先轻捅再拉开，主动怪走近引诱后撤 →
+    贴近打 N 刀 → 立刻拉开 → 等挥空 → 再读血线。
+    走A连段（dodge_dist>0）连击途中不跨 ADB 读血，避免 5 刀被拖过攻击间隔。
     连击压制（dodge_dist=0）不侧闪，每刀都复查增援和血线。
     """
 
@@ -1798,6 +1806,10 @@ class KiteCombatSkill:
         self._pattern = None
         self._target_key = None
         self._last_pos = None
+        self._active_profile = None
+        self._active_unit = None
+        self._active_view = None
+        self._disengage_attempted = False
 
     def execute(self, snap=None, target=None, **kwargs):
         t0 = time.time()
@@ -1805,6 +1817,7 @@ class KiteCombatSkill:
         self._hits = 0
         self._dodges = 0
         self._cycles = 0
+        self._disengage_attempted = False
         snap = snap if isinstance(snap, dict) else (self._nearby() or self._fast() or {})
         snap = snap or {}
         wanted = target if target is not None else kwargs.get("target")
@@ -1847,22 +1860,28 @@ class KiteCombatSkill:
             self._start_hp = _hp_of(snap)
         self._last_hp = self._start_hp
         view = snap
+        self._active_profile = profile
+        self._active_unit = unit
+        self._active_view = view
         if profile.get("bait_first") and float(profile.get("dodge_dist") or 0) > 0:
             ok, err = self._bait(view, unit, profile, t0)
             if not ok:
                 return err
             view = self._refresh(view)
             self._last_pos = self._player_pos(self._last_pos)
+            self._active_view = view
             located = self._locate(view)
             if located is None and _view_has_units(view):
                 return self._fail(t0, "TARGET_LOST", "引诱时目标消失", False)
             if located is not None:
                 unit = located
+                self._active_unit = unit
             abort = self._mid_abort(view, profile, t0)
             if abort is not None:
                 return abort
         while self._cycles < self.max_cycles:
             view = self._refresh(view)
+            self._active_view = view
             located = self._locate(view)
             if located is None:
                 if self._hits > 0 and _view_has_units(view):
@@ -1871,12 +1890,16 @@ class KiteCombatSkill:
                     return self._fail(t0, "TARGET_LOST", "目标消失，未击杀", False)
             else:
                 unit = located
+                self._active_unit = unit
             abort = self._mid_abort(view, profile, t0)
             if abort is not None:
                 return abort
-            hp_abort = self._hp_abort(t0)
-            if hp_abort is not None:
-                return hp_abort
+            # 走A连段只在后撤之后读血。连击里每刀读一次内存，5 刀会被拖过攻击间隔。
+            kite = float(profile.get("dodge_dist") or 0) > 0
+            if not kite:
+                hp_abort = self._hp_abort(t0)
+                if hp_abort is not None:
+                    return hp_abort
             self._cycles += 1
             if not self._approach(unit, profile.get("attack_range") or 2.2, "strike"):
                 return self._fail(t0, "FLEE_ABORT", "贴近失败，熔断撤离", False)
@@ -1887,21 +1910,24 @@ class KiteCombatSkill:
                 self.trace.append({"op": "hit"})
                 self._hits += 1
                 self._pause(profile.get("swing_sleep") or 0)
+                if kite:
+                    continue
                 hp_abort = self._hp_abort(t0)
                 if hp_abort is not None:
                     return hp_abort
-                if float(profile.get("dodge_dist") or 0) <= 0:
-                    view = self._refresh(view)
-                    if self._locate(view) is None and _view_has_units(view):
-                        return self._victory(t0)
-                    abort = self._mid_abort(view, profile, t0)
-                    if abort is not None:
-                        return abort
-            if float(profile.get("dodge_dist") or 0) > 0:
+                view = self._refresh(view)
+                self._active_view = view
+                if self._locate(view) is None and _view_has_units(view):
+                    return self._victory(t0)
+                abort = self._mid_abort(view, profile, t0)
+                if abort is not None:
+                    return abort
+            if kite:
                 if not self._dodge(view, unit, profile, "kite"):
                     return self._fail(t0, "FLEE_ABORT", "躲避走位失败，熔断撤离", False)
                 self._pause(profile.get("dodge_wait_s") or 0)
                 view = self._refresh(view)
+                self._active_view = view
                 if self._locate(view) is None and _view_has_units(view):
                     return self._victory(t0)
                 abort = self._mid_abort(view, profile, t0)
@@ -1949,6 +1975,29 @@ class KiteCombatSkill:
         return True, "", ""
 
     def _bait(self, view, unit, profile, t0):
+        if profile.get("bait_poke"):
+            # 中立怪靠走进攻击范围不会挥拳。先贴到攻击距离轻捅 1 刀，立刻拉开躲第一下。
+            reach = profile.get("attack_range") or 2.2
+            if not self._approach(unit, reach, "bait"):
+                return False, self._fail(t0, "FLEE_ABORT", "引诱贴近失败，熔断撤离", False)
+            self._last_pos = self._player_pos(self._last_pos)
+            attack_xy = self._attack_xy()
+            if attack_xy is None:
+                return False, self._fail(
+                    t0, "UNVERIFIED_COORDS", "攻击键未验证，拒绝盲点开打", False,
+                )
+            _tap(self.tap_fn, attack_xy)
+            self.trace.append({"op": "hit", "kind": "bait_poke"})
+            self._hits += 1
+            try:
+                swing = float(profile.get("swing_sleep") or 0.18)
+            except (TypeError, ValueError):
+                swing = 0.18
+            self._pause(min(0.18, swing))
+            if not self._dodge(view, unit, profile, "bait"):
+                return False, self._fail(t0, "FLEE_ABORT", "引诱后撤失败，熔断撤离", False)
+            self._pause(profile.get("dodge_wait_s") or 0)
+            return True, None
         reach = profile.get("bait_range") or profile.get("attack_range") or 1.6
         if not self._approach(unit, reach, "bait"):
             return False, self._fail(t0, "FLEE_ABORT", "引诱贴近失败，熔断撤离", False)
@@ -1980,7 +2029,11 @@ class KiteCombatSkill:
         dodge_dist = float(profile.get("dodge_dist") or 0.0)
         if dodge_dist <= 0:
             return True
-        pos = self._player_pos(self._last_pos)
+        # 最后一刀到起步拉开不能再阻塞读一次内存。有缓存坐标就直接用。
+        if self._last_pos is not None:
+            pos = self._last_pos
+        else:
+            pos = self._player_pos(None)
         target_pos = _unit_pos(unit)
         point = plan_kite_dodge(pos, target_pos, dodge_dist, _collect_hazards(view, unit))
         if point is None:
@@ -2225,7 +2278,46 @@ class KiteCombatSkill:
         base.update(extra)
         return base
 
+    def _cached_close(self, unit, profile):
+        """只用已有坐标判断还贴不贴脸，熔断时不再多读一次内存。"""
+        pos = _as_xz(self._last_pos)
+        target = _as_xz(_unit_pos(unit))
+        if pos is None or target is None:
+            return False
+        gap = math.hypot(pos[0] - target[0], pos[1] - target[1])
+        try:
+            reach = float(profile.get("attack_range") or 2.2)
+        except (TypeError, ValueError):
+            reach = 2.2
+        return gap <= max(3.0, reach + 0.6)
+
+    def _quick_disengage(self):
+        """熔断时人还贴着活怪，再拉开一次。已有精确 dodge 断言的路径不会走到这里。"""
+        if self._disengage_attempted:
+            return
+        self._disengage_attempted = True
+        if self.move_skill is None:
+            return
+        profile = self._active_profile
+        unit = self._active_unit
+        if not isinstance(profile, dict) or not isinstance(unit, dict):
+            return
+        try:
+            dodge_dist = float(profile.get("dodge_dist") or 0.0)
+        except (TypeError, ValueError):
+            return
+        if dodge_dist <= 0:
+            return
+        view = self._active_view if isinstance(self._active_view, dict) else {}
+        located = self._locate(view)
+        src = located if located is not None else unit
+        if _is_dead_unit(src) or not self._cached_close(src, profile):
+            return
+        self._dodge(view, src, profile, "flee")
+
     def _fail(self, t0, code, reason, retryable, **extra):
+        if code == "FLEE_ABORT":
+            self._quick_disengage()
         return _res(False, code, reason, retryable, delta=self._delta(**extra), t0=t0)
 
     def _victory(self, t0):

@@ -1413,8 +1413,20 @@ class KiteProfileTests(unittest.TestCase):
             row = combat.get_kite_profile(name)
             self.assertEqual(row["hits"], 5, name)
             self.assertEqual(row["herd_radius"], 14.0, name)
+            self.assertEqual(row["dodge_dist"], 4.8, name)
+            self.assertAlmostEqual(row["dodge_wait_s"], 0.55, name)
+            self.assertAlmostEqual(row["swing_sleep"], 0.20, name)
+            self.assertTrue(row["bait_poke"], name)
             self.assertGreaterEqual(row["dodge_dist"], 4.6, name)
             self.assertLessEqual(row["dodge_dist"], 4.8, name)
+        for name, row in combat.KITE_PROFILES.items():
+            self.assertGreaterEqual(row["swing_sleep"], 0.20, name)
+            self.assertLessEqual(row["swing_sleep"], 0.28, name)
+        self.assertGreaterEqual(combat.KITE_MAX_CYCLES, 14)
+        for name in ("pig", "pigman"):
+            self.assertTrue(combat.get_kite_profile(name)["bait_poke"], name)
+        for name in ("tallbird", "hound", "spider", "pigguard", "leif"):
+            self.assertFalse(combat.get_kite_profile(name)["bait_poke"], name)
 
     def test_prefix_fallback_does_not_steal_a_different_rhythm(self):
         self.assertEqual(combat.get_kite_profile("leif_unknown")["label"], "打3躲1")
@@ -1432,8 +1444,10 @@ class KiteProfileTests(unittest.TestCase):
         self.assertIsNotNone(pig)
         self.assertEqual(pig["label"], "打2躲1")
         self.assertEqual(pig["hits"], 2)
-        self.assertEqual(pig["dodge_dist"], 3.8)
-        self.assertAlmostEqual(pig["dodge_wait_s"], 0.50)
+        self.assertEqual(pig["dodge_dist"], 4.0)
+        self.assertAlmostEqual(pig["dodge_wait_s"], 0.45)
+        self.assertAlmostEqual(pig["swing_sleep"], 0.22)
+        self.assertTrue(pig["bait_poke"])
         self.assertTrue(pig["bait_first"])
         self.assertEqual(pig["max_pack"], 2)
         self.assertIn("meat", pig["loot"])
@@ -1462,7 +1476,7 @@ class KiteProfileTests(unittest.TestCase):
         # 短前缀不能把战士拐成普通蜘蛛，也不能把守卫拐成普通猪人。
         self.assertEqual(combat.get_kite_profile("spider_warrior_2")["label"], "打1躲1")
         self.assertEqual(combat.get_kite_profile("pig_guard_elite")["dodge_dist"], 3.9)
-        self.assertEqual(combat.get_kite_profile("pig_herd")["dodge_dist"], 3.8)
+        self.assertEqual(combat.get_kite_profile("pig_herd")["dodge_dist"], 4.0)
 
     def test_select_best_weapon_skips_broken_and_keeps_priority(self):
         self.assertEqual(combat.WEAPON_PRIORITY[0], "hambat")
@@ -1551,11 +1565,14 @@ class KiteCombatSkillTests(unittest.TestCase):
         got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
         self.assertTrue(got.ok, got)
         self.assertEqual(got.delta["pattern"], "打5走1")
-        self.assertEqual(got.delta["hits_landed"], 5)
+        self.assertEqual(got.delta["hits_landed"], 6)
         self.assertEqual(_rhythm(skill.trace), [
-            "approach:bait", "dodge:bait",
+            "approach:bait", "hit", "dodge:bait",
             "approach:strike", "hit", "hit", "hit", "hit", "hit", "dodge:kite",
         ])
+        hits = [row for row in skill.trace if row.get("op") == "hit"]
+        self.assertEqual(hits[0].get("kind"), "bait_poke")
+        self.assertTrue(all(row.get("kind") != "bait_poke" for row in hits[1:]))
 
         herd = _KiteWorld([
             _unit("beefalo", 5.0, 5.0, 0.0, uid=3),
@@ -1624,8 +1641,10 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertEqual(got.delta["hits_landed"], 1)
         self.assertEqual(got.delta["damage_taken"], 75)
         self.assertEqual(_rhythm(skill.trace), [
-            "approach:bait", "dodge:bait", "approach:strike", "hit",
+            "approach:bait", "dodge:bait", "approach:strike", "hit", "dodge:kite",
         ])
+        self.assertNotIn("dodge:flee", _rhythm(skill.trace))
+        self.assertEqual(got.delta["dodges"], 2)
         self.assertEqual(len(world.taps), 1)
 
     def test_pack_count_skips_neutrals_and_counts_angry_bees(self):
@@ -1683,11 +1702,144 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertTrue(got.delta["killed"])
         self.assertEqual(got.delta["pattern"], "打2躲1")
         self.assertEqual(got.delta["target"], "pig")
-        self.assertEqual(got.delta["hits_landed"], 2)
+        self.assertEqual(got.delta["hits_landed"], 3)
         self.assertEqual(_rhythm(skill.trace), [
-            "approach:bait", "dodge:bait",
+            "approach:bait", "hit", "dodge:bait",
             "approach:strike", "hit", "hit", "dodge:kite",
         ])
+        hits = [row for row in skill.trace if row.get("op") == "hit"]
+        self.assertEqual(hits[0].get("kind"), "bait_poke")
+
+    def test_neutral_bait_poke_then_burst_then_dodge(self):
+        cases = (
+            ("beefalo", 7.0, 5, 4.8, 2.8, 0.55),
+            ("koalefant", 8.0, 5, 4.8, 2.8, 0.55),
+            ("pig", 6.0, 2, 4.0, 2.3, 0.45),
+        )
+        for name, dist, hits, dodge_dist, reach, wait_s in cases:
+            world = _KiteWorld(
+                [_unit(name, dist, dist, 0.0, uid=1)],
+                kill_after=hits + 1,
+            )
+            skill = _kite_skill(world)
+            got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
+            self.assertTrue(got.ok, got.reason)
+            self.assertEqual(combat.get_kite_profile(name)["dodge_dist"], dodge_dist, name)
+            self.assertEqual(got.delta["hits_landed"], hits + 1, name)
+            rhythm = _rhythm(skill.trace)
+            self.assertEqual(rhythm[:3], ["approach:bait", "hit", "dodge:bait"], name)
+            self.assertEqual(rhythm[3], "approach:strike", name)
+            self.assertEqual(rhythm[4:4 + hits], ["hit"] * hits, name)
+            self.assertEqual(rhythm[4 + hits], "dodge:kite", name)
+            poked = [row for row in skill.trace if row.get("op") == "hit"][0]
+            self.assertEqual(poked.get("kind"), "bait_poke", name)
+            bait = next(
+                row for row in skill.trace
+                if row.get("op") == "approach" and row.get("kind") == "bait"
+            )
+            stood = math.hypot(bait["x"] - dist, bait["z"] - 0.0)
+            self.assertAlmostEqual(stood, reach, places=2, msg=name)
+            waits = [row["s"] for row in skill.trace if row.get("op") == "wait"]
+            self.assertAlmostEqual(waits[0], 0.18, msg=name)
+            self.assertAlmostEqual(waits[1], wait_s, msg=name)
+
+    def test_kite_burst_checks_hp_only_after_dodge(self):
+        world = _KiteWorld(
+            [_unit("beefalo", 7.0, 7.0, 0.0, uid=3)],
+            kill_after=99,
+        )
+        fast_reads = {"n": 0}
+        hit_reads = []
+
+        def read_fast():
+            fast_reads["n"] += 1
+            return world.read_fast()
+
+        class _MarkMove(_KiteMove):
+            def __init__(self, world):
+                super(_MarkMove, self).__init__(world)
+                self.dodge_reads = []
+
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                if abs(float(arrive_dist) - 0.55) < 1e-9:
+                    self.dodge_reads.append(fast_reads["n"])
+                return super(_MarkMove, self).walk_to(
+                    pos_fn, target, arrive_dist=arrive_dist, max_steps=max_steps,
+                )
+
+        move = _MarkMove(world)
+        skill = _kite_skill(
+            world, move_skill=move, read_fast_fn=read_fast, max_cycles=1,
+        )
+        checks = []
+        orig = skill._hp_abort
+
+        def wrapped(t0):
+            checks.append({"hits": skill._hits, "dodges": skill._dodges})
+            return orig(t0)
+
+        skill._hp_abort = wrapped
+        real_tap = world.tap
+
+        def tap(x, y):
+            hit_reads.append(fast_reads["n"])
+            return real_tap(x, y)
+
+        world.tap = tap
+        skill.tap_fn = tap
+        got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "FLEE_ABORT")
+        self.assertIn("轮次", got.reason)
+        self.assertEqual(got.delta["hits_landed"], 6)
+        mid_burst = [row for row in checks if row["hits"] > 1 and row["dodges"] < 2]
+        self.assertEqual(mid_burst, [])
+        self.assertTrue(checks)
+        self.assertGreaterEqual(checks[-1]["dodges"], 2)
+        self.assertGreaterEqual(checks[-1]["hits"], 6)
+        self.assertGreaterEqual(len(hit_reads), 6)
+        self.assertGreaterEqual(len(move.dodge_reads), 2)
+        # 轻捅之后、五刀连击的最后一刀之后，起步躲开前都不再读 fast。
+        self.assertEqual(move.dodge_reads[0], hit_reads[0])
+        self.assertEqual(move.dodge_reads[1], hit_reads[-1])
+
+    def test_spider_still_checks_hp_every_hit(self):
+        world = _KiteWorld(
+            [_unit("spider", 1.2, 1.2, 0.0, uid=1)],
+            kill_after=4,
+        )
+        world.units[0]["hostile"] = True
+        skill = _kite_skill(world)
+        checks = []
+        orig = skill._hp_abort
+
+        def wrapped(t0):
+            checks.append(skill._hits)
+            return orig(t0)
+
+        skill._hp_abort = wrapped
+        got = skill.execute(snap=world.snapshot())
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.delta["dodges"], 0)
+        self.assertEqual(got.delta["hits_landed"], 4)
+        for n in range(1, 5):
+            self.assertIn(n, checks)
+        self.assertEqual(got.delta["dodges"], 0)
+
+    def test_twelve_hit_and_dodge_rounds_do_not_exhaust_cycles(self):
+        self.assertGreaterEqual(combat.KITE_MAX_CYCLES, 14)
+        world = _KiteWorld(
+            [_unit("tallbird", 6.0, 6.0, 0.0, uid=1)],
+            kill_after=12,
+        )
+        world.units[0]["hostile"] = True
+        skill = _kite_skill(world)
+        got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
+        self.assertTrue(got.ok, got.reason)
+        self.assertTrue(got.delta["killed"])
+        self.assertGreaterEqual(got.delta["cycles"], 12)
+        self.assertNotIn("轮次", got.reason)
+        self.assertEqual(got.delta["hits_landed"], 12)
 
     def test_approach_succeeds_when_walk_lies_but_already_in_reach(self):
         # 插件报 ok=False，人却停在静态点外 0.5 格、离活怪仍 <= reach+0.5。

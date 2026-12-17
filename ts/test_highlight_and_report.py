@@ -72,12 +72,40 @@ class TimeoutProc(object):
         self.log.append(("host_kill", self.pid))
 
 
-def _runner(log, fail_pull=False):
+def _mp4_box(box_type, payload=b"", largesize=False):
+    if largesize:
+        size = 16 + len(payload)
+        return b"\x00\x00\x00\x01" + box_type + size.to_bytes(8, "big") + payload
+    size = 8 + len(payload)
+    return size.to_bytes(4, "big") + box_type + payload
+
+
+def _valid_mp4():
+    return (
+        _mp4_box(b"ftyp", b"isom")
+        + _mp4_box(b"mdat", b"\x00" * 32)
+        + _mp4_box(b"moov", b"mvhd")
+    )
+
+
+def _write_bytes(path, data):
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(data)
+
+
+def _runner(log, fail_pull=False, on_pull=None):
     def runner(argv, timeout=None):
         argv = list(argv)
         log.append(("run", argv))
         if fail_pull and "pull" in argv:
             return _completed(argv, code=1, stderr=b"pull failed")
+        if "pull" in argv and argv:
+            payload = _valid_mp4() if on_pull is None else on_pull
+            if payload is not None:
+                _write_bytes(argv[-1], payload)
         return _completed(argv, code=0)
 
     return runner
@@ -103,6 +131,7 @@ def _recorder(tmp, log, proc=None, **kwargs):
     kwargs.setdefault("runner", _runner(log))
     kwargs.setdefault("popen_fn", _popen(log, proc))
     kwargs.setdefault("now_fn", lambda: datetime(2026, 4, 10, 21, 0, 0))
+    kwargs.setdefault("sleep_fn", lambda seconds: None)
     rec = HR.HighlightRecorder(**kwargs)
     rec._test_proc = proc
     return rec
@@ -281,28 +310,42 @@ class StartStopTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = []
             proc = FakeProc(log)
-            rec = _recorder(tmp, log, proc=proc, title="猎犬反杀", category="combat", duration=30)
+            slept = []
+            rec = _recorder(
+                tmp, log, proc=proc, title="猎犬反杀", category="combat", duration=30,
+                sleep_fn=slept.append,
+            )
             with rec:
                 self.assertTrue(rec.started)
                 self.assertIsNone(rec.result)
-            self.assertEqual(proc.signals, [signal.SIGINT])
+            # 先给设备 screenrecord 送 INT，宿主机 adb 不该被掐掉。
+            self.assertEqual(proc.signals, [])
             self.assertFalse(proc.killed)
-            kinds = [item[0] for item in log]
-            self.assertLess(kinds.index("signal"), kinds.index("run"))
             runs = [item[1] for item in log if item[0] == "run"]
-            self.assertEqual(len(runs), 2, runs)
-            self.assertEqual(runs[0][:4], ["/fake/adb", "-s", "emulator-5554", "pull"])
-            self.assertEqual(runs[0][4], rec.remote_path)
-            self.assertEqual(runs[0][5], rec.local_path)
-            self.assertEqual(runs[1][:6], [
+            self.assertEqual(len(runs), 3, runs)
+            device = HR.device_sigint_argv("/fake/adb", "emulator-5554")
+            self.assertEqual(runs[0], device)
+            self.assertIn("kill -INT", runs[0][-1])
+            self.assertIn("pidof screenrecord", runs[0][-1])
+            self.assertEqual(runs[1][:4], ["/fake/adb", "-s", "emulator-5554", "pull"])
+            self.assertEqual(runs[1][4], rec.remote_path)
+            self.assertEqual(runs[1][5], rec.local_path)
+            self.assertEqual(runs[2][:6], [
                 "/fake/adb", "-s", "emulator-5554", "shell", "rm", "-f",
             ])
-            self.assertEqual(runs[1][6], rec.remote_path)
+            self.assertEqual(runs[2][6], rec.remote_path)
             self.assertNotIn("-9", " ".join(" ".join(argv) for argv in runs))
             self.assertNotIn("kill -9", " ".join(" ".join(argv) for argv in runs))
+            kinds = [item[0] for item in log]
+            self.assertLess(kinds.index("run"), kinds.index("wait"))
             trace = [step[0] for step in rec.trace]
-            self.assertEqual(trace, ["screenrecord", "signal", "pull", "cleanup", "manifest"])
+            self.assertEqual(trace, [
+                "screenrecord", "device_sigint", "signal", "pull", "cleanup", "manifest",
+            ])
+            self.assertEqual(rec.trace[1][1], device)
+            self.assertEqual(slept, [HR.MOOV_FLUSH_S])
             self.assertTrue(rec.result["ok"], rec.result)
+            self.assertTrue(rec.result["entry"]["finalized"])
             self.assertEqual(rec.result["signals"], [int(signal.SIGINT)])
 
     def test_context_exit_still_finalizes_when_script_raises(self):
@@ -313,10 +356,12 @@ class StartStopTests(unittest.TestCase):
                 with rec:
                     raise RuntimeError("脚本自己失败")
             self.assertTrue(rec.stopped)
-            self.assertEqual(rec._test_proc.signals, [signal.SIGINT])
+            self.assertEqual(rec._test_proc.signals, [])
+            self.assertFalse(rec._test_proc.killed)
             runs = [item[1] for item in log if item[0] == "run"]
-            self.assertEqual(runs[0][3], "pull")
-            self.assertEqual(runs[1][4], "rm")
+            self.assertIn("kill -INT", runs[0][-1])
+            self.assertEqual(runs[1][3], "pull")
+            self.assertEqual(runs[2][4], "rm")
             self.assertTrue(os.path.isfile(HR.manifest_path(tmp)))
 
     def test_pull_failure_still_cleans_remote_and_records_manifest(self):
@@ -327,8 +372,9 @@ class StartStopTests(unittest.TestCase):
                 pass
             result = rec.result
             runs = [item[1] for item in log if item[0] == "run"]
-            self.assertEqual([argv[3] for argv in runs], ["pull", "shell"])
-            self.assertEqual(runs[1][4], "rm")
+            self.assertEqual([argv[3] for argv in runs], ["shell", "pull", "shell"])
+            self.assertIn("kill -INT", runs[0][-1])
+            self.assertEqual(runs[2][4], "rm")
             self.assertFalse(result["ok"])
             self.assertEqual(result["code"], "FAILED")
             videos = HR.list_highlights(tmp)
@@ -381,6 +427,106 @@ class StartStopTests(unittest.TestCase):
             device = HR.device_sigint_argv("/fake/adb", "emulator-5554")
             self.assertNotIn("-9", " ".join(device))
             self.assertNotIn("SIGKILL", " ".join(device))
+            trace = [step[0] for step in rec.trace]
+            self.assertLess(trace.index("device_sigint"), trace.index("host_kill"))
+            self.assertEqual(trace.count("signal"), 2)
+
+
+class Mp4MoovTests(unittest.TestCase):
+    def test_walks_top_level_boxes_without_loading_the_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = os.path.join(tmp, "good.mp4")
+            _write_bytes(good, _valid_mp4())
+            self.assertTrue(HR.mp4_has_moov(good))
+
+            early = os.path.join(tmp, "early.mp4")
+            _write_bytes(early, _mp4_box(b"ftyp", b"isom") + _mp4_box(b"moov", b"mvhd") + _mp4_box(b"mdat", b"\x00" * 8))
+            self.assertTrue(HR.mp4_has_moov(early))
+
+            large = os.path.join(tmp, "large.mp4")
+            _write_bytes(large, (
+                _mp4_box(b"ftyp", b"isom")
+                + _mp4_box(b"mdat", b"\x00" * 64, largesize=True)
+                + _mp4_box(b"moov", b"mvhd")
+            ))
+            self.assertTrue(HR.mp4_has_moov(large))
+
+            to_eof = os.path.join(tmp, "eof-moov.mp4")
+            _write_bytes(to_eof, b"\x00\x00\x00\x00" + b"moov" + b"rest-of-file")
+            self.assertTrue(HR.mp4_has_moov(to_eof))
+
+            truncated = os.path.join(tmp, "cut.mp4")
+            _write_bytes(truncated, _mp4_box(b"ftyp", b"isom") + _mp4_box(b"mdat", b"\x00" * 16))
+            self.assertFalse(HR.mp4_has_moov(truncated))
+
+            only_mdat = os.path.join(tmp, "mdat.mp4")
+            _write_bytes(only_mdat, b"\x00\x00\x00\x00" + b"mdat" + b"\x00" * 20)
+            self.assertFalse(HR.mp4_has_moov(only_mdat))
+
+            self.assertFalse(HR.mp4_has_moov(os.path.join(tmp, "missing.mp4")))
+            short = os.path.join(tmp, "short.mp4")
+            _write_bytes(short, b"mp4")
+            self.assertFalse(HR.mp4_has_moov(short))
+            self.assertFalse(HR.mp4_has_moov(tmp))
+
+    def test_already_exited_does_not_kill_device_or_host(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = []
+            proc = FakeProc(log)
+            proc.returncode = 0
+            rec = _recorder(tmp, log, proc=proc, title="录满自停")
+            with rec:
+                pass
+            self.assertEqual(proc.signals, [])
+            self.assertFalse(proc.killed)
+            self.assertFalse(any(
+                item[0] == "run" and "kill -INT" in " ".join(item[1]) for item in log
+            ))
+            self.assertTrue(any(step[0] == "already_exited" for step in rec.trace))
+            self.assertNotIn("device_sigint", [step[0] for step in rec.trace])
+            self.assertNotIn("host_kill", [step[0] for step in rec.trace])
+            self.assertTrue(rec.result["ok"], rec.result)
+            self.assertTrue(rec.result["entry"]["finalized"])
+
+    def test_device_sigint_timeout_falls_back_to_host_sigint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = []
+            proc = TimeoutProc(log)
+            slept = []
+            rec = _recorder(
+                tmp, log, proc=proc, title="设备没退出", sleep_fn=slept.append,
+            )
+            with rec:
+                pass
+            trace = [step[0] for step in rec.trace]
+            self.assertLess(trace.index("device_sigint"), trace.index("host_kill"))
+            self.assertEqual(proc.signals, [signal.SIGINT])
+            self.assertEqual(slept, [])
+            runs = [item[1] for item in log if item[0] == "run"]
+            self.assertEqual(runs[0], HR.device_sigint_argv("/fake/adb", "emulator-5554"))
+            self.assertEqual(runs[1][3], "pull")
+
+    def test_missing_moov_is_not_a_finalized_clip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = []
+            broken = _mp4_box(b"ftyp", b"isom") + _mp4_box(b"mdat", b"\x00" * 24)
+            rec = _recorder(
+                tmp, log, title="缺moov",
+                runner=_runner(log, on_pull=broken),
+            )
+            with rec:
+                pass
+            result = rec.result
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["entry"]["ok"])
+            self.assertFalse(result["entry"]["finalized"])
+            self.assertIn("mp4 missing moov atom", result["errors"])
+            self.assertIn("mp4 missing moov atom", result["entry"]["errors"])
+            videos = HR.list_highlights(tmp)
+            self.assertEqual(len(videos), 1)
+            self.assertFalse(videos[0]["ok"])
+            self.assertFalse(videos[0]["finalized"])
+            self.assertIn("mp4 missing moov atom", videos[0]["errors"])
 
 
 class ManifestTests(unittest.TestCase):

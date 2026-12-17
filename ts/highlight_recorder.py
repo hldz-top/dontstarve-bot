@@ -3,8 +3,11 @@
 
 流水线固定为：
 
-    adb shell screenrecord  →  退出时 SIGINT（写完 MP4 moov）  →  adb pull
-    →  删除本次 /sdcard/ 临时文件  →  增量更新 manifest.json
+    adb shell screenrecord  →  设备端 SIGINT（写完 MP4 moov）  →  等 adb 退出
+    →  adb pull  →  删除本次 /sdcard/ 临时文件  →  增量更新 manifest.json
+
+宿主机直接 SIGINT 会让 adb 立刻退出，设备上的 screenrecord 收不到信号，
+拉回来的 MP4 没有 moov，播不了。提前收片必须先给设备送 INT。
 
 ``HighlightRecorder`` 可以包在战斗、种田、六锅烹饪、家园升星脚本外面。
 ``with`` 退出时一定会收片，就算脚本自己抛了错。录屏启动失败不会把脚本掐掉。
@@ -31,6 +34,8 @@ DEFAULT_OUT_DIR = "highlights"
 DEFAULT_SERIAL = "emulator-5554"
 MANIFEST_NAME = "manifest.json"
 REMOTE_DIR = "/sdcard"
+# 设备 screenrecord 收到 INT 后还要把 moov 刷到 /sdcard，再 pull。
+MOOV_FLUSH_S = 0.35
 
 # ADB 环境变量 → PATH 里的 adb → 本机 SDK → Homebrew。后两个只在文件存在时采用。
 USER_SDK_ADB = "/Users/hldz2/Library/Android/sdk/platform-tools/adb"
@@ -167,14 +172,60 @@ def cleanup_argv(adb, serial, remote_path):
 
 
 def device_sigint_argv(adb, serial):
-    """宿主机 SIGINT 没能让 adb 退出时，再给设备上的 screenrecord 送 INT。
+    """给设备上的 screenrecord 送 INT，让它自己写完 moov 再退出。
 
-    只用 INT。SIGKILL 会留下没有 moov 的废片。
+    只用 INT。SIGKILL 会留下没有 moov 的废片。宿主机 adb 的 SIGINT 不能当
+    第一刀：adb 会马上死掉，INT 传不进设备。
     """
     return [
         str(adb), "-s", str(serial), "shell",
         "kill -INT $(pidof screenrecord)",
     ]
+
+
+def mp4_has_moov(path):
+    """按 MP4 顶层 box 走一遍，看到 moov 才算能播。
+
+    只读 8/16 字节盒头，用 seek 跳过载荷，不把几十 MB 成片读进内存。
+    size==1 是 64-bit largesize；size==0 表示这个盒一直延伸到文件尾。
+    文件不存在、太短或结构坏了都返回 False。
+    """
+    try:
+        file_size = os.path.getsize(path)
+    except OSError:
+        return False
+    if file_size < 8:
+        return False
+    try:
+        with open(path, "rb") as fh:
+            offset = 0
+            while offset + 8 <= file_size:
+                fh.seek(offset)
+                header = fh.read(8)
+                if len(header) < 8:
+                    return False
+                size = int.from_bytes(header[:4], "big")
+                box_type = header[4:8]
+                header_len = 8
+                if size == 1:
+                    ext = fh.read(8)
+                    if len(ext) < 8:
+                        return False
+                    size = int.from_bytes(ext, "big")
+                    header_len = 16
+                elif size == 0:
+                    size = file_size - offset
+                if size < header_len or offset + size > file_size:
+                    return False
+                if box_type == b"moov":
+                    return True
+                next_offset = offset + size
+                if next_offset <= offset:
+                    return False
+                offset = next_offset
+    except (OSError, ValueError, OverflowError):
+        return False
+    return False
 
 
 def safe_remote_path(path):
@@ -295,6 +346,7 @@ class HighlightRecorder(object):
         now_fn=None,
         env=None,
         stop_timeout=15,
+        sleep_fn=None,
     ):
         self.env = os.environ if env is None else env
         self.category = normalize_category(category)
@@ -310,6 +362,7 @@ class HighlightRecorder(object):
         self.dry_run = bool(dry_run)
         self.now_fn = now_fn or datetime.now
         self.stop_timeout = stop_timeout
+        self.sleep_fn = time.sleep if sleep_fn is None else sleep_fn
         self.proc = None
         self.started = False
         self.stopped = False
@@ -376,14 +429,15 @@ class HighlightRecorder(object):
             self._plan_pull()
             self._plan_cleanup()
         else:
-            # 顺序不能换：先 SIGINT 封 moov，等进程退出，再 pull，再删远端，最后写清单。
+            # 顺序不能换：先让设备 screenrecord 写完 moov，等 adb 退出，再 pull。
             try:
                 finalized = self._interrupt()
             except Exception as exc:
                 finalized = False
                 errors.append("signal: %s" % exc)
-            if not self._pull(errors):
-                pass
+            if self._pull(errors) and not mp4_has_moov(self.local_path):
+                errors.append("mp4 missing moov atom")
+                finalized = False
             self._cleanup_remote(errors)
         return self._finish(errors, finalized=finalized, write=not self.dry_run)
 
@@ -455,22 +509,45 @@ class HighlightRecorder(object):
                 pass
         return True
 
+    def _proc_already_exited(self, proc):
+        poll = getattr(proc, "poll", None)
+        if not callable(poll):
+            return None
+        try:
+            return poll()
+        except Exception:
+            return None
+
     def _interrupt(self):
         proc = self.proc
         if proc is None:
             self._note_signal(signal.SIGINT)
             return True
-        self._send_sigint(proc)
-        if self._wait_proc(proc):
+        # 录满 --time-limit 时 adb 已经自己退出。再 kill 设备进程只会打到下一轮。
+        code = self._proc_already_exited(proc)
+        if code is not None:
+            self.trace.append(("already_exited", code))
             return True
-        # adb 没把 SIGINT 转进设备时，直接给 screenrecord 送 INT，避免废片。
+        # 先给设备 screenrecord 送 INT，等它写完 moov、adb 自然退出，再 pull。
         cmd = device_sigint_argv(self.adb, self.serial)
         self.commands.append(list(cmd))
         self.trace.append(("device_sigint", list(cmd)))
+        self._note_signal(signal.SIGINT)
         try:
             _call_runner(self.runner, cmd, timeout=self.stop_timeout)
         except Exception as exc:
             self.trace.append(("device_sigint_error", str(exc)))
+        if self._wait_proc(proc):
+            try:
+                self.sleep_fn(MOOV_FLUSH_S)
+            except Exception:
+                pass
+            return True
+        # 设备 INT 之后 adb 还活着，才兜底宿主机 SIGINT。这刀经常封不上 moov。
+        try:
+            self._send_sigint(proc)
+        except Exception as exc:
+            self.trace.append(("host_sigint_error", str(exc)))
         if self._wait_proc(proc):
             return True
         kill = getattr(proc, "kill", None)
@@ -642,6 +719,7 @@ def record_clip(
         now_fn=now_fn,
         env=env,
         stop_timeout=stop_timeout,
+        sleep_fn=sleep_fn,
     )
     with rec:
         if rec.started and not rec.dry_run:
@@ -672,7 +750,7 @@ def format_plan(result):
         "设备: %s" % result.get("serial"),
         "远端: %s" % result.get("remote_path"),
         "本地: %s" % result.get("local_path"),
-        "退出: SIGINT → pull → rm -f 远端临时文件 → manifest.json",
+        "退出: 设备 SIGINT → 等 moov → pull → rm -f 远端临时文件 → manifest.json",
     ]
     for cmd in result.get("commands") or []:
         lines.append("  " + " ".join(str(part) for part in cmd))
