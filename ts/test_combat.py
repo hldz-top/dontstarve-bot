@@ -1385,11 +1385,11 @@ class KiteProfileTests(unittest.TestCase):
 
     def test_profile_numbers_stay_inside_the_asked_ranges(self):
         spider = combat.get_kite_profile("spider")
-        self.assertEqual(spider["hits"], 99)
+        self.assertEqual(spider["hits"], 4)
         self.assertEqual(spider["dodge_dist"], 0.0)
         self.assertFalse(spider["bait_first"])
         self.assertEqual(spider["max_pack"], 2)
-        self.assertAlmostEqual(spider["swing_sleep"], 0.50)
+        self.assertAlmostEqual(spider["swing_sleep"], 0.52)
         for name in ("tallbird", "frog", "merm", "tentacle", "spider_warrior"):
             row = combat.get_kite_profile(name)
             self.assertEqual(row["hits"], 1, name)
@@ -1445,7 +1445,7 @@ class KiteProfileTests(unittest.TestCase):
             "打2躲1": 0.55,
             "打3躲1": 0.52,
             "打5走1": 0.50,
-            "连击压制": 0.50,
+            "连击压制": 0.52,
         }
         for name, row in combat.KITE_PROFILES.items():
             label = row["label"]
@@ -1639,22 +1639,50 @@ class KiteCombatSkillTests(unittest.TestCase):
     def test_spider_combos_without_dodging_and_aborts_on_three_reinforcements(self):
         world = _KiteWorld(
             [_unit("spider", 1.2, 1.2, 0.0, uid=1)],
-            kill_after=4,
+            kill_after=1,
         )
         world.units[0]["hostile"] = True
-        skill = _kite_skill(world)
+        seen = {"fast": [], "nearby": []}
+
+        def read_fast():
+            seen["fast"].append(world.hits)
+            return world.read_fast()
+
+        def read_nearby():
+            seen["nearby"].append(world.hits)
+            return world.read_nearby()
+
+        skill = _kite_skill(
+            world, read_fast_fn=read_fast, read_nearby_fn=read_nearby,
+        )
         got = skill.execute(snap=world.snapshot())
         self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertTrue(got.delta["killed"])
         self.assertEqual(got.delta["pattern"], "连击压制")
         self.assertEqual(got.delta["hits_landed"], 4)
+        self.assertEqual(got.delta["cycles"], 1)
         self.assertEqual(got.delta["dodges"], 0)
         self.assertEqual(_rhythm(skill.trace), ["hit", "hit", "hit", "hit"])
+        self.assertFalse(any(row.get("op") == "dodge" for row in skill.trace))
+        self.assertEqual([n for n in seen["fast"] if n % 4], [], seen["fast"])
+        self.assertEqual([n for n in seen["nearby"] if n % 4], [], seen["nearby"])
+        self.assertIn(4, seen["nearby"])
 
         packed = _KiteWorld([_unit("spider", 1.2, 1.2, 0.0, uid=1)])
         packed.units[0]["hostile"] = True
+        packed_seen = {"fast": [], "nearby": []}
+
+        def packed_fast():
+            packed_seen["fast"].append(packed.hits)
+            return packed.read_fast()
+
+        def packed_nearby():
+            packed_seen["nearby"].append(packed.hits)
+            return packed.read_nearby()
 
         def reinforce(world):
-            if world.hits < 2 or len(world.units) > 1:
+            if world.hits < 1 or len(world.units) > 1:
                 return
             for idx, xz in enumerate(((1.0, 1.0), (-1.0, 1.2), (0.4, -1.1)), start=2):
                 packed.units.append({
@@ -1663,15 +1691,24 @@ class KiteCombatSkillTests(unittest.TestCase):
                 })
 
         packed.on_attack = reinforce
-        skill = _kite_skill(packed)
+        skill = _kite_skill(
+            packed, read_fast_fn=packed_fast, read_nearby_fn=packed_nearby,
+        )
         fled = skill.execute(snap=packed.snapshot())
         self.assertFalse(fled.ok)
         self.assertEqual(fled.code, "FLEE_ABORT")
         self.assertIn("增援", fled.reason)
+        self.assertFalse(fled.delta["killed"])
         self.assertEqual(fled.delta["dodges"], 0)
-        self.assertEqual(fled.delta["hits_landed"], 2)
-        self.assertEqual(len(packed.taps), 2)
+        self.assertEqual(fled.delta["hits_landed"], 4)
+        self.assertEqual(len(packed.taps), 4)
         self.assertNotIn("dodge:kite", _rhythm(skill.trace))
+        self.assertEqual(
+            [n for n in packed_seen["fast"] if n % 4], [], packed_seen["fast"],
+        )
+        self.assertEqual(
+            [n for n in packed_seen["nearby"] if n % 4], [], packed_seen["nearby"],
+        )
 
     def test_hp_at_flee_line_aborts_immediately(self):
         world = _KiteWorld([_unit("tallbird", 6.0, 6.0, 0.0, uid=9)])
@@ -1908,7 +1945,7 @@ class KiteCombatSkillTests(unittest.TestCase):
         spider_waits = [row["s"] for row in skill.trace if row.get("op") == "wait"]
         self.assertEqual(len(spider_waits), 4, spider_waits)
         for item in spider_waits:
-            self.assertAlmostEqual(item, 0.50)
+            self.assertAlmostEqual(item, 0.52)
         self.assertTrue(all(abs(item - 0.15) > 1e-9 for item in spider_waits))
 
         saved = combat.KITE_PROFILES["hound"]["swing_sleep"]
@@ -1982,28 +2019,72 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertEqual(move.dodge_reads[0], hit_reads[0])
         self.assertEqual(move.dodge_reads[1], hit_reads[-1])
 
-    def test_spider_still_checks_hp_every_hit(self):
+    def test_spider_burst_aborts_when_hp_breaks_after_the_round(self):
         world = _KiteWorld(
             [_unit("spider", 1.2, 1.2, 0.0, uid=1)],
-            kill_after=4,
+            kill_after=99,
         )
         world.units[0]["hostile"] = True
-        skill = _kite_skill(world)
-        checks = []
-        orig = skill._hp_abort
+        seen = {"fast": [], "nearby": []}
 
-        def wrapped(t0):
-            checks.append(skill._hits)
-            return orig(t0)
+        def read_fast():
+            seen["fast"].append(world.hits)
+            return world.read_fast()
 
-        skill._hp_abort = wrapped
+        def read_nearby():
+            seen["nearby"].append(world.hits)
+            return world.read_nearby()
+
+        def drop(world):
+            world.hp = 60
+
+        world.on_attack = drop
+        skill = _kite_skill(
+            world, read_fast_fn=read_fast, read_nearby_fn=read_nearby,
+        )
+        got = skill.execute(snap=world.snapshot())
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "FLEE_ABORT")
+        self.assertIn("血量熔断", got.reason)
+        self.assertLessEqual(got.delta["hp"], skill.flee_hp)
+        self.assertFalse(got.delta["killed"])
+        self.assertEqual(got.delta["hits_landed"], 4)
+        self.assertEqual(got.delta["dodges"], 0)
+        self.assertEqual(len(world.taps), 4)
+        self.assertNotIn("dodge", _rhythm(skill.trace))
+        self.assertEqual([n for n in seen["fast"] if n % 4], [], seen["fast"])
+        self.assertEqual([n for n in seen["nearby"] if n % 4], [], seen["nearby"])
+
+    def test_spider_continues_when_the_round_leaves_it_alive(self):
+        world = _KiteWorld(
+            [_unit("spider", 1.2, 1.2, 0.0, uid=1)],
+            kill_after=8,
+        )
+        world.units[0]["hostile"] = True
+        seen = {"fast": [], "nearby": []}
+
+        def read_fast():
+            seen["fast"].append(world.hits)
+            return world.read_fast()
+
+        def read_nearby():
+            seen["nearby"].append(world.hits)
+            return world.read_nearby()
+
+        skill = _kite_skill(
+            world, read_fast_fn=read_fast, read_nearby_fn=read_nearby,
+        )
         got = skill.execute(snap=world.snapshot())
         self.assertTrue(got.ok, got)
+        self.assertTrue(got.delta["killed"])
+        self.assertEqual(got.delta["hits_landed"], 8)
+        self.assertEqual(got.delta["cycles"], 2)
         self.assertEqual(got.delta["dodges"], 0)
-        self.assertEqual(got.delta["hits_landed"], 4)
-        for n in range(1, 5):
-            self.assertIn(n, checks)
-        self.assertEqual(got.delta["dodges"], 0)
+        self.assertEqual(_rhythm(skill.trace), ["hit"] * 8)
+        self.assertEqual([n for n in seen["fast"] if n % 4], [], seen["fast"])
+        self.assertEqual([n for n in seen["nearby"] if n % 4], [], seen["nearby"])
+        self.assertIn(4, seen["fast"])
+        self.assertIn(4, seen["nearby"])
 
     def test_twelve_hit_and_dodge_rounds_do_not_exhaust_cycles(self):
         self.assertGreaterEqual(combat.KITE_MAX_CYCLES, 14)
@@ -2191,7 +2272,7 @@ class CombatRunTests(unittest.TestCase):
     def test_duel_picks_up_whitelist_drops_after_the_kill(self):
         world = _KiteWorld(
             [_unit("spider", 1.2, 1.2, 0.0, uid=1)],
-            kill_after=3,
+            kill_after=4,
         )
         world.units[0]["hostile"] = True
         # twigs 带拾取码但不在白名单，不该被捡走。
@@ -2209,7 +2290,7 @@ class CombatRunTests(unittest.TestCase):
         self.assertNotIn("twigs", payload["details"]["picked"])
         attacks = [tap for tap in world.taps if tap == combat.ATTACK_BTN]
         pickups = [tap for tap in world.taps if tap == combat_run.PICKUP_XY]
-        self.assertEqual(len(attacks), 3)
+        self.assertEqual(len(attacks), 4)
         self.assertEqual(len(pickups), 3)
         # 没有 action 9 的肉不捡。补一刀确认过滤还在。
         naked = {"prefab": "meat", "id": "raw", "x": 0.2, "z": 0.2, "actions": []}

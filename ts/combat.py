@@ -1041,12 +1041,13 @@ def _kite_row(label, hits, dodge_dist, dodge_wait_s, bait_first, attack_range,
 # 真机 pig 打2躲1：hits=11，但 spear 耐久 92→90，只命中 2 刀。
 # 新家园长矛单刀动画约 0.50~0.55s。旧 0.28~0.32 连点会被吞刀，
 # 后撤前实际只打出 0~1 刀。连击改按真实挥击周期：
-# 连击压制 0.50；打2躲1 0.55（2 刀 1.10s + 末刀微缓冲）；
+# 连击压制每轮 4 刀、swing 0.52，无阻塞打完再查状态，避免每刀 ADB 读内存打断硬直。
+# 打2躲1 0.55（2 刀 1.10s + 末刀微缓冲）；
 # 打3躲1 0.52（3 刀 1.56s）；打5走1 0.50（5 刀 2.50s，加末刀缓冲仍在牛 3.5s 攻击间隔内）。
-# 连击末刀若 swing < 0.60，再补 0.15s，等伤害帧落完再拉摇杆。
+# 走A连击末刀若 swing < 0.60，再补 0.15s，等伤害帧落完再拉摇杆。连击压制不补、不侧闪。
 KITE_PROFILES = {
     "spider": _kite_row(
-        "连击压制", 99, 0.0, 0.0, False, 1.2, 0.50, 2,
+        "连击压制", 4, 0.0, 0.0, False, 1.2, 0.52, 2,
         ("silk", "spidergland", "monstermeat"),
     ),
     "tallbird": _kite_row(
@@ -1768,8 +1769,8 @@ class KiteCombatSkill:
 
     节奏：战前门槛 → 中立怪先轻捅、等伤害帧再拉开，主动怪走近引诱后撤 →
     贴近打 N 刀 → 落刀后再拉开 → 等挥空 → 再读血线。
-    走A连段（dodge_dist>0）连击途中不跨 ADB 读血，避免 5 刀被拖过攻击间隔。
-    连击压制（dodge_dist=0）不侧闪，每刀都复查增援和血线。
+    走A连段（dodge_dist>0）连击途中不跨 ADB 读血，避免连刀被拖过攻击间隔。
+    连击压制（dodge_dist=0）不侧闪，每轮 4 刀无阻塞打完再查状态，避免每刀 ADB 读内存打断硬直。
     """
 
     name = "kite_combat"
@@ -1905,7 +1906,8 @@ class KiteCombatSkill:
             abort = self._mid_abort(view, profile, t0)
             if abort is not None:
                 return abort
-            # 走A连段只在后撤之后读血。连击里每刀读一次内存，5 刀会被拖过攻击间隔。
+            # 走A和连击压制都不在连击途中跨 ADB 读内存。
+            # 连击压制每轮打完再查状态，避免每刀读内存打断硬直。
             kite = float(profile.get("dodge_dist") or 0) > 0
             if not kite:
                 hp_abort = self._hp_abort(t0)
@@ -1916,23 +1918,12 @@ class KiteCombatSkill:
                 return self._fail(t0, "FLEE_ABORT", "贴近失败，熔断撤离", False)
             self._last_pos = self._player_pos(self._last_pos)
             burst = max(1, int(profile.get("hits") or 1))
+            swing_sleep = profile.get("swing_sleep") or 0
             for _i in range(burst):
                 _tap(self.tap_fn, attack_xy)
                 self.trace.append({"op": "hit"})
                 self._hits += 1
-                self._pause(profile.get("swing_sleep") or 0)
-                if kite:
-                    continue
-                hp_abort = self._hp_abort(t0)
-                if hp_abort is not None:
-                    return hp_abort
-                view = self._refresh(view)
-                self._active_view = view
-                if self._locate(view) is None and _view_has_units(view):
-                    return self._victory(t0)
-                abort = self._mid_abort(view, profile, t0)
-                if abort is not None:
-                    return abort
+                self._pause(swing_sleep)
             if kite:
                 # 连击 swing 0.50~0.55 仍可能短于伤害帧。landed < 0.60 时补 0.15s，
                 # 等最后一刀落完再拉摇杆，避免末刀被打断。
@@ -1945,16 +1936,16 @@ class KiteCombatSkill:
                 if not self._dodge(view, unit, profile, "kite"):
                     return self._fail(t0, "FLEE_ABORT", "躲避走位失败，熔断撤离", False)
                 self._pause(profile.get("dodge_wait_s") or 0)
-                view = self._refresh(view)
-                self._active_view = view
-                if self._locate(view) is None and _view_has_units(view):
-                    return self._victory(t0)
-                abort = self._mid_abort(view, profile, t0)
-                if abort is not None:
-                    return abort
-                hp_abort = self._hp_abort(t0)
-                if hp_abort is not None:
-                    return hp_abort
+            view = self._refresh(view)
+            self._active_view = view
+            if self._locate(view) is None and _view_has_units(view):
+                return self._victory(t0)
+            abort = self._mid_abort(view, profile, t0)
+            if abort is not None:
+                return abort
+            hp_abort = self._hp_abort(t0)
+            if hp_abort is not None:
+                return hp_abort
         return self._fail(t0, "FLEE_ABORT", "超过最大走位轮次未击杀，熔断撤离", False)
 
     def _resolve_target(self, snap, wanted):
