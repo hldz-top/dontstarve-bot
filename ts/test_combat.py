@@ -1415,29 +1415,30 @@ class KiteProfileTests(unittest.TestCase):
             self.assertEqual(row["herd_radius"], 14.0, name)
             self.assertEqual(row["dodge_dist"], 4.8, name)
             self.assertAlmostEqual(row["dodge_wait_s"], 0.55, name)
-            self.assertAlmostEqual(row["swing_sleep"], 0.24, name)
+            self.assertAlmostEqual(row["swing_sleep"], 0.28, name)
             self.assertTrue(row["bait_poke"], name)
             self.assertGreaterEqual(row["dodge_dist"], 4.6, name)
             self.assertLessEqual(row["dodge_dist"], 4.8, name)
         small = (
-            "spider", "frog", "merm", "hound", "firehound", "icehound",
-            "pigman", "pig", "pigguard", "pig_guard", "catcoon", "spider_warrior",
+            "spider", "frog", "merm", "spider_warrior", "hound", "firehound",
+            "icehound", "pigman", "pig", "pigguard", "pig_guard", "catcoon",
         )
         for name in small:
             row = combat.get_kite_profile(name)
-            self.assertGreaterEqual(row["attack_range"], 1.7, name)
-            self.assertLessEqual(row["attack_range"], 1.8, name)
+            self.assertAlmostEqual(row["attack_range"], 1.2, msg=name)
         large = (
-            "tallbird", "knight", "tentacle", "leif", "leif_sparse", "leif_lumpy",
+            "tallbird", "tentacle", "knight", "leif", "leif_sparse", "leif_lumpy",
             "treeguard", "beefalo", "koalefant_summer", "koalefant_winter", "koalefant",
         )
         for name in large:
             row = combat.get_kite_profile(name)
-            self.assertGreaterEqual(row["attack_range"], 2.0, name)
-            self.assertLessEqual(row["attack_range"], 2.2, name)
+            self.assertAlmostEqual(row["attack_range"], 1.5, msg=name)
         for name, row in combat.KITE_PROFILES.items():
             if int(row["hits"]) == 1:
-                self.assertAlmostEqual(row["swing_sleep"], 0.42, name)
+                self.assertAlmostEqual(row["swing_sleep"], 0.65, name)
+            elif row["label"] in ("打2躲1", "打3躲1", "打5走1"):
+                self.assertGreaterEqual(row["swing_sleep"], 0.28, name)
+                self.assertLessEqual(row["swing_sleep"], 0.32, name)
             else:
                 self.assertGreaterEqual(row["swing_sleep"], 0.24, name)
                 self.assertLessEqual(row["swing_sleep"], 0.30, name)
@@ -1452,8 +1453,9 @@ class KiteProfileTests(unittest.TestCase):
             row = combat.get_kite_profile(name)
             self.assertEqual(row["hits"], 1, name)
             self.assertEqual(row["label"], "打1躲1", name)
-            self.assertGreaterEqual(row["swing_sleep"], 0.40, name)
-            self.assertLessEqual(row["attack_range"], 2.2, name)
+            self.assertAlmostEqual(row["swing_sleep"], 0.65, msg=name)
+            self.assertGreaterEqual(row["attack_range"], 1.2, name)
+            self.assertLessEqual(row["attack_range"], 1.5, name)
 
     def test_prefix_fallback_does_not_steal_a_different_rhythm(self):
         self.assertEqual(combat.get_kite_profile("leif_unknown")["label"], "打3躲1")
@@ -1473,7 +1475,7 @@ class KiteProfileTests(unittest.TestCase):
         self.assertEqual(pig["hits"], 2)
         self.assertEqual(pig["dodge_dist"], 4.0)
         self.assertAlmostEqual(pig["dodge_wait_s"], 0.45)
-        self.assertAlmostEqual(pig["swing_sleep"], 0.24)
+        self.assertAlmostEqual(pig["swing_sleep"], 0.28)
         self.assertTrue(pig["bait_poke"])
         self.assertTrue(pig["bait_first"])
         self.assertEqual(pig["max_pack"], 2)
@@ -1765,8 +1767,9 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertTrue(got.delta["killed"])
         self.assertEqual(got.delta["target"], "frog")
         waits = [row["s"] for row in skill.trace if row.get("op") == "wait"]
-        self.assertIn(0.42, waits)
+        self.assertIn(0.65, waits)
         self.assertNotIn(0.12, waits)
+        self.assertNotIn(0.24, waits)
         hound = _unit("hound", 3.0, 2.0, 1.0, uid=30)
         hound["hostile"] = True
         packed = {
@@ -1785,8 +1788,8 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertTrue(ok, err)
         waits = [row["s"] for row in skill.trace if row.get("op") == "wait"]
         self.assertTrue(waits)
-        self.assertGreaterEqual(waits[0], 0.36)
-        self.assertAlmostEqual(waits[0], 0.36)
+        self.assertGreaterEqual(waits[0], 0.60)
+        self.assertAlmostEqual(waits[0], 0.60)
         self.assertNotAlmostEqual(waits[0], 0.18)
         self.assertEqual(
             [row for row in skill.trace if row.get("op") == "hit"][0].get("kind"),
@@ -1795,9 +1798,9 @@ class KiteCombatSkillTests(unittest.TestCase):
 
     def test_neutral_bait_poke_then_burst_then_dodge(self):
         cases = (
-            ("beefalo", 7.0, 5, 4.8, 2.1, 0.55),
-            ("koalefant", 8.0, 5, 4.8, 2.1, 0.55),
-            ("pig", 6.0, 2, 4.0, 1.8, 0.45),
+            ("beefalo", 7.0, 5, 4.8, 1.5, 0.55),
+            ("koalefant", 8.0, 5, 4.8, 1.5, 0.55),
+            ("pig", 6.0, 2, 4.0, 1.2, 0.45),
         )
         for name, dist, hits, dodge_dist, reach, wait_s in cases:
             world = _KiteWorld(
@@ -1824,11 +1827,11 @@ class KiteCombatSkillTests(unittest.TestCase):
             self.assertAlmostEqual(stood, reach, places=2, msg=name)
             waits = [row["s"] for row in skill.trace if row.get("op") == "wait"]
             swing = combat.get_kite_profile(name)["swing_sleep"]
-            self.assertGreaterEqual(waits[0], 0.36, msg=name)
-            self.assertAlmostEqual(waits[0], max(0.36, swing), msg=name)
+            self.assertGreaterEqual(waits[0], 0.60, msg=name)
+            self.assertAlmostEqual(waits[0], max(0.60, swing), msg=name)
             self.assertNotAlmostEqual(waits[0], 0.18, msg=name)
             self.assertAlmostEqual(waits[1], wait_s, msg=name)
-            self.assertEqual(waits.count(0.12), 1, name)
+            self.assertEqual(waits.count(0.24), 1, name)
 
     def test_kite_burst_checks_hp_only_after_dodge(self):
         world = _KiteWorld(
@@ -1947,9 +1950,11 @@ class KiteCombatSkillTests(unittest.TestCase):
         ])
         self.assertTrue(move.calls)
         self.assertTrue(all(row["ok"] is False for row in move.calls))
-        approaches = [row for row in move.calls if abs(row["arrive"] - 0.65) < 1e-9]
-        self.assertGreaterEqual(len(approaches), 3)
-        for row in approaches:
+        baits = [row for row in move.calls if abs(row["arrive"] - 0.65) < 1e-9]
+        strikes = [row for row in move.calls if abs(row["arrive"] - 0.35) < 1e-9]
+        self.assertEqual(len(baits), 1)
+        self.assertEqual(len(strikes), 2)
+        for row in baits + strikes:
             self.assertIsNotNone(row["gap"])
             self.assertLessEqual(row["gap"], row["point_gap"] + 0.5 + 1e-6)
         dodges = [row for row in move.calls if abs(row["arrive"] - 0.55) < 1e-9]
@@ -1957,6 +1962,37 @@ class KiteCombatSkillTests(unittest.TestCase):
         need = max(2.6, 4.5 * 0.72)
         for row in dodges:
             self.assertGreaterEqual(row["gap"], need - 1e-6)
+
+    def test_strike_and_bait_use_separate_arrive_tolerances(self):
+        # 真机 frog：停在 2.45u 外点攻击，走近途中被后撤拉断，矛耐久不动。
+        # strike 收到 0.35，bait 仍用 0.65。
+        world = _KiteWorld(
+            [_unit("frog", 6.0, 6.0, 0.0, uid=9)],
+            kill_after=99,
+        )
+        world.units[0]["hostile"] = True
+
+        class _ArriveMove(object):
+            def __init__(self):
+                self.arrives = []
+
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                self.arrives.append(float(arrive_dist))
+                return {"ok": True, "arrived": True}
+
+        move = _ArriveMove()
+        skill = _kite_skill(world, move_skill=move)
+        unit = dict(world.units[0])
+        reach = combat.get_kite_profile(unit)["attack_range"]
+        self.assertTrue(skill._approach(unit, reach, "strike"))
+        self.assertTrue(skill._approach(unit, reach, "bait"))
+        self.assertEqual(len(move.arrives), 2)
+        self.assertAlmostEqual(move.arrives[0], 0.35)
+        self.assertAlmostEqual(move.arrives[1], 0.65)
+        kinds = [
+            row.get("kind") for row in skill.trace if row.get("op") == "approach"
+        ]
+        self.assertEqual(kinds, ["strike", "bait"])
 
     def test_approach_still_aborts_when_walk_fails_and_player_stays_far(self):
         world = _KiteWorld(
