@@ -37,8 +37,9 @@ RING_MATCH_RADIUS = 1.25
 STAND_MAX_DIST = 1.40
 STAND_CLEARANCE = 0.35
 
-# 目录里的样品配方写在注释里。辅料顺序是投料优先级，不是数值排序。
-# dragonpie 样品：dragonfruit x1 + twigs x3。耗时是真机火龙果派，不是目录猜的。
+# 目录里的样品配方写在注释里。多选辅料的顺序是投料优先级，不是数值排序。
+# dragonpie 辅料锁死为树枝：dragonfruit x1 + twigs x3。不用浆果、多汁浆果、番茄。
+# 树枝不用施肥，比浆果好拿。耗时是真机火龙果派，不是目录猜的。
 # meatballs 样品：monstermeat x1 + berries x3。
 # perogies 样品：bird_egg x1 + smallmeat x1 + berries x1 + green_cap_cooked x1。
 RECIPES = {
@@ -52,7 +53,7 @@ RECIPES = {
             {"role": "primary", "prefabs": ("dragonfruit",), "count": 1},
             {
                 "role": "filler",
-                "prefabs": ("twigs", "berries", "berries_juicy", "tomato"),
+                "prefabs": ("twigs",),
                 "count": 3,
             },
         ),
@@ -573,6 +574,7 @@ def count_recipe_capacity(recipe_name, bag_counts, wh_counts=None, icebox_counts
     """当前背包 + 仓库 + 冰箱最多能做多少份，并拆开每样食材从哪来。
 
     同一食材先用背包，再用仓库，最后用冰箱。一组辅料按配方顺序用完再换下一种。
+    火龙果派的辅料组只有树枝，浆果和番茄不能顶上。
     """
     recipe = get_recipe(recipe_name)
     if recipe is None:

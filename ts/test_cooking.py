@@ -479,6 +479,14 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(recipe["output_prefab"], "dragonpie")
         self.assertEqual(recipe["cook_time_s"], 28.0)
         self.assertTrue(recipe["cook_time_measured"])
+        filler = [g for g in recipe["groups"] if g["role"] == "filler"]
+        self.assertEqual(len(filler), 1)
+        self.assertEqual(filler[0]["prefabs"], ("twigs",))
+        self.assertEqual(filler[0]["count"], 3)
+        meat_filler = [
+            g for g in cooking.RECIPES["meatballs"]["groups"] if g["role"] == "filler"
+        ][0]
+        self.assertIn("berries", meat_filler["prefabs"])
         counts = cooking.recipe_feed_counts("dragonpie")
         self.assertEqual(counts, (1, 3))
         self.assertEqual(cooking.recipe_cook_time("dragonpie"), 28.0)
@@ -507,16 +515,33 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(got["usage"]["twigs"]["total"], 12)
         self.assertNotIn("berries", got["usage"])
 
-    def test_twigs_run_out_then_berries(self):
+    def test_dragonpie_filler_is_twigs_only(self):
         got = cooking.count_recipe_capacity(
             "dragonpie",
-            {"dragonfruit": 2, "twigs": 4, "berries": 10, "tomato": 9},
+            {"dragonfruit": 2, "twigs": 4, "berries": 10, "berries_juicy": 6, "tomato": 9},
         )
-        self.assertEqual(got["batches"], 2)
-        self.assertEqual(got["usage"]["twigs"]["total"], 4)
-        self.assertEqual(got["usage"]["berries"]["total"], 2)
+        self.assertEqual(got["batches"], 1)
+        self.assertEqual(got["limited_by"], "filler")
+        self.assertEqual(got["usage"]["twigs"]["total"], 3)
+        self.assertEqual(got["usage"]["dragonfruit"]["total"], 1)
+        self.assertNotIn("berries", got["usage"])
+        self.assertNotIn("berries_juicy", got["usage"])
         self.assertNotIn("tomato", got["usage"])
-        self.assertEqual(got["by_source"]["bag"]["dragonfruit"], 2)
+        self.assertEqual(got["by_source"]["bag"]["dragonfruit"], 1)
+
+    def test_dragonpie_berries_cannot_fill_without_twigs(self):
+        got = cooking.count_recipe_capacity(
+            "dragonpie",
+            {"dragonfruit": 4, "berries": 12, "berries_juicy": 9, "tomato": 6},
+            {"dragonfruit": 3, "berries": 20, "tomato": 8},
+        )
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["batches"], 0)
+        self.assertEqual(got["limited_by"], "filler")
+        self.assertNotIn("berries", got["usage"])
+        self.assertNotIn("berries_juicy", got["usage"])
+        self.assertNotIn("tomato", got["usage"])
+        self.assertNotIn("twigs", got["usage"])
 
     def test_zero_stock_and_unknown_recipe(self):
         empty = cooking.count_recipe_capacity("dragonpie", {})
