@@ -1037,12 +1037,16 @@ def _kite_row(label, hits, dodge_dist, dodge_wait_s, bait_first, attack_range,
 # 真机 frog 打1躲1：18 次点攻击，spear 耐久仍 92/92、0 伤害。
 # 旧停点 attack_range 1.8 + arrive 0.65 ≈ 2.45u+，走近途中被 _dodge() 拉断；
 # 单刀 0.42s 也盖不住微小追步加长矛命中帧。
-# 小中型贴到 1.2，大型贴到 1.5。打1躲1 的 swing_sleep 提到 0.65。
-# 打2躲1 / 打3躲1 / 打5走1 仍走 0.28~0.32 的紧凑连击，末刀再补 0.24s。
-# 牛/象 5 刀加末刀缓冲仍稳在牛 3.5s 的攻击间隔里。
+# 小中型贴到 1.2，大型贴到 1.5。打1躲1 的 swing_sleep 保持 0.65。
+# 真机 pig 打2躲1：hits=11，但 spear 耐久 92→90，只命中 2 刀。
+# 新家园长矛单刀动画约 0.50~0.55s。旧 0.28~0.32 连点会被吞刀，
+# 后撤前实际只打出 0~1 刀。连击改按真实挥击周期：
+# 连击压制 0.50；打2躲1 0.55（2 刀 1.10s + 末刀微缓冲）；
+# 打3躲1 0.52（3 刀 1.56s）；打5走1 0.50（5 刀 2.50s，加末刀缓冲仍在牛 3.5s 攻击间隔内）。
+# 连击末刀若 swing < 0.60，再补 0.15s，等伤害帧落完再拉摇杆。
 KITE_PROFILES = {
     "spider": _kite_row(
-        "连击压制", 99, 0.0, 0.0, False, 1.2, 0.25, 2,
+        "连击压制", 99, 0.0, 0.0, False, 1.2, 0.50, 2,
         ("silk", "spidergland", "monstermeat"),
     ),
     "tallbird": _kite_row(
@@ -1062,65 +1066,65 @@ KITE_PROFILES = {
         ("silk", "spidergland", "monstermeat"),
     ),
     "hound": _kite_row(
-        "打2躲1", 2, 4.0, 0.42, True, 1.2, 0.28, 2,
+        "打2躲1", 2, 4.0, 0.42, True, 1.2, 0.55, 2,
         ("monstermeat", "houndstooth"),
     ),
     "firehound": _kite_row(
-        "打2躲1", 2, 4.2, 0.42, True, 1.2, 0.28, 2,
+        "打2躲1", 2, 4.2, 0.42, True, 1.2, 0.55, 2,
         ("monstermeat", "houndstooth"),
     ),
     "icehound": _kite_row(
-        "打2躲1", 2, 4.1, 0.42, True, 1.2, 0.28, 2,
+        "打2躲1", 2, 4.1, 0.42, True, 1.2, 0.55, 2,
         ("monstermeat", "houndstooth"),
     ),
     "pigman": _kite_row(
-        "打2躲1", 2, 4.0, 0.45, True, 1.2, 0.28, 2, ("meat", "pigskin"),
+        "打2躲1", 2, 4.0, 0.45, True, 1.2, 0.55, 2, ("meat", "pigskin"),
         bait_poke=True,
     ),
     # 新家园真机猪人是 pig_build。engine_prefab 去掉 _build 后是 pig，不是 pigman。
     "pig": _kite_row(
-        "打2躲1", 2, 4.0, 0.45, True, 1.2, 0.28, 2, ("meat", "pigskin"),
+        "打2躲1", 2, 4.0, 0.45, True, 1.2, 0.55, 2, ("meat", "pigskin"),
         bait_poke=True,
     ),
     "pigguard": _kite_row(
-        "打2躲1", 2, 3.9, 0.50, True, 1.2, 0.30, 2, ("meat", "pigskin"),
+        "打2躲1", 2, 3.9, 0.50, True, 1.2, 0.55, 2, ("meat", "pigskin"),
     ),
     # pig_guard_build 去掉 _build 是 pig_guard，走法和猪人守卫相同。
     "pig_guard": _kite_row(
-        "打2躲1", 2, 3.9, 0.50, True, 1.2, 0.30, 2, ("meat", "pigskin"),
+        "打2躲1", 2, 3.9, 0.50, True, 1.2, 0.55, 2, ("meat", "pigskin"),
     ),
     "knight": _kite_row(
-        "打2躲1", 2, 3.6, 0.55, True, 1.5, 0.32, 2, ("gears",),
+        "打2躲1", 2, 3.6, 0.55, True, 1.5, 0.55, 2, ("gears",),
     ),
     "leif": _kite_row(
-        "打3躲1", 3, 5.0, 0.70, True, 1.5, 0.32, 1, ("livinglog", "monstermeat"),
+        "打3躲1", 3, 5.0, 0.70, True, 1.5, 0.52, 1, ("livinglog", "monstermeat"),
     ),
     "leif_sparse": _kite_row(
-        "打3躲1", 3, 4.8, 0.70, True, 1.5, 0.32, 1, ("livinglog", "monstermeat"),
+        "打3躲1", 3, 4.8, 0.70, True, 1.5, 0.52, 1, ("livinglog", "monstermeat"),
     ),
     "leif_lumpy": _kite_row(
-        "打3躲1", 3, 4.7, 0.70, True, 1.5, 0.32, 1, ("livinglog", "monstermeat"),
+        "打3躲1", 3, 4.7, 0.70, True, 1.5, 0.52, 1, ("livinglog", "monstermeat"),
     ),
     "treeguard": _kite_row(
-        "打3躲1", 3, 5.0, 0.72, True, 1.5, 0.32, 1, ("livinglog", "monstermeat"),
+        "打3躲1", 3, 5.0, 0.72, True, 1.5, 0.52, 1, ("livinglog", "monstermeat"),
     ),
     "catcoon": _kite_row(
-        "打3躲1", 3, 4.5, 0.48, True, 1.2, 0.30, 1, ("meat",),
+        "打3躲1", 3, 4.5, 0.48, True, 1.2, 0.52, 1, ("meat",),
     ),
     "beefalo": _kite_row(
-        "打5走1", 5, 4.8, 0.55, True, 1.5, 0.28, 1,
+        "打5走1", 5, 4.8, 0.55, True, 1.5, 0.50, 1,
         ("meat", "beefalowool", "horn"), herd_radius=14.0, bait_poke=True,
     ),
     "koalefant_summer": _kite_row(
-        "打5走1", 5, 4.8, 0.55, True, 1.5, 0.28, 1,
+        "打5走1", 5, 4.8, 0.55, True, 1.5, 0.50, 1,
         ("meat", "trunk_summer"), herd_radius=14.0, bait_poke=True,
     ),
     "koalefant_winter": _kite_row(
-        "打5走1", 5, 4.8, 0.55, True, 1.5, 0.28, 1,
+        "打5走1", 5, 4.8, 0.55, True, 1.5, 0.50, 1,
         ("meat", "trunk_winter"), herd_radius=14.0, bait_poke=True,
     ),
     "koalefant": _kite_row(
-        "打5走1", 5, 4.8, 0.55, True, 1.5, 0.28, 1,
+        "打5走1", 5, 4.8, 0.55, True, 1.5, 0.50, 1,
         ("meat", "trunk_summer"), herd_radius=14.0, bait_poke=True,
     ),
 }
@@ -1930,13 +1934,14 @@ class KiteCombatSkill:
                 if abort is not None:
                     return abort
             if kite:
-                # 连击末刀的 swing_sleep 短于伤害帧。补 0.24s 再拉摇杆，避免最后一刀被打断。
+                # 连击 swing 0.50~0.55 仍可能短于伤害帧。landed < 0.60 时补 0.15s，
+                # 等最后一刀落完再拉摇杆，避免末刀被打断。
                 try:
                     landed = float(profile.get("swing_sleep") or 0)
                 except (TypeError, ValueError):
                     landed = 0.0
-                if burst >= 2 and landed < 0.50:
-                    self._pause(0.24)
+                if burst >= 2 and landed < 0.60:
+                    self._pause(0.15)
                 if not self._dodge(view, unit, profile, "kite"):
                     return self._fail(t0, "FLEE_ABORT", "躲避走位失败，熔断撤离", False)
                 self._pause(profile.get("dodge_wait_s") or 0)
@@ -1991,7 +1996,7 @@ class KiteCombatSkill:
     def _bait(self, view, unit, profile, t0):
         if profile.get("bait_poke"):
             # 中立怪靠走进攻击范围不会挥拳。先贴到攻击距离轻捅 1 刀，
-            # 等伤害帧落完（至少 0.60s）再拉开躲第一下。
+            # 等伤害帧落完（至少 0.65s，与单刀命中帧对齐）再拉开躲第一下。
             reach = profile.get("attack_range") or 2.2
             if not self._approach(unit, reach, "bait"):
                 return False, self._fail(t0, "FLEE_ABORT", "引诱贴近失败，熔断撤离", False)
@@ -2008,7 +2013,7 @@ class KiteCombatSkill:
                 swing = float(profile.get("swing_sleep") or 0.18)
             except (TypeError, ValueError):
                 swing = 0.18
-            self._pause(max(0.60, swing))
+            self._pause(max(0.65, swing))
             if not self._dodge(view, unit, profile, "bait"):
                 return False, self._fail(t0, "FLEE_ABORT", "引诱后撤失败，熔断撤离", False)
             self._pause(profile.get("dodge_wait_s") or 0)

@@ -1389,6 +1389,7 @@ class KiteProfileTests(unittest.TestCase):
         self.assertEqual(spider["dodge_dist"], 0.0)
         self.assertFalse(spider["bait_first"])
         self.assertEqual(spider["max_pack"], 2)
+        self.assertAlmostEqual(spider["swing_sleep"], 0.50)
         for name in ("tallbird", "frog", "merm", "tentacle", "spider_warrior"):
             row = combat.get_kite_profile(name)
             self.assertEqual(row["hits"], 1, name)
@@ -1396,10 +1397,15 @@ class KiteProfileTests(unittest.TestCase):
             self.assertEqual(row["max_pack"], 1, name)
             self.assertGreaterEqual(row["dodge_dist"], 3.8, name)
             self.assertLessEqual(row["dodge_dist"], 4.5, name)
-        for name in ("hound", "firehound", "icehound", "pigman", "pigguard", "knight"):
+        for name in (
+            "hound", "firehound", "icehound", "pigman", "pig",
+            "pigguard", "pig_guard", "knight",
+        ):
             row = combat.get_kite_profile(name)
             self.assertEqual(row["hits"], 2, name)
+            self.assertEqual(row["label"], "打2躲1", name)
             self.assertEqual(row["max_pack"], 2, name)
+            self.assertAlmostEqual(row["swing_sleep"], 0.55, name)
             self.assertGreaterEqual(row["dodge_dist"], 3.6, name)
             self.assertLessEqual(row["dodge_dist"], 4.2, name)
         for name in ("leif", "leif_sparse", "leif_lumpy", "treeguard", "catcoon"):
@@ -1407,6 +1413,7 @@ class KiteProfileTests(unittest.TestCase):
             self.assertEqual(row["label"], "打3躲1", name)
             self.assertEqual(row["hits"], 3, name)
             self.assertEqual(row["max_pack"], 1, name)
+            self.assertAlmostEqual(row["swing_sleep"], 0.52, name)
             self.assertGreaterEqual(row["dodge_dist"], 4.5, name)
             self.assertLessEqual(row["dodge_dist"], 5.0, name)
         for name in ("beefalo", "koalefant_summer", "koalefant_winter", "koalefant"):
@@ -1415,7 +1422,7 @@ class KiteProfileTests(unittest.TestCase):
             self.assertEqual(row["herd_radius"], 14.0, name)
             self.assertEqual(row["dodge_dist"], 4.8, name)
             self.assertAlmostEqual(row["dodge_wait_s"], 0.55, name)
-            self.assertAlmostEqual(row["swing_sleep"], 0.28, name)
+            self.assertAlmostEqual(row["swing_sleep"], 0.50, name)
             self.assertTrue(row["bait_poke"], name)
             self.assertGreaterEqual(row["dodge_dist"], 4.6, name)
             self.assertLessEqual(row["dodge_dist"], 4.8, name)
@@ -1433,15 +1440,23 @@ class KiteProfileTests(unittest.TestCase):
         for name in large:
             row = combat.get_kite_profile(name)
             self.assertAlmostEqual(row["attack_range"], 1.5, msg=name)
+        expected_swing = {
+            "打1躲1": 0.65,
+            "打2躲1": 0.55,
+            "打3躲1": 0.52,
+            "打5走1": 0.50,
+            "连击压制": 0.50,
+        }
         for name, row in combat.KITE_PROFILES.items():
+            label = row["label"]
+            self.assertIn(label, expected_swing, name)
+            self.assertAlmostEqual(row["swing_sleep"], expected_swing[label], msg=name)
             if int(row["hits"]) == 1:
+                self.assertEqual(label, "打1躲1", name)
                 self.assertAlmostEqual(row["swing_sleep"], 0.65, name)
-            elif row["label"] in ("打2躲1", "打3躲1", "打5走1"):
-                self.assertGreaterEqual(row["swing_sleep"], 0.28, name)
-                self.assertLessEqual(row["swing_sleep"], 0.32, name)
             else:
-                self.assertGreaterEqual(row["swing_sleep"], 0.24, name)
-                self.assertLessEqual(row["swing_sleep"], 0.30, name)
+                self.assertGreaterEqual(row["swing_sleep"], 0.50, name)
+                self.assertLessEqual(row["swing_sleep"], 0.55, name)
         self.assertGreaterEqual(combat.KITE_MAX_CYCLES, 14)
         for name in ("pig", "pigman"):
             self.assertTrue(combat.get_kite_profile(name)["bait_poke"], name)
@@ -1475,7 +1490,7 @@ class KiteProfileTests(unittest.TestCase):
         self.assertEqual(pig["hits"], 2)
         self.assertEqual(pig["dodge_dist"], 4.0)
         self.assertAlmostEqual(pig["dodge_wait_s"], 0.45)
-        self.assertAlmostEqual(pig["swing_sleep"], 0.28)
+        self.assertAlmostEqual(pig["swing_sleep"], 0.55)
         self.assertTrue(pig["bait_poke"])
         self.assertTrue(pig["bait_first"])
         self.assertEqual(pig["max_pack"], 2)
@@ -1490,6 +1505,11 @@ class KiteProfileTests(unittest.TestCase):
         self.assertEqual(guard["label"], "打2躲1")
         self.assertEqual(guard["hits"], 2)
         self.assertEqual(guard["dodge_dist"], combat.get_kite_profile("pigguard")["dodge_dist"])
+        self.assertAlmostEqual(guard["swing_sleep"], 0.55)
+        self.assertAlmostEqual(
+            guard["swing_sleep"],
+            combat.get_kite_profile("pigguard")["swing_sleep"],
+        )
         self.assertEqual(guard["loot"], ("meat", "pigskin"))
 
         warrior = combat.get_kite_profile({"prefab": "spider_warrior_build"})
@@ -1770,6 +1790,7 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertIn(0.65, waits)
         self.assertNotIn(0.12, waits)
         self.assertNotIn(0.24, waits)
+        self.assertNotIn(0.15, waits)
         hound = _unit("hound", 3.0, 2.0, 1.0, uid=30)
         hound["hostile"] = True
         packed = {
@@ -1788,13 +1809,23 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertTrue(ok, err)
         waits = [row["s"] for row in skill.trace if row.get("op") == "wait"]
         self.assertTrue(waits)
-        self.assertGreaterEqual(waits[0], 0.60)
-        self.assertAlmostEqual(waits[0], 0.60)
+        self.assertGreaterEqual(waits[0], 0.65)
+        self.assertAlmostEqual(waits[0], max(0.65, 0.18))
         self.assertNotAlmostEqual(waits[0], 0.18)
         self.assertEqual(
             [row for row in skill.trace if row.get("op") == "hit"][0].get("kind"),
             "bait_poke",
         )
+        long_swing = _kite_skill(world)
+        profile["swing_sleep"] = 0.72
+        ok, err = long_swing._bait(
+            world.snapshot(), dict(world.units[0]), profile, 0.0,
+        )
+        self.assertTrue(ok, err)
+        long_waits = [row["s"] for row in long_swing.trace if row.get("op") == "wait"]
+        self.assertGreaterEqual(long_waits[0], 0.65)
+        self.assertAlmostEqual(long_waits[0], max(0.65, 0.72))
+        self.assertAlmostEqual(long_waits[0], 0.72)
 
     def test_neutral_bait_poke_then_burst_then_dodge(self):
         cases = (
@@ -1827,11 +1858,69 @@ class KiteCombatSkillTests(unittest.TestCase):
             self.assertAlmostEqual(stood, reach, places=2, msg=name)
             waits = [row["s"] for row in skill.trace if row.get("op") == "wait"]
             swing = combat.get_kite_profile(name)["swing_sleep"]
-            self.assertGreaterEqual(waits[0], 0.60, msg=name)
-            self.assertAlmostEqual(waits[0], max(0.60, swing), msg=name)
+            self.assertGreaterEqual(waits[0], 0.65, msg=name)
+            self.assertAlmostEqual(waits[0], max(0.65, swing), msg=name)
             self.assertNotAlmostEqual(waits[0], 0.18, msg=name)
             self.assertAlmostEqual(waits[1], wait_s, msg=name)
-            self.assertEqual(waits.count(0.24), 1, name)
+            self.assertEqual(waits.count(0.15), 1, name)
+            self.assertNotIn(0.24, waits, name)
+            self.assertLess(swing, 0.60, name)
+
+    def test_combo_tail_buffer_only_when_swing_is_short_of_the_hit_frame(self):
+        """连击且 swing < 0.60 才补 0.15s。单刀、已够长、连击压制都不补。"""
+
+        def waits_for(prefab, **skill_over):
+            world = _KiteWorld(
+                [_unit(prefab, 4.0, 4.0, 0.0, uid=1)],
+                kill_after=99,
+            )
+            world.units[0]["hostile"] = True
+            skill = _kite_skill(world, max_cycles=1, **skill_over)
+            got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
+            waits = [row["s"] for row in skill.trace if row.get("op") == "wait"]
+            return got, waits
+
+        def assert_waits(got, waits, want):
+            self.assertFalse(got.ok)
+            self.assertEqual(got.code, "FLEE_ABORT")
+            self.assertEqual(len(waits), len(want), waits)
+            for idx, (left, right) in enumerate(zip(waits, want)):
+                self.assertAlmostEqual(left, right, msg=(idx, waits))
+
+        got, waits = waits_for("hound")
+        assert_waits(got, waits, [0.42, 0.55, 0.55, 0.15, 0.42])
+        got, waits = waits_for("leif")
+        assert_waits(got, waits, [0.70, 0.52, 0.52, 0.52, 0.15, 0.70])
+        got, waits = waits_for("frog")
+        assert_waits(got, waits, [0.40, 0.65, 0.40])
+        self.assertNotIn(0.15, waits)
+        got, waits = waits_for("hound", hits=1)
+        assert_waits(got, waits, [0.42, 0.55, 0.42])
+
+        world = _KiteWorld(
+            [_unit("spider", 1.2, 1.2, 0.0, uid=1)],
+            kill_after=4,
+        )
+        world.units[0]["hostile"] = True
+        skill = _kite_skill(world, max_cycles=1)
+        got = skill.execute(snap=world.snapshot())
+        self.assertTrue(got.ok, got)
+        spider_waits = [row["s"] for row in skill.trace if row.get("op") == "wait"]
+        self.assertEqual(len(spider_waits), 4, spider_waits)
+        for item in spider_waits:
+            self.assertAlmostEqual(item, 0.50)
+        self.assertTrue(all(abs(item - 0.15) > 1e-9 for item in spider_waits))
+
+        saved = combat.KITE_PROFILES["hound"]["swing_sleep"]
+        try:
+            combat.KITE_PROFILES["hound"]["swing_sleep"] = 0.60
+            got, waits = waits_for("hound")
+            assert_waits(got, waits, [0.42, 0.60, 0.60, 0.42])
+            combat.KITE_PROFILES["hound"]["swing_sleep"] = 0.599
+            got, waits = waits_for("hound")
+            assert_waits(got, waits, [0.42, 0.599, 0.599, 0.15, 0.42])
+        finally:
+            combat.KITE_PROFILES["hound"]["swing_sleep"] = saved
 
     def test_kite_burst_checks_hp_only_after_dodge(self):
         world = _KiteWorld(
