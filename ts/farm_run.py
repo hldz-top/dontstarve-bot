@@ -5,7 +5,8 @@
 缺的用下面这组兜底（种子第一颗是“吃”，栽种在第二颗；工具/肥料第一颗就是装备/施肥）：
 
   交互/收割/拾取/对话       (1970, 845)
-  工具键（锄/壶/池塘打水）  (1904, 660)
+  工具键（锄/壶/锤/池塘打水）(1904, 660)
+  放下背负重物（巨大作物）  (1490, 980)
   背包开 (2100, 330)  关 (2212, 75) 白 X，不是 panel_close 红 X
   栽种/催长剂/堆肥（第 2 颗）(2005, 185)   装备（第 1 颗）(2005, 61)
   便便桶 fertilizer 单格不可堆叠，施肥按钮在 (2005, 85)，不走 185
@@ -31,6 +32,8 @@ MODES = (
 FALLBACK_XY = {
     "interact": (1970, 845),
     "tool": (1904, 660),
+    # 2400x1080 真机实测：快捷栏身体/重物槽，把背上的巨大作物放到地上。
+    "drop_heavy": (1490, 980),
     "bag_open": (2100, 330),
     # 背包白 X 中心。panel_close (2205, 55) 是地图/任务红 X，点上去关不掉包。
     "bag_close": (2212, 75),
@@ -653,8 +656,12 @@ class FarmRunner(object):
         )
 
     def _act_near(self, picker, arrive, limit, kind, cap=80,
-                  tap_name="interact", confirm_polls=1):
-        """走近并点交互/工具键。picker(units) 给出这一轮要处理的实体。"""
+                  tap_name="interact", confirm_polls=1, after_each=None):
+        """走近并点交互/工具键。picker(units) 给出这一轮要处理的实体。
+
+        after_each 在每次点成功后立刻调用。返回 False 或 (..., False) 时中止，
+        错误码 DROP_FAILED。收割用它在巨果上背后马上放下，免得背着龟速走。
+        """
         done = 0
         skipped = []
         fails = {}
@@ -685,6 +692,13 @@ class FarmRunner(object):
                 fails[key] = fails.get(key, 0) + 1
                 continue
             done += 1
+            if callable(after_each):
+                hooked = after_each()
+                failed_hook = hooked is False or (
+                    isinstance(hooked, tuple) and len(hooked) >= 1 and not hooked[-1]
+                )
+                if failed_hook:
+                    return done, skipped, "DROP_FAILED"
             if self.dry_run:
                 fails[key] = 2
                 continue
@@ -707,36 +721,122 @@ class FarmRunner(object):
                 fails[key] = fails.get(key, 0) + 1
         return done, skipped, None
 
+    def _drop_carried_giant(self):
+        """背上有巨大作物就点重物槽放下。dry-run 只记 trace。返回 (放下数, 是否确认)。"""
+        snap = self.read(units=False, inventory=True)
+        if not isinstance(snap, dict) or snap.get("_read_failed"):
+            return 0, False
+        pref = farming.carried_giant_prefab(snap)
+        if not pref:
+            return 0, True
+        self.close_bag()
+        self._say("[farm] 放下背上的巨大作物 %s" % pref)
+        tapped = self.tap(self.xy("drop_heavy"), "drop_heavy")
+        if not tapped.get("ok"):
+            return 0, False
+        if self.dry_run:
+            return 1, True
+        for poll in range(CONFIRM_POLLS):
+            snap = self.read(units=False, inventory=True)
+            if not isinstance(snap, dict) or snap.get("_read_failed"):
+                return 0, False
+            if not farming.carried_giant_prefab(snap):
+                return 1, True
+            if poll < CONFIRM_POLLS - 1:
+                self._pause()
+        return 0, False
+
     def harvest(self):
+        """四段收割：采摘并实时卸巨果、兜底卸重、锤子拆解、再捡果实和种子。"""
         def mature(units):
             return [
                 u for u in units
-                if farming.is_farm_plant(u) and farming.ACTION_PICK in farming._action_set(u)
+                if farming.is_farm_plant(u)
+                and farming.ACTION_PICK in farming._action_set(u)
+                and not farming.is_giant_crop(u)
             ]
 
         def drops(units):
             return [u for u in units if farming.is_farm_drop(u)]
 
-        cut, skipped, err = self._act_near(mature, 1.2, INTERACT_DIST, "harvest")
+        def giants(units):
+            return [u for u in units if farming.is_giant_crop(u)]
+
+        dropped = 0
+
+        def unload():
+            nonlocal dropped
+            n, ok_drop = self._drop_carried_giant()
+            dropped += n
+            return n, ok_drop
+
+        def blocked(code, reason, cut, picked, hammered, left_m, left_g, left_d):
+            return self._result(
+                False, code, reason, mode="harvest",
+                harvested=cut, picked=picked, mature_left=left_m, drops_left=left_d,
+                dropped_giants=dropped, hammered=hammered, giants_left=left_g,
+            )
+
+        # 阶段 1：收割成熟普通/巨大植株。巨果一上背就放下，避免龟速卡住后续采摘。
+        cut, skipped, err = self._act_near(
+            mature, 1.2, INTERACT_DIST, "harvest", after_each=unload,
+        )
+        if err == "DROP_FAILED":
+            return blocked(
+                "DROP_FAILED", "背上的巨大作物没放下",
+                cut, 0, 0, None, None, None,
+            )
         if err:
-            return self._result(False, err, "收割时内存读失败", mode="harvest", harvested=cut)
+            return blocked(err, "收割时内存读失败", cut, 0, 0, None, None, None)
+        # 阶段 2：开跑前已经背着巨果时，阶段 1 不会触发卸重，这里再卸一次。
+        _n, ok_drop = unload()
+        if not ok_drop:
+            return blocked(
+                "DROP_FAILED", "背上的巨大作物没放下",
+                cut, 0, 0, None, None, None,
+            )
+        snap, units = self._read_world(inventory=False)
+        if units is None:
+            return blocked("READ_FAILED", "敲锤前内存读失败", cut, 0, 0, None, None, None)
+        # 阶段 3：地上有巨大作物就必须锤子拆开。缺锤子或锤子坏了不能假装收完。
+        hammered = 0
+        hammer_skipped = []
+        pending_giants = giants(units)
+        if pending_giants:
+            equipped = self.ensure_hand("hammer")
+            if not equipped.get("ok"):
+                return blocked(
+                    equipped.get("code") or "need_hammer",
+                    equipped.get("reason") or self._tool_reason("hammer")[1],
+                    cut, 0, 0, len(mature(units)), len(pending_giants), len(drops(units)),
+                )
+            hammered, hammer_skipped, err = self._act_near(
+                giants, 1.2, DEBRIS_DIST, "hammer_giant",
+                tap_name="tool", confirm_polls=CONFIRM_POLLS,
+            )
+            if err:
+                return blocked(
+                    err, "敲碎巨大作物时内存读失败",
+                    cut, 0, hammered, None, None, None,
+                )
+        # 阶段 4：普通果实，以及锤碎巨果爆出的果实和种子，全部捡进背包。
         picked, drop_skipped, err = self._act_near(drops, 1.2, INTERACT_DIST, "pickup")
         if err:
-            return self._result(False, err, "捡掉落时内存读失败", mode="harvest",
-                                harvested=cut, picked=picked)
-        snap, units = self._read_world(inventory=False)
+            return blocked(err, "捡掉落时内存读失败", cut, picked, hammered, None, None, None)
+        _snap, units = self._read_world(inventory=False)
         left_m = len(mature(units or [])) if units is not None else None
+        left_g = len(giants(units or [])) if units is not None else None
         left_d = len(drops(units or [])) if units is not None else None
-        ok = not skipped and not drop_skipped and left_m == 0 and left_d == 0
-        code = "OK" if ok else "BLOCKED"
-        reason = "收割 %d，捡起 %d" % (cut, picked)
+        no_skip = not skipped and not hammer_skipped and not drop_skipped
+        cleared = left_m == 0 and left_g == 0 and left_d == 0
+        ok = bool(no_skip and cleared)
+        reason = "收割 %d，放下巨大 %d，敲碎 %d，捡起 %d" % (cut, dropped, hammered, picked)
         if not ok:
             reason += "，还有没清掉的"
         return self._result(
-            ok or (cut == 0 and picked == 0 and left_m == 0 and left_d == 0),
-            "OK" if (left_m == 0 and left_d == 0) else code,
-            reason, mode="harvest",
+            ok, "OK" if ok else "BLOCKED", reason, mode="harvest",
             harvested=cut, picked=picked, mature_left=left_m, drops_left=left_d,
+            dropped_giants=dropped, hammered=hammered, giants_left=left_g,
         )
 
     def clear(self):
@@ -777,6 +877,8 @@ class FarmRunner(object):
             return "need_hoe", "背包没有 farm_hoe，或锄头耐久已耗尽，需要先制作"
         if prefab == "shovel":
             return "need_shovel", "背包没有 shovel，或铲子耐久已耗尽，需要先制作"
+        if prefab == "hammer":
+            return "need_hammer", "背包没有 hammer，或锤子耐久已耗尽，需要先制作或从仓库取出"
         return "need_can", "背包没有可用的 wateringcan，或水壶耐久已耗尽"
 
     def ensure_hand(self, prefab, allow_empty=False):

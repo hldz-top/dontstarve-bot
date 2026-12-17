@@ -800,6 +800,8 @@ class _FarmWorld(object):
     FERTILIZE = (2005, 185)
     FERTILIZE_BUCKET = (2005, 85)
     PLANT = (2005, 185)
+    # 跟 farm_run.FALLBACK_XY["drop_heavy"] 对齐。身体/重物槽，不是快捷栏误点。
+    DROP_HEAVY = (1490, 980)
     MENU = EQUIP
     BAG_ORIGIN = (1591, 216)
     BAG_STEP = (134, 131)
@@ -827,6 +829,9 @@ class _FarmWorld(object):
         self._fert_delay_left = 0
         self.bad_hotbar = False
         self.bad_lamp = False
+        self.body_armor = None
+        self.equipped_items = []
+        self.grounded = []
         self._seq = 1
 
     def add(self, unit):
@@ -864,6 +869,13 @@ class _FarmWorld(object):
             out["inventory_items"] = [dict(it) for it in self.inventory_items]
             hand = self.equipped.get("hand") if isinstance(self.equipped, dict) else None
             out["equipped"] = {"hand": dict(hand)} if isinstance(hand, dict) else dict(self.equipped)
+            if isinstance(self.body_armor, dict):
+                out["body_armor"] = dict(self.body_armor)
+            else:
+                out["body_armor"] = self.body_armor
+            out["equipped_items"] = [
+                dict(it) if isinstance(it, dict) else it for it in self.equipped_items
+            ]
         return out
 
     def _near(self, pred, limit):
@@ -894,10 +906,14 @@ class _FarmWorld(object):
             x, y = x[0], x[1]
         xy = (int(x), int(y))
         self.taps.append(xy)
-        if xy[1] >= 900:
+        # 放下重物的 (1490, 980) 是身体槽，不是误点快捷栏。
+        if xy[1] >= 900 and xy != self.DROP_HEAVY:
             self.bad_hotbar = True
         if xy == self.HOTBAR:
             self.bad_hotbar = True
+        if xy == self.DROP_HEAVY:
+            self._drop_heavy()
+            return
         if xy == self.BAG_OPEN:
             self.bag_open = True
             return
@@ -934,6 +950,73 @@ class _FarmWorld(object):
             return row * 5 + col
         return None
 
+    def _carry(self, pref):
+        self.body_armor = {
+            "prefab": pref, "bag_type": 3, "slot": 1, "equip_slot": 2,
+        }
+        self.equipped_items = [dict(self.body_armor)]
+
+    def _oversized_name(self, plant):
+        explicit = plant.get("giant_prefab")
+        if explicit:
+            return str(explicit)
+        crop = farming.crop_name_of(plant) or "tomato"
+        return crop + "_oversized"
+
+    def _crop_of_giant(self, unit):
+        crop = farming.crop_name_of(unit)
+        if crop and crop in farming.CROP_SPECS:
+            return crop
+        pref = farming._prefab(unit)
+        for suffix in ("_oversized_rotten", "_oversized_waxed", "_oversized"):
+            if pref.endswith(suffix):
+                pref = pref[: -len(suffix)]
+                break
+        if pref in farming.CROP_SPECS:
+            return pref
+        return "tomato"
+
+    def _ground_form(self, pref):
+        crop = str(pref or "")
+        for suffix in ("_oversized_rotten", "_oversized_waxed", "_oversized"):
+            if crop.endswith(suffix):
+                crop = crop[: -len(suffix)]
+                break
+        if crop in farming.CROP_SPECS:
+            # 真机 Wave 2：放下后是 farm_plant_*，动作 [9, 54, 321]。
+            return "farm_plant_" + crop, [9, 54, 321]
+        return str(pref or "tomato_oversized"), [9, 54]
+
+    def _drop_heavy(self):
+        snap = {"body_armor": self.body_armor, "equipped_items": self.equipped_items}
+        pref = farming.carried_giant_prefab(snap)
+        if not pref:
+            return
+        ground_pref, actions = self._ground_form(pref)
+        self.add({
+            "prefab": ground_pref, "actions": list(actions),
+            "x": self.position[0], "z": self.position[2],
+        })
+        self.grounded.append({"prefab": ground_pref, "actions": list(actions)})
+        self.body_armor = None
+        self.equipped_items = [
+            it for it in self.equipped_items
+            if not (isinstance(it, dict) and farming.is_oversized_prefab(it))
+        ]
+
+    def _recarry_giant(self, giant):
+        """误点交互会把地上巨大作物重新背回去。正确路径必须走锤子，不能走拾取。"""
+        pref = self._crop_of_giant(giant) + "_oversized"
+        self.nearby.remove(giant)
+        self._carry(pref)
+
+    def _smash_giant(self, giant):
+        crop = self._crop_of_giant(giant)
+        x, z = giant.get("x"), giant.get("z")
+        self.nearby.remove(giant)
+        self.add({"prefab": crop, "actions": [9], "x": x, "z": z})
+        self.add({"prefab": crop + "_seeds", "actions": [9], "x": x, "z": z})
+
     def _interact(self):
         plant = self._near(
             lambda u: str(u.get("prefab") or "").startswith("farm_plant_") and 8 in (u.get("actions") or []),
@@ -941,10 +1024,17 @@ class _FarmWorld(object):
         )
         if plant is not None:
             plant["actions"] = [a for a in plant.get("actions") or [] if int(a) != 8]
+            if plant.get("oversized"):
+                self._carry(self._oversized_name(plant))
+                return
             self.add({
                 "prefab": "tomato", "actions": [9],
                 "x": plant.get("x"), "z": plant.get("z"),
             })
+            return
+        giant = self._near(lambda u: farming.is_giant_crop(u), 1.6)
+        if giant is not None:
+            self._recarry_giant(giant)
             return
         drop = self._near(
             lambda u: u.get("prefab") in farming.FARM_DROP_PREFABS and 9 in (u.get("actions") or []),
@@ -988,6 +1078,14 @@ class _FarmWorld(object):
                 self.nearby.remove(debris)
                 if hand.get("dur") is not None:
                     hand["dur"] = max(0, hand["dur"] - 1)
+            return
+        if pref == "hammer":
+            giant = self._near(lambda u: farming.is_giant_crop(u), 1.5)
+            if giant is not None:
+                self._smash_giant(giant)
+                if hand.get("dur") is not None:
+                    hand["dur"] = max(0, hand["dur"] - 1)
+                    hand["left"] = hand["dur"]
 
     def _dig(self):
         for unit in self.nearby:
@@ -1011,7 +1109,7 @@ class _FarmWorld(object):
             return
         pref = item.get("prefab")
         if xy == self.EQUIP:
-            if pref in ("farm_hoe", "wateringcan", "premiumwateringcan", "shovel"):
+            if pref in ("farm_hoe", "wateringcan", "premiumwateringcan", "shovel", "hammer"):
                 self.equipped = {"hand": {
                     "prefab": pref,
                     "dur": item.get("dur", item.get("left", 20)),
@@ -1124,6 +1222,104 @@ def _runner(world, **opts):
     )
 
 
+class GiantCropHammerTests(unittest.TestCase):
+    def test_oversized_and_giant_crop_match_live_forms_not_waxed(self):
+        self.assertTrue(farming.is_oversized_prefab("tomato_oversized"))
+        self.assertTrue(farming.is_oversized_prefab(_unit("dragonfruit_oversized")))
+        self.assertTrue(farming.is_oversized_prefab("tomato_oversized_rotten"))
+        self.assertFalse(farming.is_oversized_prefab("tomato_oversized_waxed"))
+        self.assertFalse(farming.is_oversized_prefab(_unit("tomato_oversized_waxed", [54])))
+        self.assertFalse(farming.is_oversized_prefab("tomato"))
+        self.assertFalse(farming.is_oversized_prefab("farm_plant_tomato"))
+
+        wave2 = _unit("farm_plant_tomato", [9, 54, 321])
+        carried = _unit("tomato_oversized", [9, 54])
+        fruit = _unit("dragonfruit_oversized", [54])
+        waxed = _unit("tomato_oversized_waxed", [9, 54, 321])
+        self.assertTrue(farming.is_giant_crop(wave2))
+        self.assertTrue(farming.is_giant_crop(carried))
+        self.assertTrue(farming.is_giant_crop(fruit))
+        self.assertFalse(farming.is_giant_crop(waxed))
+        self.assertFalse(farming.is_giant_crop(_unit("farm_plant_tomato", [8])))
+        self.assertFalse(farming.is_giant_crop(_unit("tomato_oversized", [9])))
+        self.assertFalse(farming.is_mature_crop(wave2))
+        self.assertTrue(farming.is_mature_crop(_unit("farm_plant_tomato", [8])))
+
+    def test_farm_drop_does_not_pick_giants_back_up(self):
+        wave2 = _unit("farm_plant_tomato", [9, 54, 321])
+        carried = _unit("tomato_oversized", [9, 54])
+        self.assertTrue(farming.is_giant_crop(wave2))
+        self.assertTrue(farming.is_giant_crop(carried))
+        self.assertIn(farming.ACTION_PICKUP, farming._action_set(wave2))
+        self.assertFalse(farming.is_farm_drop(wave2))
+        self.assertFalse(farming.is_farm_drop(carried))
+        self.assertFalse(farming.is_farm_drop(_unit("dragonfruit_oversized", [9, 54])))
+        self.assertTrue(farming.is_farm_drop(_unit("tomato", [9])))
+        self.assertTrue(farming.is_farm_drop(_unit("tomato_seeds", [9])))
+        self.assertTrue(farming.is_farm_drop(_unit("dragonfruit", [9])))
+        self.assertFalse(farming.is_farm_drop(_unit("tomato", [])))
+        # 即使把巨大 prefab 临时塞进掉落表，带 54 的也不能当普通掉落捡。
+        old = farming.FARM_DROP_PREFABS
+        farming.FARM_DROP_PREFABS = frozenset(set(old) | {"tomato_oversized", "farm_plant_tomato"})
+        try:
+            self.assertFalse(farming.is_farm_drop(wave2))
+            self.assertFalse(farming.is_farm_drop(carried))
+            self.assertTrue(farming.is_farm_drop(_unit("tomato", [9])))
+        finally:
+            farming.FARM_DROP_PREFABS = old
+
+    def test_carried_giant_prefab_body_armor_and_equipped_items(self):
+        self.assertIsNone(farming.carried_giant_prefab(None))
+        self.assertIsNone(farming.carried_giant_prefab({}))
+        self.assertIsNone(farming.carried_giant_prefab({
+            "body_armor": {"prefab": "armorwood", "equip_slot": 2, "bag_type": 3, "slot": 1},
+        }))
+        self.assertIsNone(farming.carried_giant_prefab({
+            "body_armor": {"prefab": "tomato_oversized_waxed", "equip_slot": 2},
+        }))
+        self.assertEqual(
+            farming.carried_giant_prefab({
+                "body_armor": {
+                    "prefab": "tomato_oversized", "bag_type": 3, "slot": 1, "equip_slot": 2,
+                },
+            }),
+            "tomato_oversized",
+        )
+        self.assertEqual(
+            farming.carried_giant_prefab({"body_armor": "dragonfruit_oversized"}),
+            "dragonfruit_oversized",
+        )
+        self.assertEqual(
+            farming.carried_giant_prefab({
+                "body_armor": None,
+                "equipped_items": [{"prefab": "tomato_oversized", "equip_slot": 2}],
+            }),
+            "tomato_oversized",
+        )
+        self.assertEqual(
+            farming.carried_giant_prefab({
+                "equipped_items": [
+                    {"prefab": "dragonfruit_oversized", "bag_type": 3, "slot": 1},
+                ],
+            }),
+            "dragonfruit_oversized",
+        )
+        self.assertEqual(
+            farming.carried_giant_prefab({
+                "equipped_items": [
+                    {"prefab": "armorwood", "equip_slot": 2, "bag_type": 3, "slot": 1},
+                    {"prefab": "tomato_oversized", "bag_type": 1, "slot": 4},
+                ],
+            }),
+            "tomato_oversized",
+        )
+        self.assertIsNone(farming.carried_giant_prefab({
+            "equipped_items": [
+                {"prefab": "armorwood", "equip_slot": 2, "bag_type": 3, "slot": 1},
+            ],
+        }))
+
+
 class FarmRunMemoryTests(unittest.TestCase):
     def test_source_does_not_see(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "farm_run.py")
@@ -1212,6 +1408,135 @@ class FarmRunMemoryTests(unittest.TestCase):
         self.assertFalse(world.bad_hotbar)
         self.assertTrue(any(step.get("kind") == "harvest" for step in runner.trace))
         self.assertTrue(any(step.get("kind") == "clear" for step in runner.trace))
+
+    def test_harvest_drops_carried_giant_then_hammers_and_picks(self):
+        import farm_run
+        world = _FarmWorld()
+        world.add(_unit("farm_plant_tomato", [8], x=1.0, z=1.0, oversized=True))
+        world.inventory = {"hammer": 1}
+        world.inventory_items = [
+            {"prefab": "hammer", "slot": 2, "num": 1, "dur": 20, "left": 20},
+        ]
+        runner = _runner(world)
+        self.assertEqual(farm_run.FALLBACK_XY["drop_heavy"], (1490, 980))
+        self.assertEqual(runner.xy("drop_heavy"), (1490, 980))
+        self.assertEqual(
+            runner._tool_reason("hammer"),
+            ("need_hammer", "背包没有 hammer，或锤子耐久已耗尽，需要先制作或从仓库取出"),
+        )
+        got = runner.harvest()
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["code"], "OK")
+        details = got["details"]
+        self.assertEqual(details["dropped_giants"], 1)
+        self.assertEqual(details["hammered"], 1)
+        self.assertEqual(details["giants_left"], 0)
+        self.assertEqual(details["mature_left"], 0)
+        self.assertEqual(details["drops_left"], 0)
+        self.assertEqual(details["harvested"], 1)
+        self.assertEqual(details["picked"], 2)
+        self.assertEqual(
+            world.grounded, [{"prefab": "farm_plant_tomato", "actions": [9, 54, 321]}],
+        )
+        self.assertIn((1490, 980), world.taps)
+        self.assertLess(world.taps.index(_FarmWorld.INTERACT), world.taps.index((1490, 980)))
+        self.assertLess(world.taps.index((1490, 980)), world.taps.index(_FarmWorld.TOOL))
+        self.assertLess(world.taps.index(_FarmWorld.EQUIP), world.taps.index(_FarmWorld.TOOL))
+        self.assertEqual(world.equipped["hand"]["prefab"], "hammer")
+        self.assertFalse(any(farming.is_giant_crop(u) for u in world.nearby))
+        self.assertFalse(any(farming.is_farm_drop(u) for u in world.nearby))
+        self.assertIsNone(farming.carried_giant_prefab(world.snapshot(units=False, inventory=True)))
+        self.assertFalse(world.bad_hotbar)
+
+    def test_harvest_hammers_three_ground_giants_and_picks_all(self):
+        world = _FarmWorld()
+        world.add(_unit("farm_plant_tomato", [9, 54, 321], x=1.0, z=1.0))
+        world.add(_unit("farm_plant_tomato", [9, 54, 321], x=4.0, z=1.0))
+        world.add(_unit("tomato_oversized", [9, 54], x=7.0, z=1.0))
+        world.inventory = {"hammer": 1}
+        world.inventory_items = [
+            {"prefab": "hammer", "slot": 0, "num": 1, "dur": 20, "left": 20},
+        ]
+        got = _runner(world).harvest()
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["details"]["dropped_giants"], 0)
+        self.assertEqual(got["details"]["hammered"], 3)
+        self.assertEqual(got["details"]["giants_left"], 0)
+        self.assertEqual(got["details"]["drops_left"], 0)
+        self.assertEqual(got["details"]["picked"], 6)
+        self.assertFalse(any(farming.is_giant_crop(u) for u in world.nearby))
+        self.assertFalse(any(farming.is_farm_drop(u) for u in world.nearby))
+        self.assertNotIn((1490, 980), world.taps)
+        self.assertEqual(world.equipped["hand"]["prefab"], "hammer")
+
+    def test_harvest_need_hammer_does_not_skip_ground_giants(self):
+        world = _FarmWorld()
+        for x in (1.0, 4.0, 7.0):
+            world.add(_unit("farm_plant_tomato", [9, 54, 321], x=x, z=1.0))
+        got = _runner(world).harvest()
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["code"], "need_hammer")
+        for key in ("harvested", "dropped_giants", "hammered", "giants_left"):
+            self.assertIn(key, got["details"])
+        self.assertEqual(got["details"]["giants_left"], 3)
+        self.assertEqual(got["details"]["hammered"], 0)
+        self.assertEqual(got["details"]["dropped_giants"], 0)
+        self.assertEqual(
+            got["reason"],
+            "背包没有 hammer，或锤子耐久已耗尽，需要先制作或从仓库取出",
+        )
+        self.assertEqual(len([u for u in world.nearby if farming.is_giant_crop(u)]), 3)
+        self.assertNotIn(_FarmWorld.TOOL, world.taps)
+        self.assertNotIn(_FarmWorld.INTERACT, world.taps)
+
+    def test_harvest_need_hammer_when_hammer_is_broken(self):
+        world = _FarmWorld()
+        for x in (1.0, 4.0, 7.0):
+            world.add(_unit("farm_plant_tomato", [9, 54, 321], x=x, z=1.0))
+        world.inventory = {"hammer": 1}
+        world.inventory_items = [
+            {"prefab": "hammer", "slot": 0, "num": 1, "dur": 0, "left": 0},
+        ]
+        got = _runner(world).harvest()
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["code"], "need_hammer")
+        self.assertEqual(got["details"]["giants_left"], 3)
+        self.assertEqual(got["details"]["hammered"], 0)
+        self.assertEqual(len([u for u in world.nearby if farming.is_giant_crop(u)]), 3)
+        self.assertNotIn(_FarmWorld.TOOL, world.taps)
+
+    def test_harvest_drops_giant_already_on_back(self):
+        world = _FarmWorld()
+        world.body_armor = {
+            "prefab": "dragonfruit_oversized", "bag_type": 3, "slot": 1, "equip_slot": 2,
+        }
+        world.equipped_items = [dict(world.body_armor)]
+        world.inventory = {"hammer": 1}
+        world.inventory_items = [
+            {"prefab": "hammer", "slot": 1, "num": 1, "dur": 10, "left": 10},
+        ]
+        got = _runner(world).harvest()
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["details"]["dropped_giants"], 1)
+        self.assertEqual(got["details"]["hammered"], 1)
+        self.assertEqual(got["details"]["giants_left"], 0)
+        self.assertEqual(got["details"]["drops_left"], 0)
+        self.assertIn((1490, 980), world.taps)
+        self.assertEqual(world.grounded[0]["prefab"], "farm_plant_dragonfruit")
+        self.assertFalse(any(farming.is_farm_drop(u) for u in world.nearby))
+        self.assertIsNone(farming.carried_giant_prefab(world.snapshot(units=False, inventory=True)))
+
+    def test_harvest_leaves_waxed_display_crop(self):
+        world = _FarmWorld()
+        world.add(_unit("tomato_oversized_waxed", [9, 54, 321], x=1.0, z=1.0))
+        got = _runner(world).harvest()
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["details"]["hammered"], 0)
+        self.assertEqual(got["details"]["giants_left"], 0)
+        self.assertEqual(got["details"]["dropped_giants"], 0)
+        self.assertTrue(any(u.get("prefab") == "tomato_oversized_waxed" for u in world.nearby))
+        self.assertNotIn(_FarmWorld.TOOL, world.taps)
+        self.assertNotIn((1490, 980), world.taps)
 
     def test_clear_without_shovel_returns_need_shovel(self):
         world = _FarmWorld()

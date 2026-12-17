@@ -508,8 +508,25 @@ def is_weed_or_debris(unit):
     return pref.startswith("weed_") or pref == "farm_soil_debris"
 
 
+def is_oversized_prefab(obj):
+    """巨大化果实。*_oversized / *_oversized_rotten 算，打蜡展示 *_oversized_waxed 不算。"""
+    pref = _prefab(obj)
+    if not pref or pref.endswith("_oversized_waxed"):
+        return False
+    return pref.endswith("_oversized") or pref.endswith("_oversized_rotten")
+
+
 def is_giant_crop(unit):
-    return is_farm_plant(unit) and ACTION_HAMMER in _action_set(unit)
+    """地上待锤子拆的巨大作物。植株或巨大化 prefab，且动作含 54。
+
+    打蜡展示用 *_oversized_waxed 不拆。背上的巨果还没落地时没有 54，这里不算。
+    """
+    pref = _prefab(unit)
+    if pref.endswith("_oversized_waxed"):
+        return False
+    if not (is_farm_plant(unit) or is_oversized_prefab(unit)):
+        return False
+    return ACTION_HAMMER in _action_set(unit)
 
 
 def is_mature_crop(unit):
@@ -564,8 +581,58 @@ def is_farm_tile(unit):
 
 
 def is_farm_drop(unit):
-    """地上的果实或种子。没有拾取码 9 的同名实体不算掉落。"""
+    """地上的果实或种子。没有拾取码 9 的同名实体不算掉落。
+
+    带 54 的巨大作物即使也有 9，也不能当普通掉落捡，否则会重新背回身上。
+    """
+    if is_giant_crop(unit):
+        return False
     return _prefab(unit) in FARM_DROP_PREFABS and ACTION_PICKUP in _action_set(unit)
+
+
+def carried_giant_prefab(snap):
+    """正在背负的巨大作物 prefab。没有就 None。
+
+    重物在 body_armor，或 equipped_items 里 equip_slot==2 /
+    (bag_type==3 且 slot==1)，或装备栏里任意 *_oversized。
+    打蜡展示用 *_oversized_waxed 不当成背上的巨果。
+    """
+    if not isinstance(snap, dict):
+        return None
+
+    def _pref_of(item):
+        if isinstance(item, str):
+            return item if is_oversized_prefab(item) else ""
+        if isinstance(item, dict) and is_oversized_prefab(item):
+            return _prefab(item)
+        return ""
+
+    def _heavy(item):
+        if not isinstance(item, dict):
+            return False
+        equip_slot = _int_val(item.get("equip_slot"))
+        bag_type = _int_val(item.get("bag_type"))
+        slot = _int_val(item.get("slot"))
+        return equip_slot == 2 or (bag_type == 3 and slot == 1)
+
+    body_pref = _pref_of(snap.get("body_armor"))
+    if body_pref:
+        return body_pref
+    rows = snap.get("equipped_items")
+    if not isinstance(rows, list):
+        return None
+    loose = ""
+    for it in rows:
+        pref = _pref_of(it)
+        if not pref:
+            continue
+        # 重物槽优先；装备栏里其它 *_oversized 也算背上了。
+        if _heavy(it) or is_oversized_prefab(it):
+            if _heavy(it):
+                return pref
+            if not loose:
+                loose = pref
+    return loose or None
 
 
 def is_clearable_debris(unit):
