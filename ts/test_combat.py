@@ -1180,6 +1180,65 @@ class _KiteMove(object):
         return {"ok": True, "arrived": True}
 
 
+class _FalseWalk(object):
+    """人有往静态点走，但固定谎报失败。short 是离请求点还差的格数。"""
+
+    def __init__(self, world, short=0.5):
+        self.world = world
+        self.short = float(short)
+        self.calls = []
+
+    def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+        z = target[2] if len(target) > 2 else target[1]
+        point = [float(target[0]), 0.0, float(z)]
+        cur = self.world.pos
+        cx = float(cur[0])
+        cz = float(cur[2] if len(cur) > 2 else cur[1])
+        dx, dz = point[0] - cx, point[2] - cz
+        dist = math.hypot(dx, dz)
+        if dist > self.short + 1e-9:
+            scale = (dist - self.short) / dist
+            landed = [cx + dx * scale, 0.0, cz + dz * scale]
+        else:
+            landed = [cx, 0.0, cz]
+        self.world.pos = landed
+        gap, point_gap = self._gaps(landed, point)
+        self.calls.append({
+            "arrive": float(arrive_dist),
+            "ok": False,
+            "gap": gap,
+            "point_gap": point_gap,
+        })
+        return {"ok": False, "arrived": False}
+
+    def _gaps(self, landed, point):
+        tgt = None
+        for unit in self.world.units:
+            if unit.get("x") is None or not combat.get_kite_profile(unit):
+                continue
+            tgt = unit
+            break
+        if tgt is None:
+            return None, None
+        tx, tz = float(tgt["x"]), float(tgt["z"])
+        return (
+            math.hypot(landed[0] - tx, landed[2] - tz),
+            math.hypot(point[0] - tx, point[2] - tz),
+        )
+
+
+class _StuckWalk(object):
+    """走位插件直接失败，人停在原地。"""
+
+    def __init__(self, world):
+        self.world = world
+        self.calls = []
+
+    def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+        self.calls.append(float(arrive_dist))
+        return {"ok": False, "arrived": False}
+
+
 class _KiteWorld(object):
     """离线战场。攻击键会记账，附近读可以在躲开之后才判死，用来卡走A节奏。"""
 
@@ -1629,6 +1688,58 @@ class KiteCombatSkillTests(unittest.TestCase):
             "approach:bait", "dodge:bait",
             "approach:strike", "hit", "hit", "dodge:kite",
         ])
+
+    def test_approach_succeeds_when_walk_lies_but_already_in_reach(self):
+        # 插件报 ok=False，人却停在静态点外 0.5 格、离活怪仍 <= reach+0.5。
+        world = self._tallbird()
+        move = _FalseWalk(world, short=0.5)
+        skill = _kite_skill(world, move_skill=move)
+        got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertTrue(got.delta["killed"])
+        self.assertEqual(got.delta["hits_landed"], 2)
+        self.assertEqual(got.delta["damage_taken"], 0)
+        self.assertEqual(world.hp, 140)
+        self.assertEqual(_rhythm(skill.trace), [
+            "approach:bait", "dodge:bait",
+            "approach:strike", "hit", "dodge:kite",
+            "approach:strike", "hit", "dodge:kite",
+        ])
+        self.assertTrue(move.calls)
+        self.assertTrue(all(row["ok"] is False for row in move.calls))
+        approaches = [row for row in move.calls if abs(row["arrive"] - 0.65) < 1e-9]
+        self.assertGreaterEqual(len(approaches), 3)
+        for row in approaches:
+            self.assertIsNotNone(row["gap"])
+            self.assertLessEqual(row["gap"], row["point_gap"] + 0.5 + 1e-6)
+        dodges = [row for row in move.calls if abs(row["arrive"] - 0.55) < 1e-9]
+        self.assertGreaterEqual(len(dodges), 3)
+        need = max(2.6, 4.5 * 0.72)
+        for row in dodges:
+            self.assertGreaterEqual(row["gap"], need - 1e-6)
+
+    def test_approach_still_aborts_when_walk_fails_and_player_stays_far(self):
+        world = _KiteWorld(
+            [_unit("tallbird", 8.0, 8.0, 0.0, uid=21)],
+            kill_after=2,
+        )
+        world.units[0]["hostile"] = True
+        move = _StuckWalk(world)
+        skill = _kite_skill(world, move_skill=move)
+        unit = dict(world.units[0])
+        reach = combat.get_kite_profile(unit)["attack_range"]
+        self.assertFalse(skill._approach(unit, reach, "strike"))
+        gap = math.hypot(world.pos[0] - float(unit["x"]), world.pos[2] - float(unit["z"]))
+        self.assertGreater(gap, 6.0)
+        got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "FLEE_ABORT")
+        self.assertIn("贴近失败", got.reason)
+        self.assertIn("熔断撤离", got.reason)
+        self.assertEqual(got.delta["hits_landed"], 0)
+        self.assertEqual(world.taps, [])
+        self.assertGreater(len(move.calls), 0)
 
 
 class CombatRunTests(unittest.TestCase):

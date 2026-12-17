@@ -1968,7 +1968,13 @@ class KiteCombatSkill:
             "op": "approach", "kind": kind, "skipped": False,
             "x": point[0], "z": point[1],
         })
-        return self._go(pos, point, 0.45)
+        # 到站容差放宽到 0.65。真机怪会挪、人会被撞偏，差半格不能直接熔断。
+        if self._go(pos, point, 0.65):
+            return True
+        gap = self._live_gap(unit)
+        if gap is None:
+            return False
+        return gap <= self._approach_limit(unit, reach) + 1e-6
 
     def _dodge(self, view, unit, profile, kind):
         dodge_dist = float(profile.get("dodge_dist") or 0.0)
@@ -1983,7 +1989,61 @@ class KiteCombatSkill:
             "op": "dodge", "kind": kind, "x": point[0], "z": point[1],
         })
         self._dodges += 1
-        return self._go(pos, point, 0.55)
+        if self._go(pos, point, 0.55):
+            return True
+        # 草/石头蹭偏 0.2 格不算后撤失败，只要和活怪的实际距离已经拉开。
+        gap = self._live_gap(unit)
+        if gap is None:
+            return False
+        return gap + 1e-9 >= max(2.6, dodge_dist * 0.72)
+
+    def _approach_limit(self, unit, reach):
+        try:
+            reach_n = float(reach)
+        except (TypeError, ValueError):
+            reach_n = 2.2
+        attack = reach_n
+        profile = get_kite_profile(unit)
+        if isinstance(profile, dict) and profile.get("attack_range") is not None:
+            try:
+                attack = float(profile.get("attack_range"))
+            except (TypeError, ValueError):
+                attack = reach_n
+        return max(reach_n, attack) + 0.6
+
+    def _live_gap(self, unit):
+        """走位没落到静态点时，用实时坐标重算到活怪的距离。刷得到就用新坐标。"""
+        view = self._nearby()
+        pos = _as_xz(view.get("position")) if isinstance(view, dict) else None
+        if pos is None:
+            fast = self._fast()
+            if isinstance(fast, dict):
+                pos = _as_xz(fast.get("position"))
+                if not isinstance(view, dict):
+                    view = fast
+        target = self._live_target_xz(view, unit)
+        if pos is None or target is None:
+            return None
+        self._last_pos = [pos[0], 0.0, pos[1]]
+        return math.hypot(pos[0] - target[0], pos[1] - target[1])
+
+    def _live_target_xz(self, view, unit):
+        located = None
+        if isinstance(view, dict):
+            if self._target_key:
+                located = self._locate(view)
+            if located is None and isinstance(unit, dict):
+                key = _kite_identity(unit)
+                for row in iter_combat_units(view):
+                    if _is_dead_unit(row):
+                        continue
+                    if _kite_identity(row) == key:
+                        located = row
+                        break
+        src = located if located is not None else unit
+        if src is None:
+            return None
+        return unit_xz(src)
 
     def _go(self, pos, xz, arrive):
         if self.move_skill is None:
