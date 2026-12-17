@@ -1034,89 +1034,91 @@ def _kite_row(label, hits, dodge_dist, dodge_wait_s, bait_first, attack_range,
 
 # 刀数和躲距落在实机摸索区间里：打1躲1 的 3.8~4.5，打5走1 的 4.6~4.8。
 # 真机手感不对时用 --hits / --dodge-dist 盖掉，不必改这张表。
-# adb tap 自带约 0.16s。swing_sleep 压在 0.20~0.28，连击才落得进攻击间隔。
-# 牛/象打 5 刀大约 1.8s，稳在牛 3.5s 的攻击间隔里。
+# 真机长矛挥击圈比旧贴脸点更近。停在 2.2~2.8 会多走一步，前摇被后撤打断。
+# 小中型收到 1.7~1.8，大型收到 2.0~2.2。打1躲1 的 swing_sleep 留 0.42，
+# 等单刀伤害帧落地再后撤。连击（hits>=2）压在 0.24~0.30，末刀再补 0.12s。
+# 牛/象 5 刀加末刀缓冲仍稳在牛 3.5s 的攻击间隔里。
 KITE_PROFILES = {
     "spider": _kite_row(
-        "连击压制", 99, 0.0, 0.0, False, 2.2, 0.25, 2,
+        "连击压制", 99, 0.0, 0.0, False, 1.8, 0.25, 2,
         ("silk", "spidergland", "monstermeat"),
     ),
     "tallbird": _kite_row(
-        "打1躲1", 1, 4.5, 0.45, True, 2.4, 0.26, 1, ("meat",),
+        "打1躲1", 1, 4.5, 0.45, True, 2.0, 0.42, 1, ("meat",),
     ),
     "frog": _kite_row(
-        "打1躲1", 1, 3.8, 0.40, True, 2.2, 0.24, 1, ("froglegs",),
+        "打1躲1", 1, 3.8, 0.40, True, 1.8, 0.42, 1, ("froglegs",),
     ),
     "merm": _kite_row(
-        "打1躲1", 1, 4.0, 0.45, True, 2.3, 0.26, 1, ("froglegs",),
+        "打1躲1", 1, 4.0, 0.45, True, 1.8, 0.42, 1, ("froglegs",),
     ),
     "tentacle": _kite_row(
-        "打1躲1", 1, 4.2, 0.50, True, 2.6, 0.28, 1, ("tentaclespike",),
+        "打1躲1", 1, 4.2, 0.50, True, 2.2, 0.42, 1, ("tentaclespike",),
     ),
     "spider_warrior": _kite_row(
-        "打1躲1", 1, 4.3, 0.42, True, 2.3, 0.24, 1,
+        "打1躲1", 1, 4.3, 0.42, True, 1.8, 0.42, 1,
         ("silk", "spidergland", "monstermeat"),
     ),
     "hound": _kite_row(
-        "打2躲1", 2, 4.0, 0.42, True, 2.2, 0.24, 2,
+        "打2躲1", 2, 4.0, 0.42, True, 1.8, 0.24, 2,
         ("monstermeat", "houndstooth"),
     ),
     "firehound": _kite_row(
-        "打2躲1", 2, 4.2, 0.42, True, 2.2, 0.24, 2,
+        "打2躲1", 2, 4.2, 0.42, True, 1.8, 0.24, 2,
         ("monstermeat", "houndstooth"),
     ),
     "icehound": _kite_row(
-        "打2躲1", 2, 4.1, 0.42, True, 2.2, 0.24, 2,
+        "打2躲1", 2, 4.1, 0.42, True, 1.8, 0.24, 2,
         ("monstermeat", "houndstooth"),
     ),
     "pigman": _kite_row(
-        "打2躲1", 2, 4.0, 0.45, True, 2.3, 0.22, 2, ("meat", "pigskin"),
+        "打2躲1", 2, 4.0, 0.45, True, 1.8, 0.24, 2, ("meat", "pigskin"),
         bait_poke=True,
     ),
     # 新家园真机猪人是 pig_build。engine_prefab 去掉 _build 后是 pig，不是 pigman。
     "pig": _kite_row(
-        "打2躲1", 2, 4.0, 0.45, True, 2.3, 0.22, 2, ("meat", "pigskin"),
+        "打2躲1", 2, 4.0, 0.45, True, 1.8, 0.24, 2, ("meat", "pigskin"),
         bait_poke=True,
     ),
     "pigguard": _kite_row(
-        "打2躲1", 2, 3.9, 0.50, True, 2.3, 0.26, 2, ("meat", "pigskin"),
+        "打2躲1", 2, 3.9, 0.50, True, 1.8, 0.26, 2, ("meat", "pigskin"),
     ),
     # pig_guard_build 去掉 _build 是 pig_guard，走法和猪人守卫相同。
     "pig_guard": _kite_row(
-        "打2躲1", 2, 3.9, 0.50, True, 2.3, 0.26, 2, ("meat", "pigskin"),
+        "打2躲1", 2, 3.9, 0.50, True, 1.8, 0.26, 2, ("meat", "pigskin"),
     ),
     "knight": _kite_row(
-        "打2躲1", 2, 3.6, 0.55, True, 2.4, 0.28, 2, ("gears",),
+        "打2躲1", 2, 3.6, 0.55, True, 2.1, 0.28, 2, ("gears",),
     ),
     "leif": _kite_row(
-        "打3躲1", 3, 5.0, 0.70, True, 2.8, 0.28, 1, ("livinglog", "monstermeat"),
+        "打3躲1", 3, 5.0, 0.70, True, 2.2, 0.28, 1, ("livinglog", "monstermeat"),
     ),
     "leif_sparse": _kite_row(
-        "打3躲1", 3, 4.8, 0.70, True, 2.8, 0.28, 1, ("livinglog", "monstermeat"),
+        "打3躲1", 3, 4.8, 0.70, True, 2.2, 0.28, 1, ("livinglog", "monstermeat"),
     ),
     "leif_lumpy": _kite_row(
-        "打3躲1", 3, 4.7, 0.70, True, 2.8, 0.28, 1, ("livinglog", "monstermeat"),
+        "打3躲1", 3, 4.7, 0.70, True, 2.2, 0.28, 1, ("livinglog", "monstermeat"),
     ),
     "treeguard": _kite_row(
-        "打3躲1", 3, 5.0, 0.72, True, 2.8, 0.28, 1, ("livinglog", "monstermeat"),
+        "打3躲1", 3, 5.0, 0.72, True, 2.2, 0.28, 1, ("livinglog", "monstermeat"),
     ),
     "catcoon": _kite_row(
-        "打3躲1", 3, 4.5, 0.48, True, 2.3, 0.26, 1, ("meat",),
+        "打3躲1", 3, 4.5, 0.48, True, 1.8, 0.26, 1, ("meat",),
     ),
     "beefalo": _kite_row(
-        "打5走1", 5, 4.8, 0.55, True, 2.8, 0.20, 1,
+        "打5走1", 5, 4.8, 0.55, True, 2.1, 0.24, 1,
         ("meat", "beefalowool", "horn"), herd_radius=14.0, bait_poke=True,
     ),
     "koalefant_summer": _kite_row(
-        "打5走1", 5, 4.8, 0.55, True, 2.8, 0.20, 1,
+        "打5走1", 5, 4.8, 0.55, True, 2.1, 0.24, 1,
         ("meat", "trunk_summer"), herd_radius=14.0, bait_poke=True,
     ),
     "koalefant_winter": _kite_row(
-        "打5走1", 5, 4.8, 0.55, True, 2.8, 0.20, 1,
+        "打5走1", 5, 4.8, 0.55, True, 2.1, 0.24, 1,
         ("meat", "trunk_winter"), herd_radius=14.0, bait_poke=True,
     ),
     "koalefant": _kite_row(
-        "打5走1", 5, 4.8, 0.55, True, 2.8, 0.20, 1,
+        "打5走1", 5, 4.8, 0.55, True, 2.1, 0.24, 1,
         ("meat", "trunk_summer"), herd_radius=14.0, bait_poke=True,
     ),
 }
@@ -1450,16 +1452,19 @@ def kite_loadout(snap):
     }
 
 
-# 同屏敌怪只数会还手的活物。兔子/蝴蝶/鸟/花即使带攻击动作码、或被误标 hostile，
-# 也不算增援，免得把 PACK_LIMIT 顶爆。普通 bee 中立；bee_angry 是杀人蜂。
+# 同屏敌怪只数会还手的活物。兔子/蝴蝶/鸟/花/秃鹫/草壁虎/鼹鼠即使带攻击动作码、
+# 或被误标 hostile，也不算增援，免得把 PACK_LIMIT 顶爆。
+# 普通 bee 中立；bee_angry 是杀人蜂。
 # domain_kb 的 bee_ 被动前缀会把 bee_angry 藏成中立，这里必须单独认回来。
 _PACK_HARMLESS_EXACT = frozenset({
     "butterfly", "rabbit", "crow", "robin", "robin_winter", "canary",
     "puffin", "bee", "flower", "flowers",
+    "buzzard", "grassgecko", "mole",
 })
 _PACK_HARMLESS_PREFIXES = (
     "butterfly_", "rabbit_", "crow_", "robin_", "canary_", "puffin_",
     "flower_", "flowers_", "bee_",
+    "buzzard_", "grassgecko_", "mole_",
 )
 
 
@@ -1755,8 +1760,8 @@ def kite_rhythm(trace):
 class KiteCombatSkill:
     """主动走位走A。依赖全部可注入，离线单测不碰 adb、不截图。
 
-    节奏：战前门槛 → 中立怪先轻捅再拉开，主动怪走近引诱后撤 →
-    贴近打 N 刀 → 立刻拉开 → 等挥空 → 再读血线。
+    节奏：战前门槛 → 中立怪先轻捅、等伤害帧再拉开，主动怪走近引诱后撤 →
+    贴近打 N 刀 → 落刀后再拉开 → 等挥空 → 再读血线。
     走A连段（dodge_dist>0）连击途中不跨 ADB 读血，避免 5 刀被拖过攻击间隔。
     连击压制（dodge_dist=0）不侧闪，每刀都复查增援和血线。
     """
@@ -1923,6 +1928,13 @@ class KiteCombatSkill:
                 if abort is not None:
                     return abort
             if kite:
+                # 连击末刀的 swing_sleep 短于伤害帧。补 0.12s 再拉摇杆，避免最后一刀被打断。
+                try:
+                    landed = float(profile.get("swing_sleep") or 0)
+                except (TypeError, ValueError):
+                    landed = 0.0
+                if burst >= 2 and landed < 0.36:
+                    self._pause(0.12)
                 if not self._dodge(view, unit, profile, "kite"):
                     return self._fail(t0, "FLEE_ABORT", "躲避走位失败，熔断撤离", False)
                 self._pause(profile.get("dodge_wait_s") or 0)
@@ -1976,7 +1988,8 @@ class KiteCombatSkill:
 
     def _bait(self, view, unit, profile, t0):
         if profile.get("bait_poke"):
-            # 中立怪靠走进攻击范围不会挥拳。先贴到攻击距离轻捅 1 刀，立刻拉开躲第一下。
+            # 中立怪靠走进攻击范围不会挥拳。先贴到攻击距离轻捅 1 刀，
+            # 等伤害帧落完（至少 0.36s）再拉开躲第一下。
             reach = profile.get("attack_range") or 2.2
             if not self._approach(unit, reach, "bait"):
                 return False, self._fail(t0, "FLEE_ABORT", "引诱贴近失败，熔断撤离", False)
@@ -1993,7 +2006,7 @@ class KiteCombatSkill:
                 swing = float(profile.get("swing_sleep") or 0.18)
             except (TypeError, ValueError):
                 swing = 0.18
-            self._pause(min(0.18, swing))
+            self._pause(max(0.36, swing))
             if not self._dodge(view, unit, profile, "bait"):
                 return False, self._fail(t0, "FLEE_ABORT", "引诱后撤失败，熔断撤离", False)
             self._pause(profile.get("dodge_wait_s") or 0)
