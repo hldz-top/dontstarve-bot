@@ -993,14 +993,20 @@ KITE_SIGHT_RADIUS = 12.0
 KITE_HAZARD_CLEARANCE = 2.6
 KITE_DODGE_ANGLES = (0.0, 45.0, -45.0, 90.0, -90.0)
 KITE_MAX_CYCLES = 8
-# 前缀兜底的顺序不能乱：spider_warrior 必须排在任何更短的蜘蛛名前。
+# 前缀兜底的顺序不能乱：spider_warrior 必须排在 spider 前，
+# pig_guard 必须排在 pig_ 前，否则短前缀会把战士/守卫拐走。
 KITE_PREFIX_FALLBACK = (
     ("leif_", "leif"),
     ("treeguard_", "treeguard"),
     ("koalefant_", "koalefant"),
     ("beefalo", "beefalo"),
     ("spider_warrior", "spider_warrior"),
+    ("spider", "spider"),
+    ("pig_guard", "pigguard"),
+    ("pig_", "pigman"),
     ("tallbird", "tallbird"),
+    ("frog", "frog"),
+    ("hound", "hound"),
 )
 _HERD_FAMILIES = ("koalefant", "beefalo")
 _POND_HINTS = ("pond",)
@@ -1062,7 +1068,15 @@ KITE_PROFILES = {
     "pigman": _kite_row(
         "打2躲1", 2, 3.8, 0.50, True, 2.3, 0.32, 2, ("meat", "pigskin"),
     ),
+    # 新家园真机猪人是 pig_build。engine_prefab 去掉 _build 后是 pig，不是 pigman。
+    "pig": _kite_row(
+        "打2躲1", 2, 3.8, 0.50, True, 2.3, 0.32, 2, ("meat", "pigskin"),
+    ),
     "pigguard": _kite_row(
+        "打2躲1", 2, 3.9, 0.50, True, 2.3, 0.32, 2, ("meat", "pigskin"),
+    ),
+    # pig_guard_build 去掉 _build 是 pig_guard，走法和猪人守卫相同。
+    "pig_guard": _kite_row(
         "打2躲1", 2, 3.9, 0.50, True, 2.3, 0.32, 2, ("meat", "pigskin"),
     ),
     "knight": _kite_row(
@@ -1430,11 +1444,45 @@ def kite_loadout(snap):
     }
 
 
+# 同屏敌怪只数会还手的活物。兔子/蝴蝶/鸟/花即使带攻击动作码、或被误标 hostile，
+# 也不算增援，免得把 PACK_LIMIT 顶爆。普通 bee 中立；bee_angry 是杀人蜂。
+# domain_kb 的 bee_ 被动前缀会把 bee_angry 藏成中立，这里必须单独认回来。
+_PACK_HARMLESS_EXACT = frozenset({
+    "butterfly", "rabbit", "crow", "robin", "robin_winter", "canary",
+    "puffin", "bee", "flower", "flowers",
+})
+_PACK_HARMLESS_PREFIXES = (
+    "butterfly_", "rabbit_", "crow_", "robin_", "canary_", "puffin_",
+    "flower_", "flowers_", "bee_",
+)
+
+
+def _is_angry_bee(stem):
+    return stem == "bee_angry" or (stem or "").startswith("bee_angry_")
+
+
+def _is_pack_bystander(unit):
+    """中立无害生物。杀人蜂先排除，别被 bee_ 前缀吞掉。"""
+    stem = _stem_of(unit)
+    if not stem or _is_angry_bee(stem):
+        return False
+    if stem in _PACK_HARMLESS_EXACT or stem in domain_kb.PASSIVE_RESOURCES:
+        return True
+    if any(stem.startswith(prefix) for prefix in _PACK_HARMLESS_PREFIXES):
+        return True
+    return any(stem.startswith(name + "_") for name in domain_kb.PASSIVE_RESOURCES)
+
+
 def _is_fighter(unit):
     if not isinstance(unit, dict) or _is_dead_unit(unit) or _is_ground_loot(unit):
         return False
     if domain_kb.is_hostile_nest_unit(unit):
         return False
+    # 误标 hostile 的兔子/蝴蝶/花也不能算进同屏敌怪。
+    if _is_pack_bystander(unit):
+        return False
+    if _is_angry_bee(_stem_of(unit)):
+        return True
     if unit.get("hostile") is True:
         return True
     if get_kite_profile(unit):

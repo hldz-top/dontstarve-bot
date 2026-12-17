@@ -1368,6 +1368,43 @@ class KiteProfileTests(unittest.TestCase):
         self.assertFalse(combat.kite_target_matches("spider_warrior", "spider"))
         self.assertTrue(combat.kite_target_matches("koalefant_summer", "koalefant"))
 
+    def test_newhome_engine_prefabs_keep_their_rhythm(self):
+        pig = combat.get_kite_profile({"prefab": "pig_build"})
+        self.assertIsNotNone(pig)
+        self.assertEqual(pig["label"], "打2躲1")
+        self.assertEqual(pig["hits"], 2)
+        self.assertEqual(pig["dodge_dist"], 3.8)
+        self.assertAlmostEqual(pig["dodge_wait_s"], 0.50)
+        self.assertTrue(pig["bait_first"])
+        self.assertEqual(pig["max_pack"], 2)
+        self.assertIn("meat", pig["loot"])
+        self.assertIn("pigskin", pig["loot"])
+        bare = combat.get_kite_profile("pig")
+        self.assertEqual(bare["label"], "打2躲1")
+        self.assertEqual(bare["hits"], 2)
+        self.assertEqual(bare["loot"], pig["loot"])
+
+        guard = combat.get_kite_profile({"prefab": "pig_guard_build"})
+        self.assertEqual(guard["label"], "打2躲1")
+        self.assertEqual(guard["hits"], 2)
+        self.assertEqual(guard["dodge_dist"], combat.get_kite_profile("pigguard")["dodge_dist"])
+        self.assertEqual(guard["loot"], ("meat", "pigskin"))
+
+        warrior = combat.get_kite_profile({"prefab": "spider_warrior_build"})
+        self.assertEqual(warrior["label"], "打1躲1")
+        self.assertEqual(warrior["hits"], 1)
+        spider = combat.get_kite_profile({"prefab": "spider_basic"})
+        self.assertEqual(spider["label"], "连击压制")
+        self.assertNotEqual(warrior["label"], spider["label"])
+
+        self.assertEqual(combat.get_kite_profile({"prefab": "frog_build"})["label"], "打1躲1")
+        self.assertEqual(combat.get_kite_profile({"prefab": "hound_build"})["label"], "打2躲1")
+        self.assertEqual(combat.get_kite_profile({"prefab": "beefalo_build"})["label"], "打5走1")
+        # 短前缀不能把战士拐成普通蜘蛛，也不能把守卫拐成普通猪人。
+        self.assertEqual(combat.get_kite_profile("spider_warrior_2")["label"], "打1躲1")
+        self.assertEqual(combat.get_kite_profile("pig_guard_elite")["dodge_dist"], 3.9)
+        self.assertEqual(combat.get_kite_profile("pig_herd")["dodge_dist"], 3.8)
+
     def test_select_best_weapon_skips_broken_and_keeps_priority(self):
         self.assertEqual(combat.WEAPON_PRIORITY[0], "hambat")
         self.assertEqual(combat.HELMET_PREFABS[0], "footballhat")
@@ -1531,6 +1568,67 @@ class KiteCombatSkillTests(unittest.TestCase):
             "approach:bait", "dodge:bait", "approach:strike", "hit",
         ])
         self.assertEqual(len(world.taps), 1)
+
+    def test_pack_count_skips_neutrals_and_counts_angry_bees(self):
+        def row(prefab, uid, **extra):
+            unit = _unit(prefab, 3.0, 1.0, 1.0, uid=uid)
+            unit.update(extra)
+            return unit
+
+        neutrals = [
+            row("rabbit_build", 1, hostile=True, cls="UnitCreature", actions=[6, 61]),
+            row("butterfly_basic", 2, hostile=True, cls="UnitCreature",
+                actions=[6, 45, 61, 125]),
+            row("crow_build", 3, hostile=True, cls="UnitCreature", actions=[6]),
+            row("flowers", 4, hostile=True),
+            row("robin_build", 5, cls="UnitCreature", actions=[61, 125, 6]),
+            row("puffin", 6, hostile=True, cls="UnitCreature", actions=[6]),
+            row("bee_build", 7, hostile=True, cls="UnitCreature", actions=[6]),
+        ]
+        obs = {"position": [0.0, 0.0, 0.0], "nearby": neutrals, "hostiles": list(neutrals)}
+        self.assertEqual(combat._pack_count(obs), 0)
+        angry = row("bee_angry_build", 8, cls="UnitCreature", actions=[6, 12])
+        pig = row("pig_build", 9, cls="UnitCreature", actions=[6, 12, 61, 125, 259])
+        obs["nearby"] = neutrals + [angry, pig]
+        self.assertEqual(combat._pack_count(obs), 2)
+        dead = row("bee_angry_build", 10, dead=True, actions=[6], cls="UnitCreature")
+        self.assertEqual(combat._pack_count({
+            "position": [0.0, 0.0, 0.0], "nearby": [dead],
+        }), 0)
+
+    def test_single_pig_build_kites_past_neutrals(self):
+        pig = _unit("pig_build", 6.0, 6.0, 0.0, uid=1)
+        pig["cls"] = "UnitCreature"
+        pig["actions"] = [6, 12, 61, 125, 259]
+        neutrals = []
+        for uid, prefab, xz in (
+            (11, "rabbit_build", (2.0, 0.5)),
+            (12, "butterfly_basic", (-1.2, 1.0)),
+            (13, "crow_build", (0.4, 2.2)),
+            (14, "flowers", (1.5, -0.8)),
+            (15, "robin_build", (-1.6, -0.4)),
+            (16, "puffin", (0.8, -1.4)),
+            (17, "bee_build", (-2.0, 0.6)),
+        ):
+            unit = _unit(prefab, 2.0, xz[0], xz[1], uid=uid)
+            unit["hostile"] = True
+            unit["cls"] = "UnitCreature"
+            unit["actions"] = [6, 61, 125]
+            neutrals.append(unit)
+        world = _KiteWorld([pig] + neutrals, kill_after=2)
+        skill = _kite_skill(world)
+        got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
+        self.assertTrue(got.ok, got)
+        self.assertEqual(got.code, "OK")
+        self.assertNotEqual(got.code, "PACK_LIMIT")
+        self.assertTrue(got.delta["killed"])
+        self.assertEqual(got.delta["pattern"], "打2躲1")
+        self.assertEqual(got.delta["target"], "pig")
+        self.assertEqual(got.delta["hits_landed"], 2)
+        self.assertEqual(_rhythm(skill.trace), [
+            "approach:bait", "dodge:bait",
+            "approach:strike", "hit", "hit", "dodge:kite",
+        ])
 
 
 class CombatRunTests(unittest.TestCase):
