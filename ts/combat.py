@@ -1010,6 +1010,22 @@ KITE_PREFIX_FALLBACK = (
 )
 _HERD_FAMILIES = ("koalefant", "beefalo")
 _POND_HINTS = ("pond",)
+# 静态建筑/道具会撞上 pig_ / spider / tallbird / frog / hound 前缀。
+# 猪人房、猪头、高脚鸟蛋、蜘蛛巢、雕像都不会还手，不能进走A表，也不能算进同屏敌怪。
+_STATIC_NON_FIGHTER_SUFFIXES = (
+    "_house", "_head", "_egg", "_nest", "_cocoon", "_den", "_hole",
+    "_statue", "_mound", "_spawner", "_king", "_torch", "_wall",
+    "_fence", "_bed", "_hut",
+)
+_STATIC_NON_FIGHTER_EXACT = frozenset({
+    "pig_house", "pighouse", "pig_head", "mermhouse", "merm_house",
+    "mermhead", "spiderden", "spider_cocoon", "tallbirdnest",
+    "tallbirdegg", "tallbird_egg", "houndmound", "hound_base",
+    "frogprince_statue",
+})
+_STATIC_NON_FIGHTER_FLAT = frozenset(
+    name.replace("_", "") for name in _STATIC_NON_FIGHTER_EXACT
+)
 
 
 def _kite_row(label, hits, dodge_dist, dodge_wait_s, bait_first, attack_range,
@@ -1238,8 +1254,41 @@ def phase_of(obs):
     return _phase(obs)
 
 
+def _static_stem_hit(stem):
+    """名字本身就是房子/头/蛋/巢/雕像，不是会走A的活体。"""
+    low = str(stem or "").strip().lower()
+    if not low:
+        return False
+    if low in _STATIC_NON_FIGHTER_EXACT or low.replace("_", "") in _STATIC_NON_FIGHTER_FLAT:
+        return True
+    return any(
+        low.endswith(suffix) or (suffix + "_") in low
+        for suffix in _STATIC_NON_FIGHTER_SUFFIXES
+    )
+
+
+def _is_static_non_fighter(prefab_or_unit):
+    """静态非战斗建筑/巢穴/道具。前缀兜底不许把它们认成猪人、蜘蛛或高脚鸟。"""
+    if isinstance(prefab_or_unit, dict) and domain_kb.is_hostile_nest_unit(prefab_or_unit):
+        return True
+    raw = _raw_prefab(prefab_or_unit)
+    if not raw:
+        return False
+    return _static_stem_hit(raw) or _static_stem_hit(domain_kb.engine_prefab(raw))
+
+
 def get_kite_profile(prefab_or_unit):
-    """先剥引擎后缀精确查，再按前缀兜底。查不到返回 None，调用方不要硬打。"""
+    """先剥引擎后缀精确查，再按前缀兜底。查不到返回 None，调用方不要硬打。
+
+    静态建筑/巢穴/道具不是活体。读到了动作列表、里面却没有攻击码、
+    也没被标成 hostile 的，同样不能当成会还手的目标。
+    """
+    if _is_static_non_fighter(prefab_or_unit):
+        return None
+    if isinstance(prefab_or_unit, dict) and prefab_or_unit.get("hostile") is not True:
+        actions = prefab_or_unit.get("actions")
+        if isinstance(actions, (list, tuple)) and actions and 6 not in _action_ids(prefab_or_unit):
+            return None
     raw = _raw_prefab(prefab_or_unit)
     if not raw:
         return None
@@ -1494,7 +1543,8 @@ def _is_pack_bystander(unit):
 def _is_fighter(unit):
     if not isinstance(unit, dict) or _is_dead_unit(unit) or _is_ground_loot(unit):
         return False
-    if domain_kb.is_hostile_nest_unit(unit):
+    # 猪人房/猪头/蛋/巢穴即使被误标 hostile，也不算同屏会参战的活体。
+    if domain_kb.is_hostile_nest_unit(unit) or _is_static_non_fighter(unit):
         return False
     # 误标 hostile 的兔子/蝴蝶/花也不能算进同屏敌怪。
     if _is_pack_bystander(unit):

@@ -1527,6 +1527,75 @@ class KiteProfileTests(unittest.TestCase):
         self.assertEqual(combat.get_kite_profile("pig_guard_elite")["dodge_dist"], 3.9)
         self.assertEqual(combat.get_kite_profile("pig_herd")["dodge_dist"], 4.0)
 
+    def test_static_buildings_are_not_kite_targets_or_pack_fighters(self):
+        names = (
+            "pig_house", "pig_head", "tallbird_egg", "spider_cocoon",
+            "merm_house", "frogprince_statue",
+        )
+        static_rows = []
+        for i, name in enumerate(names):
+            self.assertIsNone(combat.get_kite_profile(name), name)
+            self.assertFalse(combat._is_fighter(name), name)
+            unit = {
+                "prefab": name,
+                "id": 100 + i,
+                "actions": [22, 54, 328],
+                "x": 2.0 + i,
+                "z": 1.0,
+                "dist": 3.0,
+            }
+            self.assertIsNone(combat.get_kite_profile(unit), name)
+            self.assertFalse(combat._is_fighter(unit), name)
+            tagged = dict(unit, hostile=True, id=200 + i)
+            self.assertIsNone(combat.get_kite_profile(tagged), name)
+            self.assertFalse(combat._is_fighter(tagged), name)
+            static_rows.append(unit)
+            static_rows.append(tagged)
+        house = {"prefab": "pig_house", "actions": [22, 54, 328], "id": 1, "dist": 2.0}
+        self.assertIsNone(combat.get_kite_profile(house))
+        self.assertFalse(combat._is_fighter(house))
+        obs = {
+            "position": [0.0, 0.0, 0.0],
+            "nearby": static_rows + [house],
+            "hostiles": list(static_rows) + [house],
+        }
+        self.assertEqual(combat._pack_count(obs), 0)
+
+        live = (
+            "pig_build", "pig_guard_build", "spider_build", "ds_tallbird_basic",
+        )
+        fighters = []
+        for i, name in enumerate(live):
+            self.assertIsNotNone(combat.get_kite_profile(name), name)
+            bare = {"prefab": name, "id": 400 + i, "x": 1.0, "z": 1.0, "dist": 2.0}
+            self.assertIsNotNone(combat.get_kite_profile(bare), name)
+            self.assertTrue(combat._is_fighter(bare), name)
+            unit = {
+                "prefab": name,
+                "id": 300 + i,
+                "cls": "UnitCreature",
+                "actions": [6, 12, 61],
+                "x": 4.0,
+                "z": 0.0,
+                "dist": 4.0,
+            }
+            self.assertIsNotNone(combat.get_kite_profile(unit), name)
+            self.assertTrue(combat._is_fighter(unit), name)
+            fighters.append(unit)
+        silent_pig = {"prefab": "pig_build", "actions": [22, 54, 328], "id": 9}
+        self.assertIsNone(combat.get_kite_profile(silent_pig))
+        angry_pig = dict(silent_pig, hostile=True, id=10, actions=[22, 54, 328])
+        self.assertIsNotNone(combat.get_kite_profile(angry_pig))
+        self.assertTrue(combat._is_fighter(angry_pig))
+        self.assertIsNotNone(combat.get_kite_profile({"prefab": "pig_build", "actions": []}))
+        mixed = {
+            "position": [0.0, 0.0, 0.0],
+            "nearby": static_rows + fighters,
+            "hostiles": list(static_rows) + fighters,
+        }
+        self.assertEqual(combat._pack_count(mixed), len(fighters))
+        self.assertEqual(combat.KITE_PROFILES["spider"]["max_pack"], 2)
+
     def test_select_best_weapon_skips_broken_and_keeps_priority(self):
         self.assertEqual(combat.WEAPON_PRIORITY[0], "hambat")
         self.assertEqual(combat.HELMET_PREFABS[0], "footballhat")
