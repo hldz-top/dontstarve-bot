@@ -189,6 +189,44 @@ class CookWorld(object):
         self._peak()
 
 
+def _stopped_move(world, pot_x, pot_z, pot_dist, stand_gap):
+    """走位停在距站位点 stand_gap、距锅心 pot_dist 处，并回报没贴上站位点。"""
+
+    class _Move(object):
+        def __init__(self):
+            self.arrive = None
+            self.stops = []
+
+        def walk_to(self, pos_fn, target, arrive_dist=0.55, max_steps=12):
+            self.arrive = arrive_dist
+            sx = float(target[0])
+            sz = float(target[2] if len(target) > 2 else target[1])
+            dx = sx - pot_x
+            dz = sz - pot_z
+            base = math.hypot(dx, dz)
+            if base < 1e-6:
+                px, pz = pot_x + pot_dist, pot_z
+            else:
+                along = (
+                    pot_dist * pot_dist - stand_gap * stand_gap + base * base
+                ) / (2.0 * base)
+                lateral = math.sqrt(max(
+                    0.0, pot_dist * pot_dist - along * along,
+                ))
+                ux, uz = dx / base, dz / base
+                px = pot_x + ux * along - uz * lateral
+                pz = pot_z + uz * along + ux * lateral
+            world.pos = (px, pz)
+            gap = math.hypot(px - sx, pz - sz)
+            got = math.hypot(px - pot_x, pz - pot_z)
+            self.stops.append({
+                "stand": gap, "pot": got, "arrive": arrive_dist,
+            })
+            return {"ok": False, "arrived": False, "dist": gap}
+
+    return _Move()
+
+
 def _runner(world, **opts):
     opts.setdefault("log_fn", lambda _text: None)
     opts.setdefault("read_fn", world.read)
@@ -837,6 +875,130 @@ class CookRunnerTests(unittest.TestCase):
         fallback = runner._pos_fn()
         self.assertEqual(calls[-1], (False, False))
         self.assertEqual(fallback, [1.9, 0.0, 3.1])
+
+    def test_default_stand_offset_clears_collision(self):
+        self.assertEqual(cook_run.ARRIVE_DIST, 0.55)
+        self.assertEqual(cook_run.DEFAULT_STAND_OFFSET, 1.05)
+        self.assertGreater(cook_run.DEFAULT_STAND_OFFSET, cook_run.POT_COLLIDE_DIST)
+        self.assertLessEqual(cook_run.DEFAULT_STAND_OFFSET, cooking.STAND_MAX_DIST)
+        runner = cook_run.CookRunner(log_fn=lambda _t: None)
+        self.assertEqual(runner.stand_offset, 1.05)
+        self.assertEqual(
+            cook_run.CookRunner(stand_offset=0, log_fn=lambda _t: None).stand_offset,
+            1.05,
+        )
+        self.assertEqual(
+            cook_run.CookRunner(stand_offset="bad", log_fn=lambda _t: None).stand_offset,
+            1.05,
+        )
+        # 旧默认 0.85 在 0.9 碰撞圈内，抬回 1.05，别再被锅挡住。
+        self.assertEqual(
+            cook_run.CookRunner(stand_offset=0.85, log_fn=lambda _t: None).stand_offset,
+            1.05,
+        )
+        self.assertEqual(
+            cook_run.CookRunner(stand_offset=1.20, log_fn=lambda _t: None).stand_offset,
+            1.20,
+        )
+        self.assertEqual(
+            cook_run.CookRunner(stand_offset=2.0, log_fn=lambda _t: None).stand_offset,
+            cooking.STAND_MAX_DIST,
+        )
+        pot = _raw(1, 2.0, 0.0, IDLE)
+        stand = cooking.pot_stand_point(
+            pot, [pot], center=(0.0, 0.0), stand_offset=runner.stand_offset,
+        )
+        self.assertTrue(stand["ok"], stand)
+        self.assertGreaterEqual(stand["dist"], cook_run.POT_COLLIDE_DIST)
+        self.assertLessEqual(stand["dist"], cooking.STAND_MAX_DIST)
+        self.assertAlmostEqual(stand["dist"], 1.05, places=2)
+
+    def test_collision_stop_inside_interact_still_cooks(self):
+        world = CookWorld()
+        world.add_pot(1, 2.0, 0.0)
+        # 开走前在交互圈外。不读走完后的实时位置，就会当成没到、空转跳锅。
+        world.pos = (0.0, 0.0)
+        world.cook_time = 1.0
+        world.gap = 0.0
+        world.warehouse = {"dragonfruit": 1, "twigs": 3}
+        move = _stopped_move(world, 2.0, 0.0, pot_dist=1.25, stand_gap=0.45)
+        runner = _runner(
+            world, count=1, center=(0.0, 0.0), move_skill=move, fail_threshold=2,
+        )
+        seen = []
+        orig = runner._walk_to_pot
+
+        def _wrapped(pot, pots, units):
+            got = orig(pot, pots, units)
+            seen.append(dict(got))
+            return got
+
+        runner._walk_to_pot = _wrapped
+        got = runner.cook()
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["details"]["started"], 1)
+        self.assertEqual(got["details"]["harvested"], 1)
+        self.assertEqual(got["details"]["skipped"], [])
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(row.get("ok") and row.get("arrived") for row in seen))
+        for row in seen:
+            self.assertAlmostEqual(row["dist"], 1.25, places=2)
+            self.assertLessEqual(row["dist"], cooking.STAND_MAX_DIST)
+            self.assertGreater(row["dist"], cook_run.POT_COLLIDE_DIST)
+            self.assertAlmostEqual(row["stand_dist"], 0.45, places=2)
+        self.assertEqual(len(move.stops), 2)
+        self.assertTrue(all(abs(stop["arrive"] - 0.55) < 1e-9 for stop in move.stops))
+        self.assertTrue(all(abs(stop["stand"] - 0.45) < 1e-6 for stop in move.stops))
+        self.assertTrue(all(abs(stop["pot"] - 1.25) < 1e-6 for stop in move.stops))
+        self.assertIn(cook_run.FALLBACK_UI["interact"], world.taps)
+        self.assertIn(cook_run.FALLBACK_UI["cook_btn"], world.taps)
+        walks = [step for step in runner.trace if step.get("op") == "walk"]
+        self.assertEqual(len(walks), 2)
+        self.assertTrue(all(step.get("arrive") == cook_run.ARRIVE_DIST for step in walks))
+
+    def test_outside_interact_does_not_tap_air(self):
+        world = CookWorld()
+        world.add_pot(1, 2.0, 0.0)
+        # 走之前人在交互圈内。若拿缓存位置当到达，就会对着空气点交互。
+        world.pos = (2.0 + 1.25, 0.0)
+        world.warehouse = {"dragonfruit": 1, "twigs": 3}
+
+        class _Far(object):
+            def __init__(self):
+                self.arrive = None
+
+            def walk_to(self, pos_fn, target, arrive_dist=0.55, max_steps=12):
+                self.arrive = arrive_dist
+                world.pos = (2.0, 1.60)
+                return {"ok": True, "arrived": True, "dist": 0.0}
+
+        move = _Far()
+        runner = _runner(
+            world, count=1, center=(0.0, 0.0), move_skill=move, fail_threshold=2,
+        )
+        seen = []
+        orig = runner._walk_to_pot
+
+        def _wrapped(pot, pots, units):
+            got = orig(pot, pots, units)
+            seen.append(dict(got))
+            return got
+
+        runner._walk_to_pot = _wrapped
+        got = runner.cook()
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["details"]["started"], 0)
+        self.assertEqual(got["details"]["harvested"], 0)
+        self.assertEqual(world.taps, [])
+        self.assertGreaterEqual(len(seen), 1)
+        for row in seen:
+            self.assertFalse(row.get("ok"))
+            self.assertFalse(row.get("arrived"))
+            self.assertIsNotNone(row.get("dist"))
+            self.assertGreater(row["dist"], 1.45)
+            self.assertGreater(row["dist"], cooking.STAND_MAX_DIST)
+        self.assertAlmostEqual(move.arrive, cook_run.ARRIVE_DIST)
+        self.assertNotIn(cook_run.FALLBACK_UI["interact"], world.taps)
 
     def test_lazy_warehouse_trusts_explicit_count(self):
         world = CookWorld()

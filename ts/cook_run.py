@@ -43,10 +43,30 @@ OBSTACLE_HINTS = (
     "chest", "icebox", "ice_box", "saltbox", "fridge",
     "hearthere", "conuportum", "home_stock",
 )
-ARRIVE_DIST = 0.30
+# 锅碰撞约 0.9，交互约 1.4。站位 1.05 躲开碰撞圈，又留在 STAND_MAX_DIST 内。
+# 到站放宽到 0.55：人被挡住时，脚常停在站位点外 0.35~0.5。
+ARRIVE_DIST = 0.55
+DEFAULT_STAND_OFFSET = 1.05
+POT_COLLIDE_DIST = 0.90
 DEFAULT_FAILS = 2
 DEFAULT_POLLS = 3
 DEFAULT_MAX_SECONDS = 600.0
+
+
+def _stand_offset(value):
+    """站位必须躲开 0.9 碰撞圈，且不超出交互圈。非法或贴圈的值抬到 1.05。"""
+    try:
+        offset = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_STAND_OFFSET
+    if offset <= 0:
+        return DEFAULT_STAND_OFFSET
+    # 贴进碰撞圈会被锅挡住，到不了这个脚点。抬回默认，别悄悄站进 0.9。
+    if offset < POT_COLLIDE_DIST:
+        return DEFAULT_STAND_OFFSET
+    if offset > cooking.STAND_MAX_DIST:
+        return cooking.STAND_MAX_DIST
+    return offset
 
 
 def _xy_pair(value):
@@ -186,7 +206,7 @@ class CookRunner(object):
                  history_xy=None, center=None, ring_radius=2.2,
                  max_seconds=DEFAULT_MAX_SECONDS, verbose=False,
                  fail_threshold=DEFAULT_FAILS, confirm_polls=DEFAULT_POLLS,
-                 settle_s=0.0, poll_s=0.25, stand_offset=0.85):
+                 settle_s=0.0, poll_s=0.25, stand_offset=DEFAULT_STAND_OFFSET):
         self.read_fn = read_fn
         self.tap_fn = tap_fn
         self.move_skill = move_skill
@@ -224,12 +244,7 @@ class CookRunner(object):
             self.poll_s = max(0.0, float(poll_s if poll_s is not None else 0.25))
         except (TypeError, ValueError):
             self.poll_s = 0.25
-        try:
-            self.stand_offset = float(stand_offset)
-        except (TypeError, ValueError):
-            self.stand_offset = 0.85
-        if self.stand_offset <= 0:
-            self.stand_offset = 0.85
+        self.stand_offset = _stand_offset(stand_offset)
         self.ui = resolve_ui(coords)
         self.trace = []
         self._pos = None
@@ -727,17 +742,56 @@ class CookRunner(object):
         self.trace.append({"op": "plan", "action": action, "pot": pot.get("id")})
         return step
 
-    def _stand_and_check(self, pot, pots, units):
+    def _walk_to_pot(self, pot, pots, units):
+        """走到锅旁。碰撞圈挡住站位点时，人已经在交互圈内也算到，允许点击。"""
         obstacles = self._obstacles(units)
         stand = cooking.pot_stand_point(
             pot, pots, center=self.center, stand_offset=self.stand_offset,
             obstacles=obstacles,
         )
-        if not stand.get("ok"):
+        if not stand.get("ok") or stand.get("x") is None or stand.get("z") is None:
             self._say("[cook] 锅 %s 站位会误开旁边的实体" % pot.get("id"))
-            return False
-        walked = self.walk_to(stand["x"], stand["z"], arrive=ARRIVE_DIST)
-        if isinstance(walked, dict) and walked.get("arrived") is False:
+            return {"ok": False, "arrived": False, "reason": "bad stand"}
+        # 站位点本身要在碰撞圈外。pot_stand_point 已把偏移封在交互圈内。
+        stand_off = stand.get("dist")
+        if stand_off is not None and stand_off + 1e-6 < POT_COLLIDE_DIST:
+            self._say("[cook] 锅 %s 站位贴进碰撞圈" % pot.get("id"))
+            return {"ok": False, "arrived": False, "reason": "stand inside collide"}
+        self.walk_to(stand["x"], stand["z"], arrive=ARRIVE_DIST)
+        snap = self.read(units=False, inventory=False)
+        if not isinstance(snap, dict) or snap.get("_read_failed"):
+            return {"ok": False, "arrived": False, "reason": "no position"}
+        pos = cooking.point_of(self._position(snap))
+        target = cooking.point_of(pot)
+        d_pot = cooking.dist_xz(pos, target)
+        d_stand = None
+        if pos is not None:
+            d_stand = cooking.dist_xz(pos, (stand["x"], stand["z"]))
+        # 脚可以没贴上站位点，甚至略超出 ARRIVE_DIST。交互只看距锅心。
+        if d_pot is not None and d_pot <= cooking.STAND_MAX_DIST + 1e-6:
+            return {
+                "ok": True,
+                "arrived": True,
+                "dist": d_pot,
+                "stand_dist": d_stand,
+                "reason": "",
+            }
+        if d_pot is not None:
+            self._say(
+                "[cook] 锅 %s 还在交互圈外（%.2f > %.2f）"
+                % (pot.get("id"), d_pot, cooking.STAND_MAX_DIST)
+            )
+        return {
+            "ok": False,
+            "arrived": False,
+            "dist": d_pot,
+            "stand_dist": d_stand,
+            "reason": "outside interact",
+        }
+
+    def _stand_and_check(self, pot, pots, units):
+        walked = self._walk_to_pot(pot, pots, units)
+        if not isinstance(walked, dict) or not walked.get("ok"):
             return False
         snap, fresh_units = self._read_world(inventory=False)
         if fresh_units is None:
