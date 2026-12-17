@@ -16,7 +16,11 @@
 
 本模块不依赖 skill_pack（避免循环 import）：战斗用到的辅助函数在这里自持一份，
 skill_pack 反过来从这里 re-export，保证 `skill_pack.FightHostileSkill` 100% 兼容。
+
+脊髓自卫反杀（CombatSkill）仍然只打猎犬系，门槛一个不放宽。
+KiteCombatSkill 是另一条主动走位走A，只给 combat_run 显式点名，不进反射。
 """
+import math
 import time
 
 import domain_kb
@@ -974,3 +978,1151 @@ class CombatSkill:
 
 # 向后兼容：旧名字在本模块导出，skill_pack 再 re-export 一层。
 FightHostileSkill = CombatSkill
+
+
+# ---------------------------------------------------------------------------
+# 主动走位走A。不改上面的自卫门槛：树精/蜘蛛/高脚鸟进反射仍然只躲。
+# 这里的打法表是给显式狩猎用的，刀数和躲距都可以被命令行覆盖后再上真机摸。
+# ---------------------------------------------------------------------------
+
+WEAPON_PRIORITY = ("hambat", "tentaclespike", "batbat", "spear", "goldenaxe", "axe")
+HELMET_PREFABS = ("footballhat", "wathgrithrhat", "ruinshat")
+# 走A认这三件就算有护甲。已穿的战盔（女武神/铥矿）也算，不逼着换下来。
+KITE_ARMOR_PREFABS = ("footballhat", "armorwood", "armorgrass")
+KITE_SIGHT_RADIUS = 12.0
+KITE_HAZARD_CLEARANCE = 2.6
+KITE_DODGE_ANGLES = (0.0, 45.0, -45.0, 90.0, -90.0)
+KITE_MAX_CYCLES = 8
+# 前缀兜底的顺序不能乱：spider_warrior 必须排在任何更短的蜘蛛名前。
+KITE_PREFIX_FALLBACK = (
+    ("leif_", "leif"),
+    ("treeguard_", "treeguard"),
+    ("koalefant_", "koalefant"),
+    ("beefalo", "beefalo"),
+    ("spider_warrior", "spider_warrior"),
+    ("tallbird", "tallbird"),
+)
+_HERD_FAMILIES = ("koalefant", "beefalo")
+_POND_HINTS = ("pond",)
+
+
+def _kite_row(label, hits, dodge_dist, dodge_wait_s, bait_first, attack_range,
+              swing_sleep, max_pack, loot, herd_radius=None):
+    row = {
+        "label": label,
+        "hits": int(hits),
+        "dodge_dist": float(dodge_dist),
+        "dodge_wait_s": float(dodge_wait_s),
+        "bait_first": bool(bait_first),
+        "attack_range": float(attack_range),
+        "swing_sleep": float(swing_sleep),
+        "max_pack": int(max_pack),
+        "loot": tuple(loot),
+    }
+    if herd_radius is not None:
+        row["herd_radius"] = float(herd_radius)
+    return row
+
+
+# 刀数和躲距落在实机摸索区间里：打1躲1 的 3.8~4.5，打5走1 的 4.6~4.8。
+# 真机手感不对时用 --hits / --dodge-dist 盖掉，不必改这张表。
+KITE_PROFILES = {
+    "spider": _kite_row(
+        "连击压制", 99, 0.0, 0.0, False, 2.2, 0.25, 2,
+        ("silk", "spidergland", "monstermeat"),
+    ),
+    "tallbird": _kite_row(
+        "打1躲1", 1, 4.5, 0.45, True, 2.4, 0.32, 1, ("meat",),
+    ),
+    "frog": _kite_row(
+        "打1躲1", 1, 3.8, 0.40, True, 2.2, 0.30, 1, ("froglegs",),
+    ),
+    "merm": _kite_row(
+        "打1躲1", 1, 4.0, 0.45, True, 2.3, 0.32, 1, ("froglegs",),
+    ),
+    "tentacle": _kite_row(
+        "打1躲1", 1, 4.2, 0.50, True, 2.6, 0.34, 1, ("tentaclespike",),
+    ),
+    "spider_warrior": _kite_row(
+        "打1躲1", 1, 4.3, 0.42, True, 2.3, 0.30, 1,
+        ("silk", "spidergland", "monstermeat"),
+    ),
+    "hound": _kite_row(
+        "打2躲1", 2, 4.0, 0.42, True, 2.2, 0.30, 2,
+        ("monstermeat", "houndstooth"),
+    ),
+    "firehound": _kite_row(
+        "打2躲1", 2, 4.2, 0.42, True, 2.2, 0.30, 2,
+        ("monstermeat", "houndstooth"),
+    ),
+    "icehound": _kite_row(
+        "打2躲1", 2, 4.1, 0.42, True, 2.2, 0.30, 2,
+        ("monstermeat", "houndstooth"),
+    ),
+    "pigman": _kite_row(
+        "打2躲1", 2, 3.8, 0.50, True, 2.3, 0.32, 2, ("meat", "pigskin"),
+    ),
+    "pigguard": _kite_row(
+        "打2躲1", 2, 3.9, 0.50, True, 2.3, 0.32, 2, ("meat", "pigskin"),
+    ),
+    "knight": _kite_row(
+        "打2躲1", 2, 3.6, 0.55, True, 2.4, 0.34, 2, ("gears",),
+    ),
+    "leif": _kite_row(
+        "打3躲1", 3, 5.0, 0.70, True, 2.8, 0.36, 1, ("livinglog", "monstermeat"),
+    ),
+    "leif_sparse": _kite_row(
+        "打3躲1", 3, 4.8, 0.70, True, 2.8, 0.36, 1, ("livinglog", "monstermeat"),
+    ),
+    "leif_lumpy": _kite_row(
+        "打3躲1", 3, 4.7, 0.70, True, 2.8, 0.36, 1, ("livinglog", "monstermeat"),
+    ),
+    "treeguard": _kite_row(
+        "打3躲1", 3, 5.0, 0.72, True, 2.8, 0.36, 1, ("livinglog", "monstermeat"),
+    ),
+    "catcoon": _kite_row(
+        "打3躲1", 3, 4.5, 0.48, True, 2.3, 0.30, 1, ("meat",),
+    ),
+    "beefalo": _kite_row(
+        "打5走1", 5, 4.8, 0.65, True, 2.8, 0.34, 1,
+        ("meat", "beefalowool", "horn"), herd_radius=14.0,
+    ),
+    "koalefant_summer": _kite_row(
+        "打5走1", 5, 4.6, 0.65, True, 2.8, 0.34, 1,
+        ("meat", "trunk_summer"), herd_radius=14.0,
+    ),
+    "koalefant_winter": _kite_row(
+        "打5走1", 5, 4.7, 0.65, True, 2.8, 0.34, 1,
+        ("meat", "trunk_winter"), herd_radius=14.0,
+    ),
+    "koalefant": _kite_row(
+        "打5走1", 5, 4.6, 0.65, True, 2.8, 0.34, 1,
+        ("meat", "trunk_summer"), herd_radius=14.0,
+    ),
+}
+
+
+def _raw_prefab(obj):
+    if isinstance(obj, str):
+        return obj.strip()
+    if isinstance(obj, dict):
+        return str(obj.get("prefab") or obj.get("name") or "").strip()
+    return ""
+
+
+def _stem_of(obj):
+    return domain_kb.engine_prefab(_raw_prefab(obj))
+
+
+def _prefix_hit(stem, prefix):
+    """beefalo 命中 beefalo / beefalo_herd，不命中 beefalowool。"""
+    if not stem or not prefix or not stem.startswith(prefix):
+        return False
+    if prefix.endswith("_"):
+        return True
+    rest = stem[len(prefix):]
+    return rest == "" or rest.startswith("_")
+
+
+def _kite_identity(unit):
+    """同一只怪跨快照去重。没有 id 时用名字加坐标，别把背包掉落算成第二只。"""
+    if not isinstance(unit, dict):
+        return ("obj", id(unit))
+    for key in ("unit_id", "id", "uid", "obj", "addr"):
+        if unit.get(key) is not None:
+            return (key, str(unit.get(key)))
+    pos = _unit_pos(unit)
+    if pos is not None:
+        return ("pos", _stem_of(unit), round(pos[0], 1), round(pos[2], 1))
+    return ("obj", id(unit))
+
+
+def _action_ids(unit):
+    if not isinstance(unit, dict):
+        return set()
+    out = set()
+    for raw in unit.get("actions") or []:
+        try:
+            out.add(int(raw))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _is_ground_loot(unit):
+    """地上掉落：带拾取码、又不是会还手的活物。"""
+    actions = _action_ids(unit)
+    if 9 not in actions or 6 in actions:
+        return False
+    if isinstance(unit, dict) and unit.get("hostile") is True:
+        return False
+    return True
+
+
+def _is_dead_unit(unit):
+    if not isinstance(unit, dict):
+        return False
+    if unit.get("dead") is True or unit.get("alive") is False:
+        return True
+    hp = _num_val(unit.get("hp"))
+    return hp is not None and hp <= 0
+
+
+def _is_pond(unit):
+    stem = _stem_of(unit)
+    return bool(stem) and any(hint in stem for hint in _POND_HINTS)
+
+
+def iter_combat_units(obs):
+    """hostiles + nearby 合并去重。读不到的那一侧跳过，不把 None 当成清空。"""
+    if not isinstance(obs, dict):
+        return []
+    out = []
+    seen = set()
+    for key in ("hostiles", "nearby"):
+        rows = obs.get(key)
+        if not isinstance(rows, (list, tuple)):
+            continue
+        for unit in rows:
+            if not isinstance(unit, dict):
+                continue
+            ident = _kite_identity(unit)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            out.append(unit)
+    return out
+
+
+def unit_distance(obs, unit):
+    return _unit_dist(obs, unit)
+
+
+def unit_xz(unit):
+    pos = _unit_pos(unit)
+    if pos is None:
+        return None
+    return (pos[0], pos[2])
+
+
+def phase_of(obs):
+    return _phase(obs)
+
+
+def get_kite_profile(prefab_or_unit):
+    """先剥引擎后缀精确查，再按前缀兜底。查不到返回 None，调用方不要硬打。"""
+    raw = _raw_prefab(prefab_or_unit)
+    if not raw:
+        return None
+    stem = domain_kb.engine_prefab(raw)
+    if not stem:
+        return None
+    row = KITE_PROFILES.get(stem)
+    if row is None:
+        for prefix, key in KITE_PREFIX_FALLBACK:
+            if _prefix_hit(stem, prefix):
+                row = KITE_PROFILES.get(key)
+                break
+    if row is None:
+        return None
+    return dict(row)
+
+
+def kite_target_matches(stem, wanted):
+    """--target spider 不吞 spider_warrior；koalefant 要罩住同节奏的夏冬象。"""
+    stem = domain_kb.engine_prefab(stem)
+    wanted = domain_kb.engine_prefab(wanted)
+    if not stem or not wanted or wanted == "auto":
+        return wanted == "auto"
+    if stem == wanted:
+        return True
+    if not stem.startswith(wanted + "_"):
+        return False
+    own = KITE_PROFILES.get(stem)
+    base = KITE_PROFILES.get(wanted)
+    # 打法不同的变体（蜘蛛战士）不能被短名拐走。同节奏的 leif_ / koalefant_ 可以。
+    if own is not None and base is not None and own.get("label") != base.get("label"):
+        return False
+    return True
+
+
+def _item_rows(snap):
+    """装备栏、身上、背包明细。耐久判断以这些行为准，光有计数时再看 inventory。"""
+    if not isinstance(snap, dict):
+        return []
+    rows = []
+    equipped = snap.get("equipped")
+    if isinstance(equipped, str) and equipped:
+        rows.append({"prefab": equipped})
+    elif isinstance(equipped, dict):
+        if equipped.get("prefab") or equipped.get("name"):
+            rows.append(equipped)
+        hand = equipped.get("hand") or equipped.get("weapon")
+        if isinstance(hand, dict):
+            rows.append(hand)
+        elif isinstance(hand, str) and hand:
+            rows.append({"prefab": hand})
+        head = equipped.get("head") or equipped.get("hat")
+        if isinstance(head, dict):
+            rows.append(head)
+        elif isinstance(head, str) and head:
+            rows.append({"prefab": head})
+    for key in ("equipped_items", "inventory_items"):
+        items = snap.get(key)
+        if not isinstance(items, (list, tuple)):
+            continue
+        for it in items:
+            if isinstance(it, dict) and (it.get("prefab") or it.get("name")):
+                rows.append(it)
+            elif isinstance(it, str) and it:
+                rows.append({"prefab": it})
+    for key in ("body_armor", "head_armor", "hat"):
+        it = snap.get(key)
+        if isinstance(it, dict) and (it.get("prefab") or it.get("name")):
+            rows.append(it)
+        elif isinstance(it, str) and it:
+            rows.append({"prefab": it})
+    return rows
+
+
+def _row_present(row):
+    num = row.get("num", row.get("count", 1))
+    if num is None:
+        return True
+    got = _num_val(num)
+    return got is None or got > 0
+
+
+def _usable_stem(snap, stem):
+    """有一条耐久未知或 >0 就算能用。明细全是 0 时，即使计数写着 1 也不用。"""
+    if not stem:
+        return False
+    saw = False
+    usable = False
+    for row in _item_rows(snap):
+        if _stem_of(row) != stem or not _row_present(row):
+            continue
+        saw = True
+        dur = _dur(row)
+        if dur is None or dur > 0:
+            usable = True
+    if saw:
+        return usable
+    return _count(snap, stem) > 0
+
+
+def select_best_weapon(snap):
+    """从已装备和背包里挑最强还能用的武器。耐久 <= 0 的跳过。没有就 None。"""
+    if not isinstance(snap, dict):
+        return None
+    for stem in WEAPON_PRIORITY:
+        if _usable_stem(snap, stem):
+            return stem
+    return None
+
+
+def equipped_weapon(snap):
+    """手上那件是不是武器。读不到返回 None，别把木甲当成手持。"""
+    if not isinstance(snap, dict):
+        return None
+    equipped = snap.get("equipped")
+    if isinstance(equipped, str):
+        stem = domain_kb.engine_prefab(equipped)
+        return stem if stem in WEAPON_PRIORITY else None
+    if isinstance(equipped, dict):
+        hand = equipped.get("hand") or equipped.get("weapon")
+        if isinstance(hand, dict):
+            stem = _stem_of(hand)
+            if stem in WEAPON_PRIORITY:
+                return stem
+        elif isinstance(hand, str):
+            stem = domain_kb.engine_prefab(hand)
+            if stem in WEAPON_PRIORITY:
+                return stem
+        stem = _stem_of(equipped)
+        if stem in WEAPON_PRIORITY:
+            return stem
+    for it in snap.get("equipped_items") or []:
+        if not isinstance(it, dict):
+            continue
+        slot = _int_val(it.get("equip_slot"))
+        if slot is not None and slot != 1:
+            continue
+        bag_type = _int_val(it.get("bag_type"))
+        if bag_type is not None and bag_type != BAG_EQUIP_SLOT:
+            continue
+        stem = _stem_of(it)
+        if stem in WEAPON_PRIORITY and (slot == 1 or bag_type == BAG_EQUIP_SLOT):
+            return stem
+    return None
+
+
+def _worn_row(row, snap):
+    """装备栏明细里，bag_type=1 是背包备份，不能当成已经穿上。"""
+    if not isinstance(row, dict):
+        return False
+    bag_type = _int_val(row.get("bag_type"))
+    if bag_type == BAG_EQUIP_SLOT:
+        return True
+    if bag_type is not None:
+        return False
+    body = _body_armor_of(snap)
+    if isinstance(body, dict) and _stem_of(body) == _stem_of(row):
+        body_id = _int_val(body.get("item_obj_id"))
+        row_id = _int_val(row.get("item_obj_id"))
+        if body_id is not None and row_id is not None:
+            return body_id == row_id
+    return True
+
+
+def worn_guard(snap):
+    """身上的木甲/草甲/头盔。没穿返回 None。"""
+    if not isinstance(snap, dict):
+        return None
+    body = _stem_of(_body_armor_of(snap))
+    if body in ("armorwood", "armorgrass"):
+        return body
+    for key in ("head_armor", "hat"):
+        stem = _stem_of(snap.get(key))
+        if stem in HELMET_PREFABS or stem in KITE_ARMOR_PREFABS:
+            return stem
+    equipped = snap.get("equipped")
+    if isinstance(equipped, dict):
+        head = equipped.get("head") or equipped.get("hat")
+        stem = _stem_of(head)
+        if stem in HELMET_PREFABS or stem in KITE_ARMOR_PREFABS:
+            return stem
+    for it in snap.get("equipped_items") or []:
+        if not isinstance(it, dict):
+            continue
+        stem = _stem_of(it)
+        if stem not in HELMET_PREFABS and stem not in KITE_ARMOR_PREFABS:
+            continue
+        if _worn_row(it, snap):
+            return stem
+    return None
+
+
+def choose_guard(snap):
+    """还没穿时，按头盔优先、再木甲、再草甲挑一件能用的。"""
+    worn = worn_guard(snap)
+    if worn:
+        return worn
+    for stem in KITE_ARMOR_PREFABS:
+        if _usable_stem(snap, stem):
+            return stem
+    for stem in HELMET_PREFABS:
+        if _usable_stem(snap, stem):
+            return stem
+    return None
+
+
+def guard_ready(snap):
+    return bool(worn_guard(snap) or choose_guard(snap))
+
+
+def kite_loadout(snap):
+    return {
+        "weapon": select_best_weapon(snap),
+        "weapon_held": equipped_weapon(snap),
+        "armor": worn_guard(snap),
+        "armor_ready": guard_ready(snap),
+    }
+
+
+def _is_fighter(unit):
+    if not isinstance(unit, dict) or _is_dead_unit(unit) or _is_ground_loot(unit):
+        return False
+    if domain_kb.is_hostile_nest_unit(unit):
+        return False
+    if unit.get("hostile") is True:
+        return True
+    if get_kite_profile(unit):
+        return True
+    return domain_kb.is_hostile_unit(unit)
+
+
+def _pack_count(obs, radius=KITE_SIGHT_RADIUS):
+    try:
+        limit = float(radius)
+    except (TypeError, ValueError):
+        limit = KITE_SIGHT_RADIUS
+    count = 0
+    for unit in iter_combat_units(obs):
+        if not _is_fighter(unit):
+            continue
+        dist = _unit_dist(obs, unit)
+        if dist is None or dist <= limit + 1e-6:
+            count += 1
+    return count
+
+
+def _herd_family(stem):
+    for fam in _HERD_FAMILIES:
+        if stem == fam or (stem or "").startswith(fam + "_"):
+            return fam
+    return None
+
+
+def _herd_others(obs, unit, radius):
+    family = _herd_family(_stem_of(unit))
+    if not family:
+        return 0
+    me = _kite_identity(unit)
+    others = 0
+    try:
+        limit = float(radius)
+    except (TypeError, ValueError):
+        return 0
+    for row in iter_combat_units(obs):
+        if _kite_identity(row) == me or _is_ground_loot(row) or _is_dead_unit(row):
+            continue
+        if domain_kb.is_hostile_nest_unit(row):
+            continue
+        if _herd_family(_stem_of(row)) != family:
+            continue
+        dist = _unit_dist(obs, row)
+        if dist is None or dist <= limit + 1e-6:
+            others += 1
+    return others
+
+
+def _rotate_xz(ux, uz, deg):
+    rad = math.radians(deg)
+    cos = math.cos(rad)
+    sin = math.sin(rad)
+    return (ux * cos - uz * sin, ux * sin + uz * cos)
+
+
+def _hazard_points(hazards):
+    points = []
+    for item in hazards or []:
+        if isinstance(item, dict):
+            pos = _as_xz(_unit_pos(item))
+            if pos is None:
+                pos = _as_xz(item.get("position"))
+        else:
+            pos = _as_xz(item)
+        if pos is not None:
+            points.append(pos)
+    return points
+
+
+def _point_clearance(point, hazards):
+    if not hazards:
+        return 1e9
+    return min(math.hypot(point[0] - hx, point[1] - hz) for hx, hz in hazards)
+
+
+def _segment_clearance(a, b, hazards):
+    if not hazards:
+        return 1e9
+    ax, az = a
+    bx, bz = b
+    dx, dz = bx - ax, bz - az
+    len2 = dx * dx + dz * dz
+    worst = 1e9
+    for hx, hz in hazards:
+        if len2 < 1e-9:
+            dist = math.hypot(hx - ax, hz - az)
+        else:
+            t = ((hx - ax) * dx + (hz - az) * dz) / len2
+            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+            dist = math.hypot(hx - (ax + t * dx), hz - (az + t * dz))
+        if dist < worst:
+            worst = dist
+    return worst
+
+
+def plan_kite_dodge(player_pos, target_pos, dodge_dist, hazards=None):
+    """远离目标的躲避点 (tx, tz)。正后方撞上活怪/巢穴/池塘就 ±45° / ±90° 侧闪。"""
+    player = _as_xz(player_pos)
+    target = _as_xz(target_pos)
+    if player is None or target is None:
+        return None
+    try:
+        dodge = float(dodge_dist or 0.0)
+    except (TypeError, ValueError):
+        dodge = 0.0
+    if dodge <= 0.05:
+        return (player[0], player[1])
+    dx, dz = player[0] - target[0], player[1] - target[1]
+    dist = math.hypot(dx, dz)
+    if dist < 1e-6:
+        ux, uz = 1.0, 0.0
+    else:
+        ux, uz = dx / dist, dz / dist
+    blocks = _hazard_points(hazards)
+    best = None
+    best_score = None
+    for ang in KITE_DODGE_ANGLES:
+        rx, rz = _rotate_xz(ux, uz, ang)
+        cand = (player[0] + rx * dodge, player[1] + rz * dodge)
+        point_clear = _point_clearance(cand, blocks)
+        path_clear = _segment_clearance(player, cand, blocks)
+        clear = min(point_clear, path_clear)
+        safe = clear + 1e-6 >= KITE_HAZARD_CLEARANCE
+        score = (1 if safe else 0, -abs(ang), clear)
+        if best_score is None or score > best_score:
+            best_score = score
+            best = cand
+    return best
+
+
+def _stand_point(player_pos, target_pos, reach):
+    """站到目标身前 reach 格，沿玩家到目标的连线，不贴进碰撞圈里。"""
+    player = _as_xz(player_pos)
+    target = _as_xz(target_pos)
+    if player is None or target is None:
+        return None
+    try:
+        reach = float(reach)
+    except (TypeError, ValueError):
+        reach = 2.2
+    if reach < 0.4:
+        reach = 0.4
+    dx, dz = player[0] - target[0], player[1] - target[1]
+    dist = math.hypot(dx, dz)
+    if dist <= reach + 0.08:
+        return None
+    if dist < 1e-6:
+        return (target[0] + reach, target[1])
+    scale = reach / dist
+    return (target[0] + dx * scale, target[1] + dz * scale)
+
+
+def _collect_hazards(obs, target):
+    me = _kite_identity(target) if isinstance(target, dict) else None
+    hazards = []
+    for unit in iter_combat_units(obs):
+        if me is not None and _kite_identity(unit) == me:
+            continue
+        if _is_ground_loot(unit) or _is_dead_unit(unit):
+            continue
+        if not (_is_fighter(unit) or domain_kb.is_hostile_nest_unit(unit) or _is_pond(unit)):
+            continue
+        if unit_xz(unit) is None:
+            continue
+        hazards.append(unit)
+    return hazards
+
+
+def assess_kite_engagement(obs, unit, min_hp=FIGHT_HP_MIN, profile=None, phase=None):
+    """走A开战门槛。不过就别点攻击键。返回 {ok, code, reason}。"""
+    if not isinstance(unit, dict):
+        return {"ok": False, "code": "NO_TARGET", "reason": "没有可走A的目标"}
+    profile = profile or get_kite_profile(unit)
+    if not profile:
+        return {"ok": False, "code": "NO_PROFILE", "reason": "这个生物没有走位打法"}
+    if phase is None:
+        phase = _phase(obs)
+    if phase in ("night", "imminent_night"):
+        return {"ok": False, "code": "NIGHT", "reason": "夜晚/临夜不开打"}
+    hp = _hp_of(obs)
+    try:
+        need = float(min_hp)
+    except (TypeError, ValueError):
+        need = float(FIGHT_HP_MIN)
+    if hp is None or hp < need:
+        return {
+            "ok": False, "code": "LOW_HP",
+            "reason": "血量不足(hp=%s，需要≥%s)" % (_fmt_num(hp), _fmt_num(need)),
+        }
+    if not select_best_weapon(obs):
+        return {"ok": False, "code": "NO_WEAPON", "reason": "没有可用武器"}
+    if not guard_ready(obs):
+        return {"ok": False, "code": "NO_ARMOR", "reason": "没有木甲/草甲/头盔"}
+    if profile.get("bait_first") and unit_xz(unit) is None:
+        return {"ok": False, "code": "NO_POSITION", "reason": "目标没有坐标，无法走位"}
+    limit = profile.get("max_pack")
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = None
+    if limit is not None:
+        count = _pack_count(obs, KITE_SIGHT_RADIUS)
+        if count > limit:
+            return {
+                "ok": False, "code": "PACK_LIMIT",
+                "reason": "同屏敌怪 %d 只，超过上限 %d，不硬打" % (count, limit),
+            }
+    herd_radius = profile.get("herd_radius")
+    if herd_radius:
+        others = _herd_others(obs, unit, herd_radius)
+        if others > 0:
+            return {
+                "ok": False, "code": "HERD",
+                "reason": "附近 %s 格内还有 %d 只同类，拒绝开怪" % (
+                    _fmt_num(herd_radius), others),
+            }
+    return {"ok": True, "code": "OK", "reason": ""}
+
+
+def apply_kite_overrides(profile, hits=None, dodge_dist=None):
+    """拷一份再改。0 是合法的躲避距离，不能跟「没传」混成一回事。"""
+    out = dict(profile or {})
+    if hits is not None:
+        try:
+            out["hits"] = max(1, int(hits))
+        except (TypeError, ValueError):
+            pass
+    if dodge_dist is not None:
+        try:
+            out["dodge_dist"] = max(0.0, float(dodge_dist))
+        except (TypeError, ValueError):
+            pass
+    if "bait_range" not in out:
+        try:
+            reach = float(out.get("attack_range") or 2.2)
+        except (TypeError, ValueError):
+            reach = 2.2
+        out["bait_range"] = max(1.3, reach * 0.72)
+    return out
+
+
+def kite_rhythm(trace):
+    """把走位轨迹压成测试和好读的节奏串。已经贴脸的空接近不记。"""
+    out = []
+    for row in trace or []:
+        if not isinstance(row, dict):
+            continue
+        op = row.get("op")
+        if op == "approach" and row.get("skipped"):
+            continue
+        if op in ("approach", "dodge"):
+            out.append("%s:%s" % (op, row.get("kind") or ""))
+        elif op == "hit":
+            out.append("hit")
+        elif op == "wait":
+            out.append("wait")
+    return out
+
+
+class KiteCombatSkill:
+    """主动走位走A。依赖全部可注入，离线单测不碰 adb、不截图。
+
+    节奏：战前门槛 → 可选引诱后撤 → 贴近打 N 刀 → 立刻拉开 → 等挥空 → 再读内存。
+    连击压制（dodge_dist=0）不侧闪，每刀都复查增援和血线。
+    """
+
+    name = "kite_combat"
+
+    def __init__(self, tap_fn=None, read_fast_fn=None, read_nearby_fn=None,
+                 read_inv_fn=None, move_skill=None, equip_skill=None,
+                 coords=None, sleep_fn=None, clock_fn=None,
+                 min_hp=FIGHT_HP_MIN, flee_hp=FIGHT_FLEE_HP,
+                 hits=None, dodge_dist=None, max_cycles=KITE_MAX_CYCLES,
+                 sight_radius=KITE_SIGHT_RADIUS):
+        self.tap_fn = tap_fn
+        self.read_fast_fn = read_fast_fn
+        self.read_nearby_fn = read_nearby_fn
+        self.read_inv_fn = read_inv_fn
+        self.move_skill = move_skill
+        self.equip_skill = equip_skill
+        self.coords = coords
+        self.sleep_fn = sleep_fn
+        self.clock_fn = clock_fn
+        try:
+            self.min_hp = float(min_hp)
+        except (TypeError, ValueError):
+            self.min_hp = float(FIGHT_HP_MIN)
+        try:
+            self.flee_hp = float(flee_hp)
+        except (TypeError, ValueError):
+            self.flee_hp = float(FIGHT_FLEE_HP)
+        self.hits_override = hits
+        self.dodge_override = dodge_dist
+        try:
+            self.max_cycles = max(1, int(max_cycles))
+        except (TypeError, ValueError):
+            self.max_cycles = KITE_MAX_CYCLES
+        try:
+            self.sight_radius = float(sight_radius)
+        except (TypeError, ValueError):
+            self.sight_radius = KITE_SIGHT_RADIUS
+        self.trace = []
+        self._hits = 0
+        self._dodges = 0
+        self._cycles = 0
+        self._start_hp = None
+        self._last_hp = None
+        self._target_name = None
+        self._pattern = None
+        self._target_key = None
+        self._last_pos = None
+
+    def execute(self, snap=None, target=None, **kwargs):
+        t0 = time.time()
+        self.trace = []
+        self._hits = 0
+        self._dodges = 0
+        self._cycles = 0
+        snap = snap if isinstance(snap, dict) else (self._nearby() or self._fast() or {})
+        snap = snap or {}
+        wanted = target if target is not None else kwargs.get("target")
+        unit = self._resolve_target(snap, wanted)
+        if unit is None:
+            return _res(False, "NO_TARGET", "没有可走A的目标", False, t0=t0)
+        base = get_kite_profile(unit)
+        if not base:
+            name = _stem_of(unit) or "?"
+            return _res(False, "NO_PROFILE", "%s 没有走位打法" % name, False, t0=t0)
+        profile = apply_kite_overrides(
+            base,
+            kwargs.get("hits", self.hits_override),
+            kwargs.get("dodge_dist", self.dodge_override),
+        )
+        self._target_name = _stem_of(unit) or _raw_prefab(unit)
+        self._pattern = profile.get("label")
+        self._target_key = _kite_identity(unit)
+        self._last_pos = snap.get("position")
+        phase = self._phase_now(snap)
+        gate = assess_kite_engagement(
+            snap, unit, min_hp=self.min_hp, profile=profile, phase=phase,
+        )
+        if not gate.get("ok"):
+            return _res(
+                False, gate.get("code") or "GATE_REFUSED", gate.get("reason") or "",
+                False, delta=self._delta(), t0=t0,
+            )
+        attack_xy = self._attack_xy()
+        if attack_xy is None:
+            return _res(
+                False, "UNVERIFIED_COORDS", "攻击键未验证，拒绝盲点开打",
+                False, delta=self._delta(), t0=t0,
+            )
+        ready, code, reason = self._prepare_gear(snap)
+        if not ready:
+            return _res(False, code, reason, False, delta=self._delta(), t0=t0)
+        self._start_hp = _hp_of(self._fast() or snap)
+        if self._start_hp is None:
+            self._start_hp = _hp_of(snap)
+        self._last_hp = self._start_hp
+        view = snap
+        if profile.get("bait_first") and float(profile.get("dodge_dist") or 0) > 0:
+            ok, err = self._bait(view, unit, profile, t0)
+            if not ok:
+                return err
+            view = self._refresh(view)
+            self._last_pos = self._player_pos(self._last_pos)
+            located = self._locate(view)
+            if located is None and _view_has_units(view):
+                return self._fail(t0, "TARGET_LOST", "引诱时目标消失", False)
+            if located is not None:
+                unit = located
+            abort = self._mid_abort(view, profile, t0)
+            if abort is not None:
+                return abort
+        while self._cycles < self.max_cycles:
+            view = self._refresh(view)
+            located = self._locate(view)
+            if located is None:
+                if self._hits > 0 and _view_has_units(view):
+                    return self._victory(t0)
+                if _view_has_units(view):
+                    return self._fail(t0, "TARGET_LOST", "目标消失，未击杀", False)
+            else:
+                unit = located
+            abort = self._mid_abort(view, profile, t0)
+            if abort is not None:
+                return abort
+            hp_abort = self._hp_abort(t0)
+            if hp_abort is not None:
+                return hp_abort
+            self._cycles += 1
+            if not self._approach(unit, profile.get("attack_range") or 2.2, "strike"):
+                return self._fail(t0, "FLEE_ABORT", "贴近失败，熔断撤离", False)
+            self._last_pos = self._player_pos(self._last_pos)
+            burst = max(1, int(profile.get("hits") or 1))
+            for _i in range(burst):
+                _tap(self.tap_fn, attack_xy)
+                self.trace.append({"op": "hit"})
+                self._hits += 1
+                self._pause(profile.get("swing_sleep") or 0)
+                hp_abort = self._hp_abort(t0)
+                if hp_abort is not None:
+                    return hp_abort
+                if float(profile.get("dodge_dist") or 0) <= 0:
+                    view = self._refresh(view)
+                    if self._locate(view) is None and _view_has_units(view):
+                        return self._victory(t0)
+                    abort = self._mid_abort(view, profile, t0)
+                    if abort is not None:
+                        return abort
+            if float(profile.get("dodge_dist") or 0) > 0:
+                if not self._dodge(view, unit, profile, "kite"):
+                    return self._fail(t0, "FLEE_ABORT", "躲避走位失败，熔断撤离", False)
+                self._pause(profile.get("dodge_wait_s") or 0)
+                view = self._refresh(view)
+                if self._locate(view) is None and _view_has_units(view):
+                    return self._victory(t0)
+                abort = self._mid_abort(view, profile, t0)
+                if abort is not None:
+                    return abort
+                hp_abort = self._hp_abort(t0)
+                if hp_abort is not None:
+                    return hp_abort
+        return self._fail(t0, "FLEE_ABORT", "超过最大走位轮次未击杀，熔断撤离", False)
+
+    def _resolve_target(self, snap, wanted):
+        if isinstance(wanted, dict):
+            return wanted
+        rows = []
+        for unit in iter_combat_units(snap):
+            if _is_ground_loot(unit) or _is_dead_unit(unit):
+                continue
+            if not get_kite_profile(unit):
+                continue
+            if isinstance(wanted, str) and wanted and wanted != "auto":
+                if not kite_target_matches(_stem_of(unit), wanted):
+                    continue
+            dist = _unit_dist(snap, unit)
+            rows.append((dist if dist is not None else 1e9, unit))
+        if not rows:
+            return None
+        rows.sort(key=lambda item: item[0])
+        return rows[0][1]
+
+    def _prepare_gear(self, snap):
+        weapon = select_best_weapon(snap)
+        if not weapon:
+            return False, "NO_WEAPON", "没有可用武器"
+        if equipped_weapon(snap) != weapon:
+            if not _ok_of(self._equip(weapon, snap)):
+                return False, "NO_WEAPON", "换上 %s 失败" % weapon
+            self.trace.append({"op": "equip", "prefab": weapon})
+        if not worn_guard(snap):
+            guard = choose_guard(snap)
+            if not guard:
+                return False, "NO_ARMOR", "没有木甲/草甲/头盔"
+            if not _ok_of(self._equip(guard, snap)):
+                return False, "NO_ARMOR", "穿上 %s 失败" % guard
+            self.trace.append({"op": "equip", "prefab": guard})
+        return True, "", ""
+
+    def _bait(self, view, unit, profile, t0):
+        reach = profile.get("bait_range") or profile.get("attack_range") or 1.6
+        if not self._approach(unit, reach, "bait"):
+            return False, self._fail(t0, "FLEE_ABORT", "引诱贴近失败，熔断撤离", False)
+        self._last_pos = self._player_pos(self._last_pos)
+        if not self._dodge(view, unit, profile, "bait"):
+            return False, self._fail(t0, "FLEE_ABORT", "引诱后撤失败，熔断撤离", False)
+        self._pause(profile.get("dodge_wait_s") or 0)
+        return True, None
+
+    def _approach(self, unit, reach, kind):
+        pos = self._player_pos(self._last_pos)
+        point = _stand_point(pos, _unit_pos(unit), reach)
+        if point is None:
+            self.trace.append({"op": "approach", "kind": kind, "skipped": True})
+            return True
+        self.trace.append({
+            "op": "approach", "kind": kind, "skipped": False,
+            "x": point[0], "z": point[1],
+        })
+        return self._go(pos, point, 0.45)
+
+    def _dodge(self, view, unit, profile, kind):
+        dodge_dist = float(profile.get("dodge_dist") or 0.0)
+        if dodge_dist <= 0:
+            return True
+        pos = self._player_pos(self._last_pos)
+        target_pos = _unit_pos(unit)
+        point = plan_kite_dodge(pos, target_pos, dodge_dist, _collect_hazards(view, unit))
+        if point is None:
+            return False
+        self.trace.append({
+            "op": "dodge", "kind": kind, "x": point[0], "z": point[1],
+        })
+        self._dodges += 1
+        return self._go(pos, point, 0.55)
+
+    def _go(self, pos, xz, arrive):
+        if self.move_skill is None:
+            return False
+        xyz = [float(xz[0]), 0.0, float(xz[1])]
+        walked = _walk(
+            self.move_skill, pos, xyz, arrive=arrive, max_steps=12,
+            pos_fn=_live_pos(self.read_fast_fn, pos),
+        )
+        if walked is None:
+            return False
+        if isinstance(walked, dict) and walked.get("ok") is False:
+            return False
+        self._last_pos = xyz
+        return True
+
+    def _mid_abort(self, view, profile, t0):
+        phase = self._phase_now(view)
+        if phase in ("night", "imminent_night"):
+            return self._fail(t0, "FLEE_ABORT", "战斗中临夜/入夜熔断撤离", False)
+        count = _pack_count(view, self.sight_radius)
+        limit = profile.get("max_pack")
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            limit = None
+        if limit is not None and count > limit:
+            return self._fail(
+                t0, "FLEE_ABORT",
+                "同屏增援 %d 只，超过上限 %d，熔断撤离" % (count, limit), False,
+            )
+        if profile.get("herd_radius") and self._live_herd(view, profile) > 1:
+            return self._fail(t0, "FLEE_ABORT", "战斗中靠近牛群，熔断撤离", False)
+        return None
+
+    def _live_herd(self, view, profile):
+        radius = profile.get("herd_radius")
+        if not radius:
+            return 0
+        family = _herd_family(self._target_name)
+        if not family:
+            return 0
+        count = 0
+        for row in iter_combat_units(view):
+            if _is_ground_loot(row) or _is_dead_unit(row):
+                continue
+            if _herd_family(_stem_of(row)) != family:
+                continue
+            dist = _unit_dist(view, row)
+            if dist is None or dist <= float(radius) + 1e-6:
+                count += 1
+        return count
+
+    def _hp_abort(self, t0):
+        fast = self._fast()
+        hp = _hp_of(fast) if isinstance(fast, dict) else None
+        if hp is None:
+            return None
+        self._last_hp = hp
+        if hp <= self.flee_hp:
+            return self._fail(
+                t0, "FLEE_ABORT",
+                "战斗中血量熔断(hp=%s≤%s)" % (_fmt_num(hp), _fmt_num(self.flee_hp)),
+                False, hp=hp,
+            )
+        return None
+
+    def _locate(self, view):
+        if not isinstance(view, dict):
+            return None
+        for row in iter_combat_units(view):
+            if _is_dead_unit(row):
+                continue
+            if _kite_identity(row) == self._target_key:
+                return row
+        return None
+
+    def _refresh(self, fallback):
+        got = self._nearby()
+        if isinstance(got, dict) and _view_has_units(got):
+            if not got.get("position") and isinstance(fallback, dict) and fallback.get("position"):
+                got = dict(got)
+                got["position"] = fallback.get("position")
+            return got
+        return fallback if isinstance(fallback, dict) else {}
+
+    def _player_pos(self, fallback):
+        fast = self._fast() or {}
+        pos = fast.get("position") if isinstance(fast, dict) else None
+        if isinstance(pos, (list, tuple)) and pos:
+            self._last_pos = pos
+            return pos
+        if self._last_pos is not None:
+            return self._last_pos
+        return fallback
+
+    def _phase_now(self, snap, fast=None):
+        if self.clock_fn is not None:
+            try:
+                clock = self.clock_fn()
+            except Exception:
+                clock = None
+            if isinstance(clock, str) and clock:
+                return clock
+            if isinstance(clock, dict) and clock.get("phase"):
+                return clock.get("phase")
+        for src in (fast, snap):
+            phase = _phase(src) if isinstance(src, dict) else None
+            if phase:
+                return phase
+        return None
+
+    def _pause(self, seconds):
+        try:
+            delay = float(seconds or 0.0)
+        except (TypeError, ValueError):
+            return
+        if delay <= 0:
+            return
+        self.trace.append({"op": "wait", "s": delay})
+        fn = self.sleep_fn or time.sleep
+        try:
+            fn(delay)
+        except Exception:
+            return
+
+    def _attack_xy(self):
+        ok, xy = _verified_xy(self.coords, "btn_attack")
+        if ok:
+            return xy
+        if self.coords is None:
+            return ATTACK_BTN
+        return None
+
+    def _equip(self, prefab, snap):
+        if self.equip_skill is None or not hasattr(self.equip_skill, "execute"):
+            return None
+        try:
+            return self.equip_skill.execute(prefab, snap=snap)
+        except TypeError:
+            try:
+                return self.equip_skill.execute(prefab)
+            except Exception:
+                return None
+        except Exception:
+            return None
+
+    def _fast(self):
+        if not self.read_fast_fn:
+            return None
+        try:
+            got = self.read_fast_fn()
+        except Exception:
+            return None
+        return got if isinstance(got, dict) else None
+
+    def _nearby(self):
+        if not self.read_nearby_fn:
+            return None
+        try:
+            got = self.read_nearby_fn()
+        except Exception:
+            return None
+        return got if isinstance(got, dict) else None
+
+    def _delta(self, **extra):
+        taken = 0.0
+        if self._start_hp is not None and self._last_hp is not None:
+            taken = max(0.0, float(self._start_hp) - float(self._last_hp))
+        base = {
+            "target": self._target_name,
+            "pattern": self._pattern,
+            "hits_landed": self._hits,
+            "dodges": self._dodges,
+            "damage_taken": taken,
+            "killed": False,
+            "cycles": self._cycles,
+        }
+        base.update(extra)
+        return base
+
+    def _fail(self, t0, code, reason, retryable, **extra):
+        return _res(False, code, reason, retryable, delta=self._delta(**extra), t0=t0)
+
+    def _victory(self, t0):
+        return _res(
+            True, "OK",
+            "走A击杀 %s（%s，%d 刀）" % (self._target_name, self._pattern, self._hits),
+            False, delta=self._delta(killed=True), t0=t0,
+        )
