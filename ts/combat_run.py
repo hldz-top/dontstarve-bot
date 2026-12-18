@@ -318,8 +318,9 @@ class CombatRunner(object):
         picked = []
         if result.ok and delta.get("killed"):
             picked = self._pickup()
+        landed = delta.get("hits_landed")
         self._v("[combat] %s %s 刀 %s 躲 %s" % (
-            result.code, delta.get("pattern"), delta.get("hits_landed"), delta.get("dodges"),
+            result.code, delta.get("pattern"), landed, delta.get("dodges"),
         ))
         return self._result(
             bool(result.ok), result.code, result.reason, mode=mode,
@@ -327,7 +328,8 @@ class CombatRunner(object):
             pattern=delta.get("pattern") or plan["pattern"],
             hits=plan["hits"], dodge_dist=plan["dodge_dist"],
             bait_first=plan["bait_first"], dist=plan["dist"],
-            would_engage=True, hits_landed=delta.get("hits_landed") or 0,
+            # 耐久读不到时 hits_landed 是 None，不要改写成 0。
+            would_engage=True, hits_landed=landed,
             dodges=delta.get("dodges") or 0,
             damage_taken=delta.get("damage_taken") or 0,
             killed=bool(delta.get("killed")), cycles=delta.get("cycles") or 0,

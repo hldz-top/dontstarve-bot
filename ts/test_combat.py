@@ -1243,7 +1243,7 @@ class _KiteWorld(object):
     """离线战场。攻击键会记账，附近读可以在躲开之后才判死，用来卡走A节奏。"""
 
     def __init__(self, units, hp=140, phase="day", kill_after=None,
-                 punish_if_close=False):
+                 punish_if_close=False, dur_per_click=1, vanish_on_kill=False):
         self.units = [dict(unit) for unit in units]
         self.hp = hp
         self.phase = phase
@@ -1259,10 +1259,28 @@ class _KiteWorld(object):
         self.on_attack = None
         self.inventory = {"spear": 1, "armorwood": 1}
         self.equipped = {"prefab": "spear", "dur": 80}
-        self.body_armor = {"prefab": "armorwood", "dur": 90, "equip_slot": 2}
+        self.weapon_dur = 80
+        self.dur_per_click = dur_per_click
+        self.vanish_on_kill = vanish_on_kill
+        self.bag_items = []
+        self.body_armor = {"prefab": "armorwood", "dur": 90, "equip_slot": 2,
+                           "bag_type": 3}
 
     def snapshot(self, include_units=True):
         rows = [dict(unit) for unit in self.units]
+        equipped = dict(self.equipped) if isinstance(self.equipped, dict) else {"prefab": "spear"}
+        spear = {"prefab": equipped.get("prefab") or "spear", "equip_slot": 1, "bag_type": 3}
+        if self.weapon_dur is None:
+            for key in ("dur", "durability", "left", "useLeft", "uses"):
+                equipped.pop(key, None)
+        else:
+            equipped["dur"] = self.weapon_dur
+            spear["dur"] = self.weapon_dur
+        body = dict(self.body_armor) if self.body_armor else None
+        equipped_items = [spear]
+        if body:
+            equipped_items.append(body)
+        equipped_items.extend(dict(it) for it in self.bag_items)
         snap = {
             "scene_kind": "sandbox",
             "hp": self.hp,
@@ -1271,12 +1289,10 @@ class _KiteWorld(object):
             "clock": {"phase": self.phase, "deg_to_night": 120},
             "position": list(self.pos),
             "inventory": dict(self.inventory),
-            "equipped": dict(self.equipped),
-            "equipped_items": [
-                {"prefab": "spear", "equip_slot": 1, "dur": 80, "bag_type": 3},
-                {"prefab": "armorwood", "equip_slot": 2, "dur": 90, "bag_type": 3},
-            ],
-            "body_armor": dict(self.body_armor) if self.body_armor else None,
+            "equipped": equipped,
+            "equipped_items": equipped_items,
+            "inventory_items": [dict(it) for it in self.bag_items],
+            "body_armor": body,
         }
         if include_units:
             snap["nearby"] = rows
@@ -1299,6 +1315,10 @@ class _KiteWorld(object):
         if (int(x), int(y)) != combat.ATTACK_BTN:
             return
         self.hits += 1
+        if self.weapon_dur is not None and self.dur_per_click:
+            self.weapon_dur = self.weapon_dur - self.dur_per_click
+            if self.weapon_dur < 0:
+                self.weapon_dur = 0
         self.pending_swing = True
         if self.on_attack is not None:
             self.on_attack(self)
@@ -1332,7 +1352,12 @@ class _KiteWorld(object):
         pos = (0.0, 0.0)
         if tgt is not None:
             pos = (float(tgt.get("x") or 0.0), float(tgt.get("z") or 0.0))
-            self.units = [unit for unit in self.units if unit.get("id") != tgt.get("id")]
+            if self.vanish_on_kill:
+                self.units = [unit for unit in self.units if unit.get("id") != tgt.get("id")]
+            else:
+                tgt["dead"] = True
+                tgt["alive"] = False
+                tgt["hp"] = 0
         for prefab, dx in self.drops:
             self.units.append({
                 "id": "drop-%s" % prefab,
@@ -1671,7 +1696,9 @@ class KiteCombatSkillTests(unittest.TestCase):
             "approach:strike", "hit", "dodge:kite",
             "approach:strike", "hit", "dodge:kite",
         ])
+        self.assertEqual(got.delta["clicks"], 2)
         self.assertEqual(got.delta["hits_landed"], 2)
+        self.assertEqual(got.delta["dur_start"] - got.delta["dur_now"], 2)
         self.assertGreaterEqual(got.delta["dodges"], 3)
 
     def test_beefalo_five_step_and_refuses_a_nearby_herd(self):
@@ -1683,6 +1710,7 @@ class KiteCombatSkillTests(unittest.TestCase):
         got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
         self.assertTrue(got.ok, got)
         self.assertEqual(got.delta["pattern"], "打5走1")
+        self.assertEqual(got.delta["clicks"], 6)
         self.assertEqual(got.delta["hits_landed"], 6)
         self.assertEqual(_rhythm(skill.trace), [
             "approach:bait", "hit", "dodge:bait",
@@ -1703,6 +1731,7 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertEqual(refused.code, "HERD")
         self.assertIn("同类", refused.reason)
         self.assertEqual(taps, [])
+        self.assertEqual(refused.delta["clicks"], 0)
         self.assertEqual(refused.delta["hits_landed"], 0)
 
     def test_spider_combos_without_dodging_and_aborts_on_three_reinforcements(self):
@@ -1729,6 +1758,7 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertEqual(got.code, "OK")
         self.assertTrue(got.delta["killed"])
         self.assertEqual(got.delta["pattern"], "连击压制")
+        self.assertEqual(got.delta["clicks"], 4)
         self.assertEqual(got.delta["hits_landed"], 4)
         self.assertEqual(got.delta["cycles"], 1)
         self.assertEqual(got.delta["dodges"], 0)
@@ -1769,6 +1799,7 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertIn("增援", fled.reason)
         self.assertFalse(fled.delta["killed"])
         self.assertEqual(fled.delta["dodges"], 0)
+        self.assertEqual(fled.delta["clicks"], 4)
         self.assertEqual(fled.delta["hits_landed"], 4)
         self.assertEqual(len(packed.taps), 4)
         self.assertNotIn("dodge:kite", _rhythm(skill.trace))
@@ -1793,6 +1824,7 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertEqual(got.code, "FLEE_ABORT")
         self.assertIn("血量熔断", got.reason)
         self.assertLessEqual(got.delta["hp"], 65)
+        self.assertEqual(got.delta["clicks"], 1)
         self.assertEqual(got.delta["hits_landed"], 1)
         self.assertEqual(got.delta["damage_taken"], 75)
         self.assertEqual(_rhythm(skill.trace), [
@@ -1857,6 +1889,7 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertTrue(got.delta["killed"])
         self.assertEqual(got.delta["pattern"], "打2躲1")
         self.assertEqual(got.delta["target"], "pig")
+        self.assertEqual(got.delta["clicks"], 3)
         self.assertEqual(got.delta["hits_landed"], 3)
         self.assertEqual(_rhythm(skill.trace), [
             "approach:bait", "hit", "dodge:bait",
@@ -1948,6 +1981,7 @@ class KiteCombatSkillTests(unittest.TestCase):
             got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
             self.assertTrue(got.ok, got.reason)
             self.assertEqual(combat.get_kite_profile(name)["dodge_dist"], dodge_dist, name)
+            self.assertEqual(got.delta["clicks"], hits + 1, name)
             self.assertEqual(got.delta["hits_landed"], hits + 1, name)
             rhythm = _rhythm(skill.trace)
             self.assertEqual(rhythm[:3], ["approach:bait", "hit", "dodge:bait"], name)
@@ -2076,6 +2110,7 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertFalse(got.ok)
         self.assertEqual(got.code, "FLEE_ABORT")
         self.assertIn("轮次", got.reason)
+        self.assertEqual(got.delta["clicks"], 6)
         self.assertEqual(got.delta["hits_landed"], 6)
         mid_burst = [row for row in checks if row["hits"] > 1 and row["dodges"] < 2]
         self.assertEqual(mid_burst, [])
@@ -2117,6 +2152,7 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertIn("血量熔断", got.reason)
         self.assertLessEqual(got.delta["hp"], skill.flee_hp)
         self.assertFalse(got.delta["killed"])
+        self.assertEqual(got.delta["clicks"], 4)
         self.assertEqual(got.delta["hits_landed"], 4)
         self.assertEqual(got.delta["dodges"], 0)
         self.assertEqual(len(world.taps), 4)
@@ -2146,6 +2182,7 @@ class KiteCombatSkillTests(unittest.TestCase):
         got = skill.execute(snap=world.snapshot())
         self.assertTrue(got.ok, got)
         self.assertTrue(got.delta["killed"])
+        self.assertEqual(got.delta["clicks"], 8)
         self.assertEqual(got.delta["hits_landed"], 8)
         self.assertEqual(got.delta["cycles"], 2)
         self.assertEqual(got.delta["dodges"], 0)
@@ -2168,6 +2205,7 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertTrue(got.delta["killed"])
         self.assertGreaterEqual(got.delta["cycles"], 12)
         self.assertNotIn("轮次", got.reason)
+        self.assertEqual(got.delta["clicks"], 12)
         self.assertEqual(got.delta["hits_landed"], 12)
 
     def test_approach_succeeds_when_walk_lies_but_already_in_reach(self):
@@ -2179,6 +2217,7 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertTrue(got.ok, got)
         self.assertEqual(got.code, "OK")
         self.assertTrue(got.delta["killed"])
+        self.assertEqual(got.delta["clicks"], 2)
         self.assertEqual(got.delta["hits_landed"], 2)
         self.assertEqual(got.delta["damage_taken"], 0)
         self.assertEqual(world.hp, 140)
@@ -2251,9 +2290,347 @@ class KiteCombatSkillTests(unittest.TestCase):
         self.assertEqual(got.code, "FLEE_ABORT")
         self.assertIn("贴近失败", got.reason)
         self.assertIn("熔断撤离", got.reason)
+        self.assertEqual(got.delta["clicks"], 0)
         self.assertEqual(got.delta["hits_landed"], 0)
         self.assertEqual(world.taps, [])
         self.assertGreater(len(move.calls), 0)
+
+    def test_defaults_keep_the_fight_hp_lines(self):
+        skill = combat.KiteCombatSkill()
+        self.assertEqual(skill.min_hp, combat.FIGHT_HP_MIN)
+        self.assertEqual(skill.flee_hp, combat.FIGHT_FLEE_HP)
+        self.assertEqual(combat.assess_kite_engagement.__defaults__[0], combat.FIGHT_HP_MIN)
+
+    def test_vanish_without_durability_or_loot_is_not_a_kill(self):
+        world = _KiteWorld(
+            [_unit("spider", 1.2, 1.2, 0.0, uid=1)],
+            kill_after=1, dur_per_click=0, vanish_on_kill=True,
+        )
+        world.units[0]["hostile"] = True
+        skill = _kite_skill(world)
+        got = skill.execute(snap=world.snapshot())
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "TARGET_LOST")
+        self.assertIn("无击杀证据", got.reason)
+        self.assertIs(got.delta["killed"], False)
+        self.assertGreater(got.delta["clicks"], 0)
+        self.assertEqual(got.delta["hits_landed"], 0)
+        self.assertEqual(got.delta["dur_start"], got.delta["dur_now"])
+        self.assertIn(combat.KITE_KILL_SETTLE_S, world.sleeps)
+
+    def test_distant_loot_does_not_confirm_a_kill(self):
+        world = _KiteWorld(
+            [_unit("pig", 6.0, 6.0, 0.0, uid=1)],
+            kill_after=3, dur_per_click=1, vanish_on_kill=True,
+        )
+        world.drops = [("meat", 10.0), ("pigskin", 9.0)]
+        skill = _kite_skill(world)
+        got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
+        self.assertFalse(got.ok, got.reason)
+        self.assertEqual(got.code, "TARGET_LOST")
+        self.assertIs(got.delta["killed"], False)
+        self.assertGreaterEqual(got.delta["hits_landed"], combat.KITE_KILL_MIN_DUR_DROP)
+
+    def test_vanish_with_durability_drop_and_nearby_loot_is_a_kill(self):
+        world = _KiteWorld(
+            [_unit("pig", 6.0, 6.0, 0.0, uid=1)],
+            kill_after=3, dur_per_click=1, vanish_on_kill=True,
+        )
+        world.drops = [("meat", 0.2), ("pigskin", -0.3)]
+        skill = _kite_skill(world)
+        got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
+        self.assertTrue(got.ok, got.reason)
+        self.assertIs(got.delta["killed"], True)
+        self.assertEqual(
+            got.delta["hits_landed"],
+            got.delta["dur_start"] - got.delta["dur_now"],
+        )
+        self.assertGreaterEqual(got.delta["hits_landed"], combat.KITE_KILL_MIN_DUR_DROP)
+        self.assertIn("点击", got.reason)
+        self.assertIn("命中", got.reason)
+
+    def _pig_vanish(self, drop, extra_units=(), drops=()):
+        units = [_unit("pig", 6.0, 6.0, 0.0, uid=1)]
+        units.extend(extra_units)
+        world = _KiteWorld(units, kill_after=3, dur_per_click=0, vanish_on_kill=True)
+        world.weapon_dur = 90
+
+        def apply(world):
+            if world.hits >= 1:
+                world.weapon_dur = 90 - drop
+
+        world.on_attack = apply
+        world.drops = list(drops)
+        return world
+
+    def test_preexisting_twigs_do_not_confirm_a_kill(self):
+        twig = {
+            "prefab": "twigs", "id": "old-twig", "actions": [9],
+            "x": 6.3, "z": 0.1, "dist": 0.4,
+        }
+        self.assertTrue(combat._is_ground_loot(twig))
+        self.assertLess(
+            math.hypot(6.3 - 6.0, 0.1 - 0.0), combat.KITE_KILL_LOOT_RADIUS,
+        )
+        world = self._pig_vanish(5, extra_units=(twig,))
+        skill = _kite_skill(world)
+        got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
+        self.assertIn(("id", "old-twig"), skill._loot_baseline)
+        self.assertFalse(got.ok, got.reason)
+        self.assertEqual(got.code, "TARGET_LOST")
+        self.assertIs(got.delta["killed"], False)
+        self.assertEqual(got.delta["hits_landed"], 5)
+
+    def test_preexisting_pigskin_does_not_confirm_a_kill(self):
+        skin = {
+            "prefab": "pigskin", "id": "old-skin", "actions": [9],
+            "x": 6.4, "z": 0.2, "dist": 0.5,
+        }
+        self.assertTrue(combat._is_ground_loot(skin))
+        self.assertIn("pigskin", combat.get_kite_profile("pig")["loot"])
+        self.assertLess(
+            math.hypot(6.4 - 6.0, 0.2 - 0.0), combat.KITE_KILL_LOOT_RADIUS,
+        )
+        world = self._pig_vanish(5, extra_units=(skin,))
+        skill = _kite_skill(world)
+        got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
+        self.assertIn(("id", "old-skin"), skill._loot_baseline)
+        self.assertFalse(got.ok, got.reason)
+        self.assertEqual(got.code, "TARGET_LOST")
+        self.assertIs(got.delta["killed"], False)
+        self.assertEqual(got.delta["hits_landed"], 5)
+
+    def test_new_profile_loot_confirms_kill_after_five_durability(self):
+        world = self._pig_vanish(5, drops=(("pigskin", 0.2),))
+        skill = _kite_skill(world)
+        got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
+        self.assertNotIn(("id", "drop-pigskin"), skill._loot_baseline)
+        self.assertTrue(got.ok, got.reason)
+        self.assertIs(got.delta["killed"], True)
+        self.assertEqual(got.delta["hits_landed"], 5)
+        self.assertIn("pigskin", combat.get_kite_profile("pig")["loot"])
+
+    def test_new_ground_item_outside_the_loot_table_still_confirms(self):
+        world = self._pig_vanish(5, drops=(("twigs", 0.2),))
+        skill = _kite_skill(world)
+        got = skill.execute(snap=world.snapshot(), target=dict(world.units[0]))
+        self.assertNotIn("twigs", combat.get_kite_profile("pig")["loot"])
+        self.assertTrue(got.ok, got.reason)
+        self.assertIs(got.delta["killed"], True)
+        self.assertEqual(got.delta["hits_landed"], 5)
+        self.assertNotIn(("id", "drop-twigs"), skill._loot_baseline)
+
+    def test_one_durability_drop_is_not_enough_even_with_loot(self):
+        world = self._pig_vanish(1, drops=(("pigskin", 0.2),))
+        got = _kite_skill(world).execute(snap=world.snapshot(), target=dict(world.units[0]))
+        self.assertFalse(got.ok, got.reason)
+        self.assertEqual(got.code, "TARGET_LOST")
+        self.assertIs(got.delta["killed"], False)
+        self.assertEqual(got.delta["hits_landed"], 1)
+
+    def test_empty_or_missing_loot_baseline_treats_ground_items_as_new(self):
+        skill = combat.KiteCombatSkill()
+        skill._target_last_xz = (6.0, 0.0)
+        skill._active_profile = combat.get_kite_profile("pig")
+        view = {
+            "nearby": [{
+                "prefab": "pigskin", "id": "fresh", "actions": [9],
+                "x": 6.2, "z": 0.0,
+            }],
+            "hostiles": [],
+        }
+        skill._loot_baseline = None
+        self.assertTrue(skill._loot_near_target(view))
+        skill._loot_baseline = set()
+        self.assertTrue(skill._loot_near_target(view))
+
+    def test_two_durability_drop_with_profile_loot_is_a_kill(self):
+        world = self._pig_vanish(2, drops=(("pigskin", 0.2),))
+        got = _kite_skill(world).execute(snap=world.snapshot(), target=dict(world.units[0]))
+        self.assertTrue(got.ok, got.reason)
+        self.assertIs(got.delta["killed"], True)
+        self.assertEqual(got.delta["hits_landed"], 2)
+        self.assertEqual(combat.KITE_KILL_MIN_DUR_DROP, 2)
+
+    def test_dead_flag_and_durability_drop_is_a_kill(self):
+        world = _KiteWorld(
+            [_unit("spider", 1.2, 1.2, 0.0, uid=7)],
+            kill_after=4, dur_per_click=1,
+        )
+        world.units[0]["hostile"] = True
+        skill = _kite_skill(world)
+        got = skill.execute(snap=world.snapshot())
+        self.assertTrue(got.ok, got.reason)
+        self.assertIs(got.delta["killed"], True)
+        self.assertGreaterEqual(got.delta["hits_landed"], combat.KITE_KILL_MIN_DUR_DROP)
+        self.assertTrue(any(unit.get("dead") is True for unit in world.units))
+        self.assertFalse(any(9 in combat._action_ids(unit) for unit in world.units))
+
+        bare = _KiteWorld(
+            [_unit("spider", 1.2, 1.2, 0.0, uid=8)],
+            kill_after=1, dur_per_click=0,
+        )
+        bare.units[0]["hostile"] = True
+        missed = _kite_skill(bare).execute(snap=bare.snapshot())
+        self.assertFalse(missed.ok)
+        self.assertEqual(missed.code, "TARGET_LOST")
+        self.assertIs(missed.delta["killed"], False)
+        self.assertEqual(missed.delta["hits_landed"], 0)
+
+    def test_unreadable_durability_needs_loot_and_reports_none(self):
+        lost = _KiteWorld(
+            [_unit("spider", 1.2, 1.2, 0.0, uid=1)],
+            kill_after=1, vanish_on_kill=True,
+        )
+        lost.units[0]["hostile"] = True
+        lost.weapon_dur = None
+        lost.equipped = {"prefab": "spear"}
+        missed = _kite_skill(lost).execute(snap=lost.snapshot())
+        self.assertFalse(missed.ok)
+        self.assertEqual(missed.code, "TARGET_LOST")
+        self.assertIs(missed.delta["killed"], False)
+        self.assertIsNone(missed.delta["hits_landed"])
+        self.assertIsNone(missed.delta["dur_start"])
+        self.assertIsNone(missed.delta["dur_now"])
+
+        world = _KiteWorld(
+            [_unit("spider", 1.2, 1.2, 0.0, uid=2)],
+            kill_after=4, vanish_on_kill=True,
+        )
+        world.units[0]["hostile"] = True
+        world.weapon_dur = None
+        world.equipped = {"prefab": "spear"}
+        world.drops = [("silk", 0.2)]
+        got = _kite_skill(world).execute(snap=world.snapshot())
+        self.assertTrue(got.ok, got.reason)
+        self.assertIs(got.delta["killed"], True)
+        self.assertIsNone(got.delta["hits_landed"])
+        self.assertIsNone(got.delta["dur_start"])
+        self.assertIn("命中 ?", got.reason)
+        self.assertGreater(got.delta["clicks"], 0)
+
+    def test_clicks_and_landed_hits_stay_apart(self):
+        world = _KiteWorld(
+            [_unit("spider", 1.2, 1.2, 0.0, uid=1)],
+            kill_after=7, dur_per_click=0,
+        )
+        world.units[0]["hostile"] = True
+        world.weapon_dur = 84
+
+        def land_two(world):
+            if world.hits >= 7:
+                world.weapon_dur = 82
+
+        world.on_attack = land_two
+        skill = _kite_skill(world, hits=7, max_cycles=1)
+        got = skill.execute(snap=world.snapshot())
+        self.assertTrue(got.ok, got.reason)
+        self.assertEqual(got.delta["clicks"], 7)
+        self.assertEqual(got.delta["hits_landed"], 2)
+        self.assertEqual(got.delta["dur_start"], 84)
+        self.assertEqual(got.delta["dur_now"], 82)
+        self.assertIn("点击 7 / 命中 2", got.reason)
+        self.assertIs(got.delta["killed"], True)
+
+    def test_low_armor_refuses_without_a_spare_and_equips_when_one_exists(self):
+        bare = _KiteWorld([_unit("spider", 1.2, 1.2, 0.0, uid=1)])
+        bare.units[0]["hostile"] = True
+        bare.body_armor = {"prefab": "armorwood", "dur": 20, "equip_slot": 2, "bag_type": 3}
+        bare.inventory = {"spear": 1}
+        equip = _EquipRecorder()
+        refused = _kite_skill(bare, equip_skill=equip).execute(snap=bare.snapshot())
+        self.assertFalse(refused.ok)
+        self.assertEqual(refused.code, "NO_ARMOR")
+        self.assertIn("护甲耐久过低且无备用甲", refused.reason)
+        self.assertEqual(bare.taps, [])
+        self.assertEqual(equip.calls, [])
+
+        edge = _KiteWorld([_unit("spider", 1.2, 1.2, 0.0, uid=2)])
+        edge.units[0]["hostile"] = True
+        edge.body_armor = {"prefab": "armorwood", "dur": 29.9, "equip_slot": 2, "bag_type": 3}
+        edge.inventory = {"spear": 1}
+        edge_got = _kite_skill(edge).execute(snap=edge.snapshot())
+        self.assertEqual(edge_got.code, "NO_ARMOR")
+
+        held = _KiteWorld(
+            [_unit("spider", 1.2, 1.2, 0.0, uid=3)],
+            kill_after=4,
+        )
+        held.units[0]["hostile"] = True
+        held.body_armor = {"prefab": "armorwood", "dur": 30, "equip_slot": 2, "bag_type": 3}
+        held.inventory = {"spear": 1}
+        held_got = _kite_skill(held).execute(snap=held.snapshot())
+        self.assertNotEqual(held_got.code, "NO_ARMOR")
+        self.assertTrue(held_got.ok, held_got.reason)
+
+        spare = _KiteWorld(
+            [_unit("spider", 1.2, 1.2, 0.0, uid=4)],
+            kill_after=4,
+        )
+        spare.units[0]["hostile"] = True
+        spare.body_armor = {
+            "prefab": "armorwood", "dur": 12, "equip_slot": 2, "bag_type": 3,
+            "item_obj_id": 1,
+        }
+        spare.inventory = {"spear": 1}
+        spare.bag_items = [{
+            "prefab": "footballhat", "dur": 90, "bag_type": 1, "num": 1,
+            "item_obj_id": 9,
+        }]
+        recorder = _EquipRecorder()
+        got = _kite_skill(spare, equip_skill=recorder).execute(snap=spare.snapshot())
+        self.assertNotEqual(got.code, "NO_ARMOR", got.reason)
+        self.assertEqual(recorder.calls, ["footballhat"])
+        self.assertTrue(got.ok, got.reason)
+
+    def test_still_out_of_range_after_a_second_approach_aborts(self):
+        world = _KiteWorld([_unit("spider", 8.0, 8.0, 0.0, uid=1)])
+        world.units[0]["hostile"] = True
+
+        class _LieWalk(object):
+            def __init__(self):
+                self.calls = 0
+
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                self.calls += 1
+                return {"ok": True, "arrived": True}
+
+        move = _LieWalk()
+        skill = _kite_skill(world, move_skill=move)
+        got = skill.execute(snap=world.snapshot())
+        self.assertFalse(got.ok)
+        self.assertEqual(got.code, "FLEE_ABORT")
+        self.assertIn("贴近失败", got.reason)
+        self.assertEqual(world.taps, [])
+        self.assertGreaterEqual(move.calls, 2)
+        kinds = [row.get("kind") for row in skill.trace if row.get("op") == "approach"]
+        self.assertEqual(kinds, ["strike", "strike"])
+
+    def test_second_approach_closes_the_gap_and_the_fight_continues(self):
+        world = _KiteWorld(
+            [_unit("spider", 8.0, 8.0, 0.0, uid=1)],
+            kill_after=4,
+        )
+        world.units[0]["hostile"] = True
+
+        class _SecondWalk(object):
+            def __init__(self, world):
+                self.world = world
+                self.n = 0
+
+            def walk_to(self, pos_fn, target, arrive_dist=1.2, max_steps=10):
+                self.n += 1
+                if self.n >= 2:
+                    z = target[2] if len(target) > 2 else target[1]
+                    self.world.pos = [float(target[0]), 0.0, float(z)]
+                return {"ok": True, "arrived": True}
+
+        move = _SecondWalk(world)
+        skill = _kite_skill(world, move_skill=move)
+        got = skill.execute(snap=world.snapshot())
+        self.assertTrue(got.ok, got.reason)
+        self.assertGreaterEqual(move.n, 2)
+        self.assertGreater(len(world.taps), 0)
 
 
 class CombatRunTests(unittest.TestCase):
@@ -2384,6 +2761,7 @@ class CombatRunTests(unittest.TestCase):
         self.assertEqual(payload["details"]["pattern"], "打1躲1")
         self.assertEqual(payload["details"]["hits"], 2)
         self.assertEqual(payload["details"]["hits_landed"], 2)
+        self.assertIsNotNone(payload["details"]["hits_landed"])
         self.assertEqual(
             [step for step in payload["details"]["rhythm"] if step != "wait"],
             [

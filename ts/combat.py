@@ -993,6 +993,15 @@ KITE_SIGHT_RADIUS = 12.0
 KITE_HAZARD_CLEARANCE = 2.6
 KITE_DODGE_ANGLES = (0.0, 45.0, -45.0, 90.0, -90.0)
 KITE_MAX_CYCLES = 14
+# 走A出战护甲线。本仓快照里的 dur 就是百分比（46 = 46% 残甲），
+# 直接拿 _dur() 的数和 30 比。读不到不编一个百分比，也不拦。
+KITE_ARMOR_MIN_PCT = 30.0
+# 目标消失后，掉落物必须落在最后坐标这个半径内才算击杀证据。
+KITE_KILL_LOOT_RADIUS = 3.5
+# 单刀擦到、或者读数抖 1 点，不算击杀。耐久读不到时不套这条。
+KITE_KILL_MIN_DUR_DROP = 2
+# 消失后给掉落物刷新的时间，再读一次视野。不在连击途中睡。
+KITE_KILL_SETTLE_S = 0.6
 # 前缀兜底的顺序不能乱：spider_warrior 必须排在 spider 前，
 # pig_guard 必须排在 pig_ 前，否则短前缀会把战士/守卫拐走。
 KITE_PREFIX_FALLBACK = (
@@ -1397,6 +1406,125 @@ def select_best_weapon(snap):
         if _usable_stem(snap, stem):
             return stem
     return None
+
+
+def _held_weapon_dur(snap):
+    """手上那件武器的耐久。读不到就是 None，不拿护甲或背包里的矛凑数。"""
+    if not isinstance(snap, dict):
+        return None
+    equipped = snap.get("equipped")
+    if isinstance(equipped, dict):
+        hand = equipped.get("hand") or equipped.get("weapon")
+        if isinstance(hand, dict):
+            stem = _stem_of(hand)
+            if stem in WEAPON_PRIORITY:
+                dur = _dur(hand)
+                if dur is not None:
+                    return dur
+        elif isinstance(hand, str):
+            stem = domain_kb.engine_prefab(hand)
+            if stem in WEAPON_PRIORITY:
+                dur = _dur(equipped)
+                if dur is None:
+                    dur = _num_val(snap.get("equipped_dur"))
+                if dur is not None:
+                    return dur
+        stem = _stem_of(equipped)
+        if stem in WEAPON_PRIORITY:
+            dur = _dur(equipped)
+            if dur is not None:
+                return dur
+    elif isinstance(equipped, str):
+        stem = domain_kb.engine_prefab(equipped)
+        if stem in WEAPON_PRIORITY:
+            return _num_val(snap.get("equipped_dur"))
+    for it in snap.get("equipped_items") or []:
+        if not isinstance(it, dict):
+            continue
+        stem = _stem_of(it)
+        if stem not in WEAPON_PRIORITY:
+            continue
+        slot = _int_val(it.get("equip_slot"))
+        bag_type = _int_val(it.get("bag_type"))
+        # 手槽是 equip_slot=1。只写 bag_type=3 时也认，但已经用武器名滤过，不会把甲当成矛。
+        if slot == 1 or (slot is None and bag_type == BAG_EQUIP_SLOT):
+            dur = _dur(it)
+            if dur is not None:
+                return dur
+    return None
+
+
+def _is_guard_stem(stem):
+    return stem in KITE_ARMOR_PREFABS or stem in HELMET_PREFABS
+
+
+def _worn_guard_row(snap):
+    """身上那件护甲的明细，用来读 _dur()。没有明细就 None，别编耐久。"""
+    if not isinstance(snap, dict):
+        return None
+    stem = worn_guard(snap)
+    if not stem:
+        return None
+    body = _body_armor_of(snap)
+    if isinstance(body, dict) and _stem_of(body) == stem:
+        return body
+    for key in ("head_armor", "hat"):
+        row = snap.get(key)
+        if isinstance(row, dict) and _stem_of(row) == stem:
+            return row
+    equipped = snap.get("equipped")
+    if isinstance(equipped, dict):
+        head = equipped.get("head") or equipped.get("hat")
+        if isinstance(head, dict) and _stem_of(head) == stem:
+            return head
+    for it in snap.get("equipped_items") or []:
+        if not isinstance(it, dict) or _stem_of(it) != stem:
+            continue
+        if _worn_row(it, snap):
+            return it
+    return None
+
+
+def _is_bag_guard(row, snap):
+    """背包里还能换上的甲/盔。身上那件、耐久已低于出战线的，都不算备用。"""
+    if not isinstance(row, dict) or not isinstance(snap, dict) or not _row_present(row):
+        return False
+    stem = _stem_of(row)
+    if not _is_guard_stem(stem):
+        return False
+    if row is snap.get("body_armor") or row is snap.get("head_armor") or row is snap.get("hat"):
+        return False
+    bag_type = _int_val(row.get("bag_type"))
+    if bag_type == BAG_EQUIP_SLOT:
+        return False
+    if bag_type is None and _worn_row(row, snap) and stem == worn_guard(snap):
+        return False
+    dur = _dur(row)
+    if dur is not None and dur < KITE_ARMOR_MIN_PCT:
+        return False
+    return True
+
+
+def _spare_guard(snap):
+    """身上甲太残时，用 choose_guard 在背包快照里挑一件能换的。没有就 None。"""
+    if not isinstance(snap, dict):
+        return None
+    rows = [row for row in _item_rows(snap) if _is_bag_guard(row, snap)]
+    counts = {}
+    if not rows:
+        worn = worn_guard(snap)
+        inv = _inv(snap)
+        for stem in list(KITE_ARMOR_PREFABS) + list(HELMET_PREFABS):
+            total = inv.get(stem) or 0
+            bag = total - (1 if worn == stem else 0)
+            if bag > 0:
+                counts[stem] = bag
+    if not rows and not counts:
+        return None
+    masked = {"inventory_items": rows}
+    if counts:
+        masked["inventory"] = counts
+    return choose_guard(masked)
 
 
 def equipped_weapon(snap):
@@ -1868,6 +1996,11 @@ class KiteCombatSkill:
         self._pattern = None
         self._target_key = None
         self._last_pos = None
+        self._target_last_xz = None
+        self._dur_start = None
+        self._dur_now = None
+        self._dur_drop = None
+        self._loot_baseline = set()
         self._active_profile = None
         self._active_unit = None
         self._active_view = None
@@ -1880,6 +2013,11 @@ class KiteCombatSkill:
         self._dodges = 0
         self._cycles = 0
         self._disengage_attempted = False
+        self._target_last_xz = None
+        self._dur_start = None
+        self._dur_now = None
+        self._dur_drop = None
+        self._loot_baseline = set()
         snap = snap if isinstance(snap, dict) else (self._nearby() or self._fast() or {})
         snap = snap or {}
         wanted = target if target is not None else kwargs.get("target")
@@ -1898,7 +2036,11 @@ class KiteCombatSkill:
         self._target_name = _stem_of(unit) or _raw_prefab(unit)
         self._pattern = profile.get("label")
         self._target_key = _kite_identity(unit)
+        self._remember_unit(unit)
         self._last_pos = snap.get("position")
+        self._active_profile = profile
+        # 开战前先读手持耐久。读不到保持 None，拒绝路径也不编 0 次命中。
+        self._capture_durability(snap, baseline=True)
         phase = self._phase_now(snap)
         gate = assess_kite_engagement(
             snap, unit, min_hp=self.min_hp, profile=profile, phase=phase,
@@ -1917,6 +2059,8 @@ class KiteCombatSkill:
         ready, code, reason = self._prepare_gear(snap)
         if not ready:
             return _res(False, code, reason, False, delta=self._delta(), t0=t0)
+        # 换装后再定基准，避免把换下来的旧武器耐久当成这一仗的起点。
+        self._capture_durability(snap, baseline=True)
         self._start_hp = _hp_of(self._fast() or snap)
         if self._start_hp is None:
             self._start_hp = _hp_of(snap)
@@ -1937,22 +2081,20 @@ class KiteCombatSkill:
                 return self._fail(t0, "TARGET_LOST", "引诱时目标消失", False)
             if located is not None:
                 unit = located
-                self._active_unit = unit
+                self._remember_unit(unit)
             abort = self._mid_abort(view, profile, t0)
             if abort is not None:
                 return abort
         while self._cycles < self.max_cycles:
             view = self._refresh(view)
             self._active_view = view
+            self._capture_durability()
             located = self._locate(view)
-            if located is None:
-                if self._hits > 0 and _view_has_units(view):
-                    return self._victory(t0)
-                if _view_has_units(view):
-                    return self._fail(t0, "TARGET_LOST", "目标消失，未击杀", False)
-            else:
+            if located is None and _view_has_units(view):
+                return self._resolve_missing(view, t0)
+            if located is not None:
                 unit = located
-                self._active_unit = unit
+                self._remember_unit(unit)
             abort = self._mid_abort(view, profile, t0)
             if abort is not None:
                 return abort
@@ -1964,7 +2106,10 @@ class KiteCombatSkill:
                 if hp_abort is not None:
                     return hp_abort
             self._cycles += 1
-            if not self._approach(unit, profile.get("attack_range") or 2.2, "strike"):
+            reach = profile.get("attack_range") or 2.2
+            if not self._approach(unit, reach, "strike"):
+                return self._fail(t0, "FLEE_ABORT", "贴近失败，熔断撤离", False)
+            if not self._ensure_in_range(unit, reach, "strike"):
                 return self._fail(t0, "FLEE_ABORT", "贴近失败，熔断撤离", False)
             self._last_pos = self._player_pos(self._last_pos)
             burst = max(1, int(profile.get("hits") or 1))
@@ -1988,8 +2133,9 @@ class KiteCombatSkill:
                 self._pause(profile.get("dodge_wait_s") or 0)
             view = self._refresh(view)
             self._active_view = view
+            self._capture_durability()
             if self._locate(view) is None and _view_has_units(view):
-                return self._victory(t0)
+                return self._resolve_missing(view, t0)
             abort = self._mid_abort(view, profile, t0)
             if abort is not None:
                 return abort
@@ -2025,13 +2171,24 @@ class KiteCombatSkill:
             if not _ok_of(self._equip(weapon, snap)):
                 return False, "NO_WEAPON", "换上 %s 失败" % weapon
             self.trace.append({"op": "equip", "prefab": weapon})
-        if not worn_guard(snap):
+        worn = worn_guard(snap)
+        if not worn:
             guard = choose_guard(snap)
             if not guard:
                 return False, "NO_ARMOR", "没有木甲/草甲/头盔"
             if not _ok_of(self._equip(guard, snap)):
                 return False, "NO_ARMOR", "穿上 %s 失败" % guard
             self.trace.append({"op": "equip", "prefab": guard})
+            return True, "", ""
+        row = _worn_guard_row(snap)
+        dur = _dur(row) if row is not None else None
+        if dur is not None and dur < KITE_ARMOR_MIN_PCT:
+            spare = _spare_guard(snap)
+            if not spare:
+                return False, "NO_ARMOR", "护甲耐久过低且无备用甲"
+            if not _ok_of(self._equip(spare, snap)):
+                return False, "NO_ARMOR", "穿上 %s 失败" % spare
+            self.trace.append({"op": "equip", "prefab": spare})
         return True, "", ""
 
     def _bait(self, view, unit, profile, t0):
@@ -2041,6 +2198,8 @@ class KiteCombatSkill:
             reach = profile.get("attack_range") or 2.2
             if not self._approach(unit, reach, "bait"):
                 return False, self._fail(t0, "FLEE_ABORT", "引诱贴近失败，熔断撤离", False)
+            if not self._ensure_in_range(unit, reach, "bait"):
+                return False, self._fail(t0, "FLEE_ABORT", "贴近失败，熔断撤离", False)
             self._last_pos = self._player_pos(self._last_pos)
             attack_xy = self._attack_xy()
             if attack_xy is None:
@@ -2325,6 +2484,174 @@ class KiteCombatSkill:
             return None
         return got if isinstance(got, dict) else None
 
+    def _read_inv(self):
+        if not self.read_inv_fn:
+            return None
+        try:
+            got = self.read_inv_fn()
+        except Exception:
+            return None
+        return got if isinstance(got, dict) else None
+
+    def _read_weapon_dur(self, snap=None):
+        """检查点读手持耐久。fast 有数就用 fast，否则 inv。都没有才退回传入的 snap。"""
+        dur = _held_weapon_dur(self._fast())
+        if dur is not None:
+            return dur
+        dur = _held_weapon_dur(self._read_inv())
+        if dur is not None:
+            return dur
+        if isinstance(snap, dict):
+            return _held_weapon_dur(snap)
+        return None
+
+    def _capture_loot_baseline(self, snap):
+        """开战快照里已经躺着的地面物。后面多出来的才算新掉落。"""
+        found = set()
+        if isinstance(snap, dict):
+            for row in iter_combat_units(snap):
+                if _is_ground_loot(row):
+                    found.add(_kite_identity(row))
+        self._loot_baseline = found
+
+    def _capture_durability(self, snap=None, baseline=False):
+        """只在开战和每轮走A/连击结束后的检查点调用。连击途中不要进来。"""
+        if baseline:
+            self._capture_loot_baseline(snap)
+        dur = self._read_weapon_dur(snap if baseline else None)
+        if baseline:
+            if dur is None:
+                if self._dur_start is None:
+                    self._dur_now = None
+                    self._dur_drop = None
+                return
+            self._dur_start = dur
+            self._dur_now = dur
+            self._dur_drop = 0
+            return
+        if dur is None or self._dur_start is None:
+            self._dur_now = dur
+            self._dur_drop = None
+            return
+        drop = self._dur_start - dur
+        if drop < 0:
+            drop = 0
+        self._dur_now = dur
+        self._dur_drop = drop
+
+    def _remember_unit(self, unit):
+        if not isinstance(unit, dict):
+            return
+        self._active_unit = unit
+        xz = unit_xz(unit)
+        if xz is not None:
+            self._target_last_xz = xz
+
+    def _ensure_in_range(self, unit, reach, kind):
+        """贴近成功后再量一次实时距离。超距就再贴近一次，仍超距返回 False。"""
+        try:
+            reach_n = float(reach)
+        except (TypeError, ValueError):
+            reach_n = 2.2
+        limit = reach_n + 0.9
+        gap = self._live_gap(unit)
+        if gap is None or gap <= limit + 1e-6:
+            return True
+        if not self._approach(unit, reach_n, kind):
+            return False
+        gap = self._live_gap(unit)
+        if gap is None:
+            return False
+        return gap <= limit + 1e-6
+
+    def _resolve_missing(self, view, t0):
+        """目标从活体列表消失。没有尸体或附近掉落，就不许记成击杀。"""
+        if self._confirm_kill(view):
+            return self._victory(t0)
+        self._pause(KITE_KILL_SETTLE_S)
+        view = self._refresh(view)
+        self._active_view = view
+        self._capture_durability()
+        if self._confirm_kill(view):
+            return self._victory(t0)
+        return self._fail(
+            t0, "TARGET_LOST",
+            "目标消失但无击杀证据（耐久未降/无尸体掉落）", False,
+        )
+
+    def _confirm_kill(self, view):
+        """(尸体或合格掉落) 且耐久至少掉 KITE_KILL_MIN_DUR_DROP。
+        耐久读不到时，有尸体或合格掉落即算，不编一个下降值。
+        """
+        dead = self._target_corpse(view) is not None
+        loot = self._loot_near_target(view)
+        if not (dead or loot):
+            return False
+        drop = self._dur_drop
+        if drop is None:
+            return True
+        try:
+            return float(drop) >= KITE_KILL_MIN_DUR_DROP
+        except (TypeError, ValueError):
+            return False
+
+    def _target_corpse(self, view):
+        if not isinstance(view, dict) or not self._target_key:
+            return None
+        for row in iter_combat_units(view):
+            if _kite_identity(row) != self._target_key:
+                continue
+            if _is_dead_unit(row):
+                return row
+        return None
+
+    def _loot_names(self):
+        """profile.loot 的原名和剥掉引擎后缀后的 stem，两边都认。"""
+        names = set()
+        profile = self._active_profile if isinstance(self._active_profile, dict) else {}
+        for name in profile.get("loot") or ():
+            raw = str(name or "").strip()
+            if not raw:
+                continue
+            names.add(raw)
+            stem = domain_kb.engine_prefab(raw)
+            if stem:
+                names.add(stem)
+        return names
+
+    def _row_hits_loot(self, row, names):
+        raw = _raw_prefab(row)
+        stem = _stem_of(row)
+        if raw and (raw in names or domain_kb.engine_prefab(raw) in names):
+            return True
+        return bool(stem) and stem in names
+
+    def _loot_near_target(self, view):
+        """掉落必须是开战基线里没有的新物，并且落在最后坐标 3.5u 内。
+        名字命中 profile.loot 也不例外：开战前就躺着的 pigskin 不算。
+        基线是 None 或空集合时按没有旧物处理，不崩。
+        """
+        anchor = self._target_last_xz
+        if anchor is None or not isinstance(view, dict):
+            return False
+        names = self._loot_names()
+        baseline = self._loot_baseline if isinstance(self._loot_baseline, set) else set()
+        for row in iter_combat_units(view):
+            if not _is_ground_loot(row):
+                continue
+            if _kite_identity(row) in baseline:
+                continue
+            pos = unit_xz(row)
+            if pos is None:
+                continue
+            dist = math.hypot(pos[0] - anchor[0], pos[1] - anchor[1])
+            if dist > KITE_KILL_LOOT_RADIUS + 1e-6:
+                continue
+            # 已经不在基线里。名字命中战利品表，或就是一件新地面物，都算。
+            if self._row_hits_loot(row, names) or _kite_identity(row) not in baseline:
+                return True
+        return False
+
     def _delta(self, **extra):
         taken = 0.0
         if self._start_hp is not None and self._last_hp is not None:
@@ -2332,7 +2659,10 @@ class KiteCombatSkill:
         base = {
             "target": self._target_name,
             "pattern": self._pattern,
-            "hits_landed": self._hits,
+            "clicks": self._hits,
+            "hits_landed": self._dur_drop,
+            "dur_start": self._dur_start,
+            "dur_now": self._dur_now,
             "dodges": self._dodges,
             "damage_taken": taken,
             "killed": False,
@@ -2384,8 +2714,12 @@ class KiteCombatSkill:
         return _res(False, code, reason, retryable, delta=self._delta(**extra), t0=t0)
 
     def _victory(self, t0):
+        landed = self._dur_drop
+        landed_txt = _fmt_num(landed) if landed is not None else "?"
         return _res(
             True, "OK",
-            "走A击杀 %s（%s，%d 刀）" % (self._target_name, self._pattern, self._hits),
+            "走A击杀 %s（点击 %d / 命中 %s）" % (
+                self._target_name, self._hits, landed_txt,
+            ),
             False, delta=self._delta(killed=True), t0=t0,
         )
